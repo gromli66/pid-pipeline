@@ -1,18 +1,18 @@
 {
-  "recorded": "2026-08-19",
-  "command": "python -m pytest -q --tb=no -rEf -p no:cacheprovider",
+  "recorded": "2026-10-17",
+  "command": "python -m pytest -q --tb=no -rEf -p no:cacheprovider -o faulthandler_timeout=120",
   "platform": "win32 · CPython 3.11.9",
   "env": "requirements/api.txt + ui.txt + dev.txt + shapely==2.1.2",
   "totals": {
-    "failed": 13,
-    "passed": 937,
-    "skipped": 14,
+    "failed": 23,
+    "passed": 5433,
+    "skipped": 20,
     "errors": 9
   },
-  "collected": 973,
-  "corpus_local": 16,
-  "collected_git_visible": 957,
-  "min_collected": 952,
+  "collected": 5485,
+  "corpus_local": 23,
+  "collected_git_visible": 5462,
+  "min_collected": 5457,
   "per_file": {
     "tests/observability/test_contours_errors.py": [
       5,
@@ -55,8 +55,8 @@
       "83606400b71d"
     ],
     "tests/observability/test_graph_errors.py": [
-      4,
-      "7aebf1a3e87a"
+      6,
+      "2e43838d329f"
     ],
     "tests/observability/test_junction_errors.py": [
       7,
@@ -83,8 +83,8 @@
       "d472b752d14f"
     ],
     "tests/observability/test_progress_model.py": [
-      15,
-      "838e4e6f7a91"
+      19,
+      "c663c4d03d02"
     ],
     "tests/observability/test_segmentation_errors.py": [
       5,
@@ -114,25 +114,57 @@
       4,
       "0ddec6aea54b"
     ],
+    "tests/test_attach_mark.py": [
+      18,
+      "eb319f7231e2"
+    ],
+    "tests/test_attach_model.py": [
+      365,
+      "687acf22edb5"
+    ],
     "tests/test_avoid_router.py": [
-      9,
-      "236e61232b8c"
+      15,
+      "051e20ad19df"
+    ],
+    "tests/test_axial_stagewise.py": [
+      56,
+      "6000cd5520ef"
     ],
     "tests/test_b5_fixes.py": [
       19,
-      "1483101f492a"
+      "4acefb7eff91"
+    ],
+    "tests/test_bench_model_population.py": [
+      4,
+      "5902ce798d27"
+    ],
+    "tests/test_bridge_gap_reaches_export.py": [
+      5,
+      "47a93e5f71bb"
+    ],
+    "tests/test_canvas_parallel_edges.py": [
+      4,
+      "bd16f3292c08"
     ],
     "tests/test_canvas_pipeline_golden.py": [
       7,
-      "95e9e9837662"
+      "6b6f7e880957"
     ],
     "tests/test_canvas_staleness.py": [
       17,
-      "73767eff4cf5"
+      "814da0a6e297"
     ],
     "tests/test_canvas_to_fxml.py": [
-      11,
-      "8cf27428cae7"
+      15,
+      "72dd9d0649f2"
+    ],
+    "tests/test_class_colors.py": [
+      14,
+      "6e086326de44"
+    ],
+    "tests/test_class_display.py": [
+      14,
+      "c424d1cb169b"
     ],
     "tests/test_client_spec.py": [
       4,
@@ -140,7 +172,11 @@
     ],
     "tests/test_collection_clean.py": [
       2,
-      "b41e9c51e171"
+      "1cfc4ef08a14"
+    ],
+    "tests/test_contact.py": [
+      92,
+      "8ae3c836d599"
     ],
     "tests/test_contours_merge.py": [
       10,
@@ -150,6 +186,22 @@
       5,
       "75acf06b202d"
     ],
+    "tests/test_cvat_confirm_dispatch_gate.py": [
+      45,
+      "3f3f1d39c03d"
+    ],
+    "tests/test_cvat_export_mapping.py": [
+      7,
+      "dc31502d3c8c"
+    ],
+    "tests/test_cvat_labels_roundtrip.py": [
+      9,
+      "642ed60efcb7"
+    ],
+    "tests/test_cvat_labels_single_source.py": [
+      8,
+      "580adf5009f7"
+    ],
     "tests/test_cyrillic_binding.py": [
       1,
       "338de737ccf7"
@@ -158,21 +210,29 @@
       1,
       "5ca4a3742a82"
     ],
+    "tests/test_detection_status_gate.py": [
+      87,
+      "4b3f5d017957"
+    ],
     "tests/test_detection_v2_migration.py": [
       12,
       "5aa9a2c351c5"
     ],
+    "tests/test_diameter_lines.py": [
+      80,
+      "d6757faf62b5"
+    ],
     "tests/test_direction_nodes.py": [
-      13,
-      "a71086e753d5"
+      18,
+      "cdb5782d046c"
     ],
     "tests/test_dn2_edit_diff.py": [
       6,
       "577b7ed2006f"
     ],
     "tests/test_docs_match_code.py": [
-      16,
-      "82614397ddb0"
+      19,
+      "c3ea80e258e1"
     ],
     "tests/test_e2e_local.py": [
       16,
@@ -187,8 +247,8 @@
       "db2d2a1ae077"
     ],
     "tests/test_edit_bench.py": [
-      7,
-      "4b832604ad73"
+      29,
+      "11e763da502b"
     ],
     "tests/test_edit_checks.py": [
       14,
@@ -196,55 +256,123 @@
     ],
     "tests/test_edit_engine.py": [
       21,
-      "81bc5d92fde9"
+      "65806e2c5841"
     ],
     "tests/test_edit_smooth.py": [
-      17,
-      "4dccc213c6b8"
+      107,
+      "af165f5f98e9"
+    ],
+    "tests/test_export_client.py": [
+      10,
+      "be8bf5dabce7"
+    ],
+    "tests/test_fanout_refusal_contract.py": [
+      9,
+      "058d0bda2616"
+    ],
+    "tests/test_fast_suite.py": [
+      8,
+      "e3e779b302e2"
     ],
     "tests/test_flower_service.py": [
       12,
       "4e73aab43045"
     ],
+    "tests/test_frame_status_gate.py": [
+      155,
+      "0074ba1bf197"
+    ],
+    "tests/test_fxml_text_style.py": [
+      17,
+      "189d0e3ccf53"
+    ],
     "tests/test_geometry_guard.py": [
       1,
-      "1f95892cc06d"
+      "424a50116cff"
+    ],
+    "tests/test_graph_build_status_gate.py": [
+      98,
+      "3e2cd9e93a90"
+    ],
+    "tests/test_graph_rebuild_gate.py": [
+      434,
+      "068104756ead"
     ],
     "tests/test_layout_determinism.py": [
-      13,
-      "cdf92d986f1f"
+      52,
+      "232caa54983f"
     ],
     "tests/test_layout_dispatch_policy.py": [
       12,
       "f8b61206f38c"
     ],
     "tests/test_layout_gate.py": [
-      13,
-      "e0600309b289"
+      17,
+      "32739afc12cd"
     ],
     "tests/test_layout_smoke.py": [
       9,
-      "17c9f5590af0"
+      "874fa8f31316"
     ],
     "tests/test_legal_pairs.py": [
       4,
       "6f2f3d6a3711"
     ],
     "tests/test_lint_gate.py": [
-      10,
-      "d3003c02213f"
+      21,
+      "8074923b8552"
+    ],
+    "tests/test_mask_refinement.py": [
+      2,
+      "97e3a96cf2bf"
     ],
     "tests/test_napravlenie_audit.py": [
       14,
       "4bf966047f0f"
     ],
     "tests/test_pair_bench.py": [
-      21,
-      "e33182feb4cd"
+      26,
+      "82c670b0e860"
+    ],
+    "tests/test_parallel_edges.py": [
+      10,
+      "4b900cc092f8"
     ],
     "tests/test_phase7_cyrillic.py": [
       1,
       "23bb8537faab"
+    ],
+    "tests/test_phase_b_reentry.py": [
+      149,
+      "cee40302aa35"
+    ],
+    "tests/test_post_retry_policy.py": [
+      36,
+      "146f0b1e8f9e"
+    ],
+    "tests/test_projects_classes_contract.py": [
+      6,
+      "cb5d070a5c9e"
+    ],
+    "tests/test_prtx_box_stamp.py": [
+      6,
+      "86070fece6ef"
+    ],
+    "tests/test_prtx_build_endpoint.py": [
+      15,
+      "985d3facaaf4"
+    ],
+    "tests/test_prtx_license.py": [
+      18,
+      "878554f68407"
+    ],
+    "tests/test_prtx_license_diagnose.py": [
+      14,
+      "4d01cc108690"
+    ],
+    "tests/test_prtx_trigger.py": [
+      8,
+      "a966038bd2d6"
     ],
     "tests/test_refactoring.py": [
       45,
@@ -258,33 +386,81 @@
       2,
       "9fcbd5c25cee"
     ],
+    "tests/test_retry_target_table.py": [
+      411,
+      "10c92579068b"
+    ],
+    "tests/test_rollback_endpoint.py": [
+      63,
+      "1f810d22b576"
+    ],
     "tests/test_seat_contract.py": [
-      37,
-      "cb23afec96c7"
+      43,
+      "afad6f1644bb"
     ],
     "tests/test_seating.py": [
-      23,
-      "10757aad6338"
+      24,
+      "600f3aa3145f"
+    ],
+    "tests/test_segmentation_status_gate.py": [
+      53,
+      "cb4ac7f91d56"
     ],
     "tests/test_simple_seat_lift.py": [
       6,
       "eeaea512ffd2"
+    ],
+    "tests/test_skin_waist_probe.py": [
+      11,
+      "20b4321cda2c"
+    ],
+    "tests/test_smooth_bench_allow_growth.py": [
+      7,
+      "de3f4cfd06ff"
+    ],
+    "tests/test_smooth_bench_columns.py": [
+      5,
+      "22f5a7507624"
+    ],
+    "tests/test_spread_axis_tie.py": [
+      6,
+      "2847de259743"
+    ],
+    "tests/test_spread_conn_in_valve.py": [
+      5,
+      "0570177ddbcb"
+    ],
+    "tests/test_stage_dispatch_failure_gate.py": [
+      345,
+      "29df5a4078fa"
+    ],
+    "tests/test_stage_reader_is_not_silent.py": [
+      7,
+      "1141f0d9ff8e"
     ],
     "tests/test_stub_isolation.py": [
       3,
       "2f0d15c5af4f"
     ],
     "tests/test_suite_baseline.py": [
-      33,
-      "1d2009c8209a"
+      56,
+      "3efc78214691"
     ],
     "tests/test_text_import.py": [
-      10,
-      "6d03fd0b3463"
+      14,
+      "67a4a6e87a94"
     ],
     "tests/test_undo_snapshot_integrity.py": [
       2,
       "dcf38143f6dd"
+    ],
+    "tests/test_validation_dispatch_failure_gate.py": [
+      300,
+      "52614993002d"
+    ],
+    "tests/test_valve_turn.py": [
+      11,
+      "adc63661dc12"
     ],
     "tests/test_worker/test_broker_visibility.py": [
       7,
@@ -294,17 +470,73 @@
       16,
       "66ac16c448fe"
     ],
+    "tests/test_worker/test_ocr_merge_target_and_write.py": [
+      6,
+      "99d4a18ef781"
+    ],
+    "tests/test_worker/test_ocr_ready_after_merge.py": [
+      3,
+      "ffec490f6bce"
+    ],
+    "tests/ui/test_apply_resize_undo_invariant.py": [
+      4,
+      "4f74504acfb0"
+    ],
     "tests/ui/test_artifact_downloader.py": [
-      53,
-      "9c51ec50fc66"
+      63,
+      "283da2eb1241"
+    ],
+    "tests/ui/test_attach_mark_editor.py": [
+      12,
+      "f19e548aef98"
+    ],
+    "tests/ui/test_auto_fix_button_contract.py": [
+      7,
+      "b80ba8c07152"
+    ],
+    "tests/ui/test_auto_fix_undo_invariant.py": [
+      3,
+      "d7ea63d923a6"
+    ],
+    "tests/ui/test_autosave_non_interactive.py": [
+      20,
+      "67575836cffc"
+    ],
+    "tests/ui/test_beads_follow_the_real_stage.py": [
+      20,
+      "b54ab9803bff"
+    ],
+    "tests/ui/test_binding_tab_download_failure.py": [
+      43,
+      "fb4fe88d905f"
     ],
     "tests/ui/test_bundled_fonts.py": [
       14,
       "42fb8c08bd22"
     ],
+    "tests/ui/test_canvas_fxml_parity.py": [
+      30,
+      "f411517b6ace"
+    ],
+    "tests/ui/test_canvas_gate_instead_of_fallback.py": [
+      18,
+      "48ce91caeaa9"
+    ],
+    "tests/ui/test_class_display_names.py": [
+      15,
+      "9cf2abbbc5c5"
+    ],
     "tests/ui/test_client_logging.py": [
       17,
       "b0036f6871e2"
+    ],
+    "tests/ui/test_close_event.py": [
+      11,
+      "1fc67914e032"
+    ],
+    "tests/ui/test_confirm_wakes_status_watch.py": [
+      11,
+      "49b929c76e26"
     ],
     "tests/ui/test_connection_point.py": [
       9,
@@ -314,65 +546,277 @@
       7,
       "0d360253ebbd"
     ],
+    "tests/ui/test_contour_partial_save.py": [
+      5,
+      "3389d1621502"
+    ],
+    "tests/ui/test_contour_seat_golden.py": [
+      79,
+      "1352d089a384"
+    ],
+    "tests/ui/test_detection_retry_deadend.py": [
+      5,
+      "0b3a9faea559"
+    ],
+    "tests/ui/test_dialog_buttons_are_russian.py": [
+      2,
+      "c9840a695b4c"
+    ],
+    "tests/ui/test_diameter_gestures.py": [
+      48,
+      "7e84b6cc1b49"
+    ],
+    "tests/ui/test_diameter_roundtrip.py": [
+      18,
+      "1cdf7637e8d1"
+    ],
+    "tests/ui/test_direction_retry_deadend.py": [
+      85,
+      "19c3d7a60a2d"
+    ],
+    "tests/ui/test_download_failure_is_visible.py": [
+      30,
+      "464cb75741f1"
+    ],
+    "tests/ui/test_download_progress_runs_in_gui_thread.py": [
+      5,
+      "554819549291"
+    ],
     "tests/ui/test_drag_avoid.py": [
       12,
       "86cf9a540468"
+    ],
+    "tests/ui/test_edge_color_default.py": [
+      6,
+      "14fa7087d750"
+    ],
+    "tests/ui/test_edge_label_regime.py": [
+      14,
+      "3b9df5b0c8f8"
+    ],
+    "tests/ui/test_editor_open_state_traps.py": [
+      22,
+      "a20de7da4d13"
+    ],
+    "tests/ui/test_error_stage_contract.py": [
+      72,
+      "8b33502d002e"
     ],
     "tests/ui/test_frame_crop_preview.py": [
       14,
       "bbfbe6a98134"
     ],
+    "tests/ui/test_frame_reentry_after_leaving_tab.py": [
+      8,
+      "19bfb7052682"
+    ],
+    "tests/ui/test_frame_tab_opens_on_broken_artifact.py": [
+      7,
+      "f511d99f78b8"
+    ],
+    "tests/ui/test_frozen_config_lookup.py": [
+      2,
+      "664c4b7e4eaa"
+    ],
     "tests/ui/test_gesture_dispatch.py": [
-      19,
-      "387f651e702f"
+      60,
+      "3710838d791b"
     ],
     "tests/ui/test_interactive_drag.py": [
       38,
       "0aaeab086532"
     ],
+    "tests/ui/test_junction_points_save_failure.py": [
+      22,
+      "6af582178116"
+    ],
     "tests/ui/test_layout_lock_buttons.py": [
+      9,
+      "e745c5421851"
+    ],
+    "tests/ui/test_mask_tabs_download_failure.py": [
+      17,
+      "1132715aa27a"
+    ],
+    "tests/ui/test_masks_completion_once.py": [
       8,
-      "b5f3753f92d0"
+      "93223865df7e"
     ],
     "tests/ui/test_mode_exit_finishes_gesture.py": [
       2,
       "d81f4e5c99af"
     ],
+    "tests/ui/test_no_silent_rollback.py": [
+      10,
+      "a8ffe7cadd41"
+    ],
     "tests/ui/test_ocr_binding_radius_split.py": [
       3,
       "db96266a74dc"
     ],
+    "tests/ui/test_ocr_command_over_preview.py": [
+      10,
+      "bbd8c2529bca"
+    ],
+    "tests/ui/test_ocr_refusal_reaches_the_bead.py": [
+      12,
+      "bcc1edc2e3dc"
+    ],
+    "tests/ui/test_ocr_restart_asks.py": [
+      87,
+      "476b01905ee7"
+    ],
+    "tests/ui/test_ocr_save_failure_is_visible.py": [
+      7,
+      "de49209825b1"
+    ],
+    "tests/ui/test_ocr_tab_leaves_no_orphan_widgets.py": [
+      2,
+      "120aa99f05fa"
+    ],
+    "tests/ui/test_operator_error_report.py": [
+      9,
+      "4571da611d6a"
+    ],
+    "tests/ui/test_phase_b_free_entry.py": [
+      35,
+      "f92570a07205"
+    ],
+    "tests/ui/test_pipe_tab_artifact_types.py": [
+      11,
+      "76fec565312d"
+    ],
     "tests/ui/test_port_model.py": [
-      27,
-      "b447009e7989"
+      29,
+      "8596556de575"
+    ],
+    "tests/ui/test_preview_after_foreign_action.py": [
+      39,
+      "0362b7bb37a9"
+    ],
+    "tests/ui/test_preview_not_welded_into_command.py": [
+      8,
+      "e6f31135f33d"
+    ],
+    "tests/ui/test_qt_garbage_never_reaches_a_worker_thread.py": [
+      3,
+      "5bddccd7d8b6"
     ],
     "tests/ui/test_reseat_on_open.py": [
-      10,
-      "46ba3ca6c9c0"
+      12,
+      "4385b6ac0588"
+    ],
+    "tests/ui/test_resize_preview_revert.py": [
+      12,
+      "66459a7aaba3"
+    ],
+    "tests/ui/test_resize_undo_edge_ends.py": [
+      3,
+      "30398e4cfd16"
+    ],
+    "tests/ui/test_retry_exit_target.py": [
+      30,
+      "4c8780e26a27"
     ],
     "tests/ui/test_save_dialog_dir.py": [
       2,
-      "10efef8eaca9"
+      "3b2de0f3fcc7"
+    ],
+    "tests/ui/test_save_hotkey.py": [
+      9,
+      "5c1b9c65dfa5"
+    ],
+    "tests/ui/test_scene_layers_survive_rebuild.py": [
+      10,
+      "b85cc49c35d6"
     ],
     "tests/ui/test_side_marks.py": [
       13,
       "77bea8651961"
     ],
+    "tests/ui/test_simple_seat_dispatch.py": [
+      23,
+      "44e97d07153b"
+    ],
     "tests/ui/test_size_regulators.py": [
-      9,
-      "21ddd4f192d8"
+      12,
+      "22f06a194003"
+    ],
+    "tests/ui/test_smooth_redteam.py": [
+      37,
+      "258c29a6b635"
+    ],
+    "tests/ui/test_smooth_reopen.py": [
+      7,
+      "35dee1875009"
+    ],
+    "tests/ui/test_smooth_undo_invariant.py": [
+      2,
+      "18de2a75ba48"
+    ],
+    "tests/ui/test_smooth_waist_model.py": [
+      1,
+      "3cc7dfaa6680"
     ],
     "tests/ui/test_square_size_ops.py": [
       12,
       "555ddc50446d"
     ],
+    "tests/ui/test_stage_maps_invariant.py": [
+      7,
+      "056725b4cede"
+    ],
+    "tests/ui/test_stale_buffer_after_rebuild.py": [
+      13,
+      "f979c601505d"
+    ],
+    "tests/ui/test_tab_close_stops_threads.py": [
+      18,
+      "7101a35315a2"
+    ],
+    "tests/ui/test_thread_lifetime_guard.py": [
+      9,
+      "75b982f3a730"
+    ],
+    "tests/ui/test_undo_to_save_point.py": [
+      6,
+      "3f502a9d9310"
+    ],
+    "tests/ui/test_unsaved_question.py": [
+      21,
+      "f14c54f7668e"
+    ],
+    "tests/ui/test_upload_only_committed.py": [
+      9,
+      "255000018051"
+    ],
+    "tests/ui/test_valve_model_editor.py": [
+      38,
+      "484b7e411662"
+    ],
+    "tests/ui/test_valve_skin_png.py": [
+      5,
+      "654471b47641"
+    ],
+    "tests/ui/test_waist_seating.py": [
+      30,
+      "bf5ad4b6c5fb"
+    ],
     "tests/ui/test_workspace_graph_flow.py": [
       6,
       "983d30c63f0c"
+    ],
+    "tests/ui/test_write_path_policy.py": [
+      9,
+      "2f44e1b1ee7f"
     ]
   },
   "red": [
+    "tests/test_canvas_pipeline_golden.py::test_t10_corpus_chain[c78e1f02]",
     "tests/test_cyrillic_load.py::test_cyrillic_load",
+    "tests/test_export_client.py::test_недоехавший_авто_путь_формирует_оба",
+    "tests/test_export_client.py::test_пересборка_только_чертежа_взводит_подавление",
+    "tests/test_export_client.py::test_размер_листа_клиент_не_передаёт",
     "tests/test_refactoring.py::TestDefaultProjectCode::test_config_has_default_project_code",
     "tests/test_refactoring.py::TestDefaultProjectCode::test_no_hardcoded_thermohydraulics_in_workers",
     "tests/test_refactoring.py::TestModelIntegrity::test_artifact_has_unique_constraint",
@@ -393,6 +837,12 @@
     "tests/test_refactoring_v2.py::test_is_target",
     "tests/test_refactoring_v2.py::test_project_loader_autodetect",
     "tests/test_refactoring_v2.py::test_split_inline",
-    "tests/test_refactoring_v2.py::test_unified_matcher"
+    "tests/test_refactoring_v2.py::test_unified_matcher",
+    "tests/ui/test_canvas_gate_instead_of_fallback.py::test_a_broken_stages_tick_does_not_reload_anything",
+    "tests/ui/test_canvas_gate_instead_of_fallback.py::test_a_task_that_ends_without_a_canvas_returns_to_the_door",
+    "tests/ui/test_canvas_gate_instead_of_fallback.py::test_foreign_stages_do_not_move_the_screen",
+    "tests/ui/test_canvas_gate_instead_of_fallback.py::test_no_canvas_but_a_running_task_waits",
+    "tests/ui/test_canvas_gate_instead_of_fallback.py::test_stale_canvas_with_a_running_task_waits",
+    "tests/ui/test_canvas_gate_instead_of_fallback.py::test_the_wait_ends_with_the_recomputed_canvas"
   ]
 }
