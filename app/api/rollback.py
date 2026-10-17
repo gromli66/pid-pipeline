@@ -158,9 +158,9 @@ _CANVAS_FILES = ("graph_canvas.json", "residual_defects.json")
 #: снесло бы лист. Папку `original/` таблица не содержит (заперто тестом).
 #:
 #: Файлы БЕЗ строки идут с типом своего этапа: отладочный дамп сборки
-#: `graph_raw_preprocess.json` — с графом, `visualization.png` — с перекрёстками,
-#: обучающая выгрузка `contours_training.json` — с проверенными контурами.
-#: Новый выход этапа обязан попасть сюда тем же коммитом — сторож
+#: `graph_raw_preprocess.json` — с графом, `visualization.png` — с перекрёстками.
+#: Новый выход этапа обязан попасть сюда (или в `_FILES_KEPT_ON_ROLLBACK` с
+#: причиной) тем же коммитом — сторож
 #: `tests/test_rollback_stage_files.py::test_every_written_file_is_registered`.
 _ARTIFACT_FILES = {
     ArtifactType.YOLO_PREDICTED: (("detection", "yolo_predicted.txt"),),
@@ -189,13 +189,23 @@ _ARTIFACT_FILES = {
     ArtifactType.GRAPH_CANVAS: (("graph", "graph_canvas.json"),),
     ArtifactType.RESIDUAL_DEFECTS: (("graph", "residual_defects.json"),),
     ArtifactType.CONTOURS_AUTO: (("contours", "contours_auto.json"),),
-    ArtifactType.CONTOURS_VALIDATED: (("contours", "contours_validated.json"),
-                                      ("contours", "contours_training.json")),
-    ArtifactType.OCR_RESULT: (("ocr", "ocr_result.json"),),
+    ArtifactType.CONTOURS_VALIDATED: (("contours", "contours_validated.json"),),
     ArtifactType.OCR_BINDING: (("ocr_binding", "ocr_binding.json"),),
-    ArtifactType.OCR_VALIDATION: (("ocr_validation", "ocr_validation.json"),),
     ArtifactType.FXML: (("fxml", "diagram.fxml"),),
     ArtifactType.PRTX: (("fxml", "diagram.prtx"),),
+}
+
+#: Файлы этапов, которые откат оставляет на диске, хотя их строки снимает.
+#: Решение Максима 2026-10-18 «сохранять до п. 27а»: ручной труд и дорогой счёт
+#: не должны пропадать без копии, пока не действует правило 27а.3 («текст
+#: снимается только откатом к рамке/загрузке или поворотом листа»). Строки
+#: уходят как раньше, следующий прогон этапа файл перезапишет; читателей по пути,
+#: которые взяли бы его без строки, нет (опись 2026-10-17).
+_FILES_KEPT_ON_ROLLBACK = {
+    ("contours", "contours_training.json"): "обучающая выгрузка ручных полигонов SAM2 — "
+                                            "последняя копия контуров оператора",
+    ("ocr", "ocr_result.json"): "распознавание — ~17 мин CPU на лист",
+    ("ocr_validation", "ocr_validation.json"): "правки текста оператором",
 }
 
 #: Типы, файлы которых откат НЕ сносит, — с причиной.
@@ -205,6 +215,8 @@ _NO_FILE_ON_ROLLBACK = {
                                    "возвращается из image_raw.png в rollback_diagram",
     ArtifactType.DETECTION_OVERLAY: "не пишется нигде (опись 2026-10-17)",
     ArtifactType.OCR_CLEANED: "не пишется нигде (опись 2026-10-17)",
+    ArtifactType.OCR_RESULT: "файл живёт до п. 27а — _FILES_KEPT_ON_ROLLBACK",
+    ArtifactType.OCR_VALIDATION: "файл живёт до п. 27а — _FILES_KEPT_ON_ROLLBACK",
 }
 
 #: Цель отката, начиная с которой холст переживает возврат.

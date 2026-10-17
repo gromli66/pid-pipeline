@@ -52,13 +52,20 @@ FILES_BY_STAGE = {
     "built": ["graph/graph.json", "graph/graph_raw_preprocess.json", "graph/graph_overlay.png"],
     "validated_graph": ["graph/graph_validated.json"],
     "contours_extracted": ["contours/contours_auto.json"],
-    "contours_validated": ["contours/contours_validated.json", "contours/contours_training.json"],
-    "ocr_completed": ["ocr/ocr_result.json", "ocr_binding/ocr_binding.json"],
-    "ocr_bound": ["ocr_validation/ocr_validation.json"],
+    "contours_validated": ["contours/contours_validated.json"],
+    "ocr_completed": ["ocr_binding/ocr_binding.json"],
+    "ocr_bound": [],
     "completed": ["fxml/diagram.fxml", "fxml/diagram.prtx"],
 }
 CANVAS_FILES = ["graph/graph_canvas.json", "graph/residual_defects.json"]
 ORIGINALS = ["original/image.png", "original/source.pdf"]
+# Ручной труд и дорогой счёт: откат снимает их строки, но файлы оставляет —
+# решение Максима 18.10 «сохранять до п. 27а» (там правило «текст снимается только
+# откатом к рамке/загрузке или поворотом»). Обучающая выгрузка контуров —
+# последняя копия ручных полигонов; правки текста оператора; распознавание —
+# ~17 мин CPU на лист.
+KEPT_FILES = ["contours/contours_training.json", "ocr/ocr_result.json",
+              "ocr_validation/ocr_validation.json"]
 
 STAGES = ["uploaded", "frame_cleaned", *FILES_BY_STAGE]
 CANVAS_SURVIVES_FROM = "ocr_bound"
@@ -69,7 +76,8 @@ def full_storage(tmp_path, monkeypatch):
     """Лист, прошедший весь конвейер: на диске лежит каждый файл каждого этапа."""
     monkeypatch.setattr(storage_mod.settings, "STORAGE_PATH", str(tmp_path))
     root = tmp_path / str(UID)
-    for rel in [*ORIGINALS, *CANVAS_FILES, *(f for fs in FILES_BY_STAGE.values() for f in fs)]:
+    for rel in [*ORIGINALS, *CANVAS_FILES, *KEPT_FILES,
+                *(f for fs in FILES_BY_STAGE.values() for f in fs)]:
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(rel, encoding="utf-8")
@@ -89,12 +97,24 @@ def test_rollback_removes_every_stage_file(target, full_storage, layout):
     doomed = {f for stage in later for f in FILES_BY_STAGE.get(stage, ())}
     if STAGES.index(target) < STAGES.index(CANVAS_SURVIVES_FROM):
         doomed |= set(CANVAS_FILES)
-    everything = set(ORIGINALS) | set(CANVAS_FILES) | {
+    everything = set(ORIGINALS) | set(CANVAS_FILES) | set(KEPT_FILES) | {
         f for fs in FILES_BY_STAGE.values() for f in fs}
 
     left = _left(full_storage)
     assert not (doomed & left), f"пережили откат к {target}: {sorted(doomed & left)}"
     assert everything - doomed <= left, f"снято лишнее: {sorted((everything - doomed) - left)}"
+
+
+def test_manual_work_files_survive_every_rollback(full_storage, layout):
+    """Самый глубокий откат — к загрузке — ручной труд на диске не трогает.
+
+    Решение Максима 18.10: до п. 27а файлы ручного труда и дорогого счёта
+    живут; строки снимаются как раньше, новый прогон перезапишет файлы.
+    """
+    _, db = _rollback(_diagram("error"), "uploaded")
+    assert {ArtifactType.OCR_RESULT, ArtifactType.OCR_VALIDATION,
+            ArtifactType.CONTOURS_VALIDATED} <= set(db.deleted[0]), "строки снимаются как раньше"
+    assert set(KEPT_FILES) <= _left(full_storage)
 
 
 def test_rollback_removes_junction_points_and_prtx(full_storage, layout):
@@ -273,6 +293,7 @@ def test_every_written_file_is_registered():
     обязан положить имя в константу.
     """
     registered = {name for paths in rollback_api._ARTIFACT_FILES.values() for _sub, name in paths}
+    registered |= {name for _sub, name in rollback_api._FILES_KEPT_ON_ROLLBACK}
     seen = {}
     for pattern in WRITERS:
         for path in REPO.glob(pattern):
