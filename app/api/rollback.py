@@ -106,7 +106,7 @@ _STAGE_ARTIFACTS = {
     ],
     DiagramStatus.COMPLETED: [
         ArtifactType.FXML,
-        ArtifactType.PRTX,   # собирается из FXML; без отката оставался «готовым»
+        ArtifactType.PRTX,   # строится из GRAPH_VALIDATED на финале; без отката оставался «готовым»
     ],
 }
 
@@ -293,8 +293,8 @@ def _artifacts_to_delete(
     return types
 
 
-def _unlink_orphan_files(uid: UUID, art_types) -> None:
-    """Снести с диска файлы тех артефактов, у которых есть читатели ПО ПУТИ.
+def unlink_artifact_files(uid: UUID, art_types) -> None:
+    """Снести с диска файлы артефактов, чьи строки сняты. Звать ПОСЛЕ коммита.
 
     Раньше удалялась только строка `Artifact`, а `graph_canvas.json` оставался
     лежать — и вместе с ним флаг `operator_saved`. Задача раскладки читает флаг
@@ -304,6 +304,11 @@ def _unlink_orphan_files(uid: UUID, art_types) -> None:
     Тот же счёт у контуров (возврат ревизии связки 3+5), а с п. 25 — у всех
     типов, поэтому перечень — таблица `_ARTIFACT_FILES`: сносится ровно то, чья
     СТРОКА в этом же вызове снимается, — «файл без строки» опаснее удалённого.
+
+    ⛔ Только после `commit` (red-team 17.10): строку откатит транзакция, а файл
+    не вернуть. Удаление до коммита при сбое БД оставляло лист со строками и
+    статусом, но без файлов — в том числе плодов ручного труда. Сбой удаления
+    после коммита оставляет сироту, которую снимет следующий откат.
     """
     from app.services.storage import StorageService
     base = StorageService().base_path / str(uid)
@@ -320,14 +325,14 @@ def _unlink_orphan_files(uid: UUID, art_types) -> None:
 
 
 async def purge_artifacts(uid: UUID, art_types: list, db) -> int:
-    """Снять артефакты: строки БД и осиротевшие файлы ВМЕСТЕ. Вернуть число строк.
+    """Снять строки артефактов в открытой транзакции. Вернуть число строк.
 
     Общая точка для отката по бусине и для переоткрытия валидации CVAT
-    (`app/api/cvat.py`), который раньше сносил только строки. Осиротевший
-    `graph_canvas.json` опаснее удалённого: раскладка читает холст С ДИСКА и
-    МИМО строки (`app/services/layout_dispatch.py`), видит в нём чужой
-    `operator_saved` и выбрасывает свой результат. Клиент при этом артефакт не
-    покажет вовсе — он ходит только по БД (`app/api/diagrams.py`).
+    (`app/api/cvat.py`), который раньше сносил только строки. Файлы тех же
+    типов вызывающий сносит `unlink_artifact_files` ПОСЛЕ своего коммита:
+    осиротевший `graph_canvas.json` опаснее удалённого — раскладка читает холст
+    С ДИСКА и МИМО строки (`app/services/layout_dispatch.py`), — но файл,
+    удалённый до неудавшегося коммита, не вернуть.
     """
     if not art_types:
         return 0
@@ -337,7 +342,6 @@ async def purge_artifacts(uid: UUID, art_types: list, db) -> int:
             Artifact.artifact_type.in_(art_types),
         )
     )
-    _unlink_orphan_files(uid, art_types)
     return result.rowcount
 
 
@@ -392,9 +396,18 @@ async def rollback_diagram(
                    f"is not ahead of target '{target_status}'",
         )
 
-    # Собрать типы артефактов для удаления и снести их вместе с файлами.
+    # Собрать типы артефактов для удаления и снять их строки; файлы — после коммита.
     art_types = _artifacts_to_delete(target, preserve_ocr=preserve_ocr, preserve_contours=preserve_contours)
     deleted_count = await purge_artifacts(uid, art_types, db)
+
+    # Установить статус
+    diagram.status = target
+    diagram.error_message = None
+    diagram.error_stage = None
+    await db.commit()
+
+    # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
+    unlink_artifact_files(uid, art_types)
 
     # Откат за этап рамки: вернуть сырое изображение в канонический image.png из
     # бэкапа image_raw.png (при очистке мы перезаписали image.png очищенным).
@@ -407,12 +420,6 @@ async def rollback_diagram(
         if raw.exists():
             shutil.copy2(str(raw), str(canon))
             raw.unlink()
-
-    # Установить статус
-    diagram.status = target
-    diagram.error_message = None
-    diagram.error_stage = None
-    await db.commit()
 
     # Откат проходит мимо точек запуска раскладки: вернуться можно на бусину
     # привязки, а она ПОСЛЕ контуров, и `complete_contour_validation` второй

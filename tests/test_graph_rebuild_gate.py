@@ -609,7 +609,14 @@ def test_preserve_contours_still_saves_them_where_it_should():
 #
 # Файловых клеток у контуров не было НИ ОДНОЙ — судилась только таблица типов.
 
-from app.api.rollback import purge_artifacts                    # noqa: E402
+from app.api.rollback import purge_artifacts, unlink_artifact_files  # noqa: E402
+
+
+def _purge(doomed):
+    """Снять строки, затем файлы — двумя шагами, как зовут откат и переоткрытие
+    CVAT (файлы — после коммита, п. 25 плана работ 17.10)."""
+    asyncio.run(purge_artifacts(UID, doomed, _PurgeDB()))
+    unlink_artifact_files(UID, doomed)
 
 
 class _PurgeDB:
@@ -639,7 +646,7 @@ def test_rebuild_takes_the_contour_files_off_the_disk(target, storage):
 
     doomed = _artifacts_to_delete(target, preserve_ocr=True,
                                   preserve_contours=False)
-    asyncio.run(purge_artifacts(UID, doomed, _PurgeDB()))
+    _purge(doomed)
 
     assert _contours_on_disk(storage) == [], (
         "контуры прошлого поколения остались на диске — их вольют по IoU "
@@ -654,7 +661,7 @@ def test_preserved_contours_stay_on_the_disk(storage):
     """
     doomed = _artifacts_to_delete(DiagramStatus.VALIDATED_GRAPH,
                                   preserve_contours=True)
-    asyncio.run(purge_artifacts(UID, doomed, _PurgeDB()))
+    _purge(doomed)
 
     assert _contours_on_disk(storage) == ["contours_auto.json",
                                           "contours_validated.json"]
@@ -686,7 +693,7 @@ def test_layout_dispatch_does_not_see_the_old_contours(storage):
 
     doomed = _artifacts_to_delete(DiagramStatus.VALIDATED_JUNCTIONS,
                                   preserve_ocr=True, preserve_contours=False)
-    asyncio.run(purge_artifacts(UID, doomed, _PurgeDB()))
+    _purge(doomed)
 
     assert layout_dispatch._validated_contours(UID) == [], (
         "диспетчер раскладки читает контуры прошлого поколения")

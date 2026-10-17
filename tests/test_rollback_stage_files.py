@@ -157,6 +157,96 @@ def test_guard_covers_all_artifact_types():
         assert all(sub != "original" for sub, _name in paths), f"{art_type.value} лезет в original/"
 
 
+class _CommitFails(FakeDB):
+    async def commit(self):
+        raise RuntimeError("обрыв соединения с PG")
+
+
+def test_commit_failure_keeps_every_file(full_storage, layout):
+    """Коммит упал — файлы на месте: строки откатятся транзакцией, а файл не вернуть.
+
+    Red-team 17.10: удаление файлов шло ДО коммита, и при сбое БД лист оставался
+    со строками и статусом, но без файлов — в том числе плодов ручного труда
+    (`graph_validated.json`, `points_validated.json`), которые задачей не пересчитать.
+    """
+    before = _left(full_storage)
+    with pytest.raises(RuntimeError):
+        _rollback(_diagram("error"), "validated_junctions", db=_CommitFails(_diagram("error")))
+    assert _left(full_storage) == before
+
+
+def test_cvat_reopen_commit_failure_keeps_every_file(full_storage, monkeypatch):
+    """То же у переоткрытия проверки элементов: оно зовёт ту же общую функцию."""
+    import app.api.cvat as cvat_api
+    from tests.test_rollback_endpoint import CvatDB
+
+    class _CvatCommitFails(CvatDB):
+        async def commit(self):
+            raise RuntimeError("обрыв соединения с PG")
+
+    diagram = _diagram("skeletonized")
+    diagram.cvat_task_id, diagram.cvat_job_id = 42, 43
+    before = _left(full_storage)
+    with pytest.raises(Exception):      # obs.step оборачивает сбой в PipelineError
+        asyncio.run(cvat_api.reopen_bbox_validation(UID, db=_CvatCommitFails(diagram)))
+    assert _left(full_storage) == before
+
+
+def test_queued_direction_after_cvat_reopen_leaves_quietly(monkeypatch):
+    """Задача направлений, дождавшаяся очереди после переоткрытия CVAT, уходит тихо.
+
+    Red-team 17.10: подтверждение разметки ставит цепочку «направление →
+    сегментация» при статусе `segmenting`; переоткрытие CVAT отзывает только
+    задачи со строкой стадии, а у задачи в очереди её нет. С п. 25 переоткрытие
+    снимает `coco_validated.json`, и задача падала `ArtifactMissingError` →
+    `set_diagram_error` ставил ERROR листу, который оператор правит в CVAT.
+    Сегментация такую проверку статуса имеет (`worker/tasks/segmentation.py`),
+    направление — нет.
+    """
+    import app.db.session as session_mod
+    import app.services.project_loader as loader_mod
+    import worker.tasks.direction as direction_mod
+    from app.models import DiagramStatus
+
+    diagram = _diagram("validating_bbox")
+
+    class _Query:
+        def filter(self, *a, **k):
+            return self
+
+        def first(self):
+            return diagram
+
+    class _Session:
+        def query(self, *a):
+            return _Query()
+
+        def close(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    loaded = []
+
+    class _Loader:
+        def load(self, code):
+            loaded.append(code)
+            raise AssertionError("конфиг грузится раньше проверки статуса")
+
+    monkeypatch.setattr(session_mod, "SessionLocal", _Session)
+    monkeypatch.setattr(direction_mod, "check_deleted", lambda db, uid: False)
+    monkeypatch.setattr(loader_mod, "get_project_loader", lambda: _Loader())
+    monkeypatch.setattr(direction_mod, "set_diagram_error",
+                        lambda *a, **k: pytest.fail("лист уведён в ERROR"))
+
+    result = direction_mod.task_classify_direction.run(str(UID))
+
+    assert result["status"] == "skipped"
+    assert not loaded
+    assert diagram.status is DiagramStatus.VALIDATING_BBOX
+
+
 # Имена-литералы в коде сервера, которые НЕ являются выходами этапов листа.
 NOT_STAGE_OUTPUTS = {
     "image.png": "оригинал листа — откат его не трогает",

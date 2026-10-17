@@ -69,7 +69,7 @@ def task_classify_direction(self, diagram_uid: str):
         dict со статусом и статистикой.
     """
     from app.db.session import SessionLocal
-    from app.models import Diagram
+    from app.models import Diagram, DiagramStatus
     from app.models.stage import StageType
     from app.services.project_loader import get_project_loader
 
@@ -98,6 +98,17 @@ def task_classify_direction(self, diagram_uid: str):
         if check_deleted(db, diagram_uid):
             logger.info("Diagram %s deleted, aborting direction classification", diagram_uid)
             return {"status": "deleted", "diagram_uid": diagram_uid}
+
+        # Цепочку «направление → сегментация» ставит подтверждение разметки при
+        # SEGMENTING. Переоткрытие CVAT уводит лист в VALIDATING_BBOX и снимает
+        # coco_validated.json, а задачу в очереди не отзывает (строки стадии у неё
+        # ещё нет). Без проверки она падала на входе, и set_diagram_error ставил
+        # ERROR листу, который оператор правит в CVAT. Та же проверка, что у
+        # сегментации (`worker/tasks/segmentation.py`).
+        if diagram.status not in (DiagramStatus.SEGMENTING, DiagramStatus.ERROR):
+            logger.info("Diagram %s status is %s, expected SEGMENTING — skipping direction",
+                        diagram_uid, diagram.status.value)
+            return {"status": "skipped", "diagram_uid": diagram_uid}
 
         # ===== 2. Конфиг проекта, проверка включённости =====
         loader = get_project_loader()

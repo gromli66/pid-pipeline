@@ -559,10 +559,10 @@ async def reopen_bbox_validation(
             stage.error_message = "stopped: reopened bbox validation"
 
         # 2. Сбросить артефакты после detected (seg/skeleton + старый coco_validated).
-        # Через ОБЩУЮ функцию отката: она сносит строку и файл вместе. Раньше
+        # Через ОБЩИЕ функции отката: строки здесь, файлы — после коммита. Раньше
         # здесь удалялись только строки, и `graph_canvas.json` оставался сиротой
         # со своим `operator_saved` — раскладка читает холст с диска и мимо БД.
-        from app.api.rollback import _artifacts_to_delete, purge_artifacts
+        from app.api.rollback import _artifacts_to_delete, purge_artifacts, unlink_artifact_files
         art_types = _artifacts_to_delete(DiagramStatus.DETECTED)
         deleted = await purge_artifacts(uid, art_types, db)
 
@@ -571,6 +571,9 @@ async def reopen_bbox_validation(
         diagram.error_message = None
         diagram.error_stage = None
         await db.commit()
+
+        # 4. Диск — только после коммита: строку откатит транзакция, файл не вернуть.
+        unlink_artifact_files(uid, art_types)
 
     browser_url = _get_cvat_browser_url()
     cvat_url = f"{browser_url}/tasks/{diagram.cvat_task_id}/jobs/{diagram.cvat_job_id}"
