@@ -257,7 +257,9 @@ def test_canvas_artifacts_are_no_longer_owned_by_completed():
     граница, и `_STAGE_ARTIFACTS` про него не знает вовсе.
     """
     owned = set(_STAGE_ARTIFACTS[DiagramStatus.COMPLETED])
-    assert owned == {ArtifactType.FXML}
+    # PRTX — с п. 25 плана работ 17.10: собирается из FXML и без отката
+    # оставался «готовым» после возврата за финал.
+    assert owned == {ArtifactType.FXML, ArtifactType.PRTX}
     assert not (CANVAS_ARTIFACTS & owned)
 
 
@@ -377,18 +379,18 @@ def test_missing_diagram_is_404(storage, layout):
 # Ожидание СНЯТО ЧТЕНИЕМ `_STAGE_ARTIFACTS`, а не вычислено из него: таблица
 # ниже — независимый литерал, и правка кода без правки таблицы краснеет здесь.
 DOOMED_BY_TARGET = {
-    # Н1: возврат НА привязку холст не трогает — только FXML.
-    "ocr_bound": {ArtifactType.FXML},
-    "ocr_completed": {ArtifactType.OCR_VALIDATION, ArtifactType.FXML,
+    # Н1: возврат НА привязку холст не трогает — только FXML (и PRTX с п. 25).
+    "ocr_bound": {ArtifactType.FXML, ArtifactType.PRTX},
+    "ocr_completed": {ArtifactType.OCR_VALIDATION, ArtifactType.FXML, ArtifactType.PRTX,
                       ArtifactType.GRAPH_CANVAS, ArtifactType.RESIDUAL_DEFECTS},
     "contours_validated": {ArtifactType.OCR_CLEANED, ArtifactType.OCR_RESULT,
                            ArtifactType.OCR_BINDING, ArtifactType.OCR_VALIDATION,
-                           ArtifactType.FXML, ArtifactType.GRAPH_CANVAS,
+                           ArtifactType.FXML, ArtifactType.PRTX, ArtifactType.GRAPH_CANVAS,
                            ArtifactType.RESIDUAL_DEFECTS},
     "validated_graph": {ArtifactType.CONTOURS_AUTO, ArtifactType.CONTOURS_VALIDATED,
                         ArtifactType.OCR_CLEANED, ArtifactType.OCR_RESULT,
                         ArtifactType.OCR_BINDING, ArtifactType.OCR_VALIDATION,
-                        ArtifactType.FXML, ArtifactType.GRAPH_CANVAS,
+                        ArtifactType.FXML, ArtifactType.PRTX, ArtifactType.GRAPH_CANVAS,
                         ArtifactType.RESIDUAL_DEFECTS},
 }
 

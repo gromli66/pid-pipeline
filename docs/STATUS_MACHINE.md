@@ -228,24 +228,26 @@ _STAGE_ORDER = [
 
 ### Артефакты по этапам (_STAGE_ARTIFACTS)
 
-Каждый этап владеет набором артефактов. При откате удаляются все артефакты этапов **после** target:
+Каждый этап владеет набором артефактов. При откате удаляются все артефакты этапов **после** target — **строки БД вместе с файлами на диске** (с п. 25 плана работ 2026-10-17; до него файлы снимались только у холста и контуров, и, например, `pipe_mask_refined.png` или `points_validated.json` приезжали после отката и пересчёта из прошлого поколения):
 
-| Этап | Артефакты |
-|------|----------|
-| `DETECTED` | `YOLO_PREDICTED`, `COCO_PREDICTED`, `DETECTION_OVERLAY` |
-| `VALIDATED_BBOX` | `YOLO_VALIDATED`, `COCO_VALIDATED` |
-| `SKELETONIZED` | `NODE_MASK`, `PIPE_MASK`, `SEGMENTATION_OVERLAY`, `SKELETON`, `SKELETON_MASK` |
-| `VALIDATED_MASKS` | `PIPE_MASK_VALIDATED` |
-| `SKELETONIZED_FINAL` | `SKELETON_FINAL`, `PIPE_MASK_REFINED` |
-| `DETECTED_JUNCTIONS` | `JUNCTION_MASK`, `BRIDGE_MASK` |
-| `VALIDATED_JUNCTIONS` | `JUNCTION_MASK_VALIDATED`, `BRIDGE_MASK_VALIDATED` |
-| `BUILT` | `GRAPH_JSON`, `GRAPH_OVERLAY` |
-| `VALIDATED_GRAPH` | `GRAPH_VALIDATED` |
-| `CONTOURS_EXTRACTED` | `CONTOURS_AUTO` |
-| `CONTOURS_VALIDATED` | `CONTOURS_VALIDATED` |
-| `OCR_COMPLETED` | `OCR_CLEANED`, `OCR_RESULT`, `OCR_BINDING` |
-| `OCR_BOUND` | `OCR_VALIDATION` |
-| `COMPLETED` | `FXML` |
+| Этап | Артефакты | Файлы на диске (`storage/diagrams/{uid}/…`) |
+|------|----------|------|
+| `DETECTED` | `YOLO_PREDICTED`, `COCO_PREDICTED`, `DETECTION_OVERLAY` | `detection/yolo_predicted.txt`, `coco_predicted.json` |
+| `VALIDATED_BBOX` | `YOLO_VALIDATED`, `COCO_VALIDATED` | `detection/yolo_validated.txt`, `coco_validated.json` |
+| `SKELETONIZED` | `NODE_MASK`, `PIPE_MASK`, `SEGMENTATION_OVERLAY`, `SKELETON`, `SKELETON_MASK` | `segmentation/node_mask.png`, `pipe_mask.png`, `segmentation_overlay.png`; `skeleton/skeleton.png`, `skeleton_mask.png` |
+| `VALIDATED_MASKS` | `PIPE_MASK_VALIDATED` | `segmentation/pipe_mask_validated.png` |
+| `SKELETONIZED_FINAL` | `SKELETON_FINAL`, `PIPE_MASK_REFINED` | `skeleton/skeleton_final.png`, `segmentation/pipe_mask_refined.png` |
+| `DETECTED_JUNCTIONS` | `JUNCTION_MASK`, `BRIDGE_MASK`, `JUNCTION_POINTS` | `junction/junction_mask.png`, `bridge_mask.png`, `points.json`, `visualization.png` |
+| `VALIDATED_JUNCTIONS` | `JUNCTION_MASK_VALIDATED`, `BRIDGE_MASK_VALIDATED`, `JUNCTION_POINTS_VALIDATED` | `junction/*_validated.png`, `points_validated.json` |
+| `BUILT` | `GRAPH_JSON`, `GRAPH_OVERLAY` | `graph/graph.json`, `graph_raw_preprocess.json` (дамп сборки, без строки), `graph_overlay.png` |
+| `VALIDATED_GRAPH` | `GRAPH_VALIDATED` | `graph/graph_validated.json` |
+| `CONTOURS_EXTRACTED` | `CONTOURS_AUTO` | `contours/contours_auto.json` |
+| `CONTOURS_VALIDATED` | `CONTOURS_VALIDATED` | `contours/contours_validated.json`, `contours_training.json` (без строки) |
+| `OCR_COMPLETED` | `OCR_CLEANED`, `OCR_RESULT`, `OCR_BINDING` | `ocr/ocr_result.json`, `ocr_binding/ocr_binding.json` |
+| `OCR_BOUND` | `OCR_VALIDATION` | `ocr_validation/ocr_validation.json` |
+| `COMPLETED` | `FXML`, `PRTX` | `fxml/diagram.fxml`, `diagram.prtx` |
+
+Файлы снимаются по канонической таблице `_ARTIFACT_FILES` (`app/api/rollback.py`), **не по `Artifact.file_path`**: строка `ORIGINAL_CLEANED` хранит путь к самому `original/image.png`, и удаление «по пути строки» при откате к загрузке снесло бы лист. Папку `original/` откат не трогает никогда; откат за рамку возвращает `image.png` из `image_raw.png`. Типы без файлов на откате — `_NO_FILE_ON_ROLLBACK` с причиной. Новый выход этапа обязан попасть в таблицу тем же коммитом — сторож `tests/test_rollback_stage_files.py::test_every_written_file_is_registered` (по литералам имён файлов в коде сервера).
 
 Холст «Ручной правки» (`GRAPH_CANVAS` и легаси-спутник `RESIDUAL_DEFECTS`) в этой таблице **не значится** — своей стадии у него нет (его `done_status` — `GENERATING_FXML`, а он не стабильный этап). У него отдельный список `_CANVAS_ARTIFACTS` и своя граница: см. ниже.
 

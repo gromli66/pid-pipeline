@@ -74,10 +74,14 @@ _STAGE_ARTIFACTS = {
     DiagramStatus.DETECTED_JUNCTIONS: [
         ArtifactType.JUNCTION_MASK,
         ArtifactType.BRIDGE_MASK,
+        ArtifactType.JUNCTION_POINTS,
     ],
     DiagramStatus.VALIDATED_JUNCTIONS: [
         ArtifactType.JUNCTION_MASK_VALIDATED,
         ArtifactType.BRIDGE_MASK_VALIDATED,
+        # Клиент берёт эти точки РАНЬШЕ модельных (`ui/tabs/junction_tab.py`):
+        # переживший откат файл показывал центры прошлого поколения (п. 25).
+        ArtifactType.JUNCTION_POINTS_VALIDATED,
     ],
     DiagramStatus.BUILT: [
         ArtifactType.GRAPH_JSON,
@@ -102,6 +106,7 @@ _STAGE_ARTIFACTS = {
     ],
     DiagramStatus.COMPLETED: [
         ArtifactType.FXML,
+        ArtifactType.PRTX,   # собирается из FXML; без отката оставался «готовым»
     ],
 }
 
@@ -129,9 +134,15 @@ _CANVAS_ARTIFACTS = [
 #: Файлы холста на диске. Строка БД и файл сносятся ВМЕСТЕ — см. `purge_artifacts`.
 _CANVAS_FILES = ("graph_canvas.json", "residual_defects.json")
 
-#: Артефакты, у которых есть ЧИТАТЕЛИ ПО ПУТИ — мимо строки `Artifact`. Файл
-#: такого артефакта обязан сноситься вместе со строкой, иначе он остаётся
-#: сиротой: клиент его не покажет (он ходит по БД), а конвейер прочитает.
+#: Файлы на диске по типу артефакта: `(подкаталог, имя)`. Файл сносится ВМЕСТЕ
+#: со строкой, иначе он остаётся сиротой: клиент его не покажет (он ходит по
+#: БД), а конвейер прочитает ПО ПУТИ.
+#:
+#: До п. 25 плана работ 17.10 таблица знала четыре типа (холст и контуры), и
+#: после отката на диске оставались файлы ещё 26 типов. Часть из них читается
+#: по пути: `pipe_mask_refined.png` перекрёстки, граф и контуры берут первым,
+#: `points_validated.json` клиент берёт раньше модельных точек, — после отката
+#: и пересчёта такой файл приезжал из прошлого поколения.
 #:
 #: ⛔ Контуры попали сюда возвратом ревизии связки 3+5: блок 5 убрал `graph` из
 #: `_PRESERVE_CONTOURS_KEYS` («после пересборки контуры сбрасываются»), но
@@ -139,14 +150,61 @@ _CANVAS_FILES = ("graph_canvas.json", "residual_defects.json")
 #: оставались лежать, а читают их ТРИ потребителя по пути:
 #: `worker/tasks/layout.py` (влив в холст), `app/services/layout_dispatch.py`
 #: (sha), `worker/tasks/graph.py` (растровый enrich). Влив идёт по IoU, то есть
-#: контуры прошлого поколения молча садились на узлы нового — ровно тот
-#: механизм, ради которого ключ и убирали. Тот же класс сироты, что
-#: `graph_canvas.json` до pains-3, и то же лекарство.
-_ORPHAN_FILES = {
-    ArtifactType.GRAPH_CANVAS: ("graph", "graph_canvas.json"),
-    ArtifactType.RESIDUAL_DEFECTS: ("graph", "residual_defects.json"),
-    ArtifactType.CONTOURS_VALIDATED: ("contours", "contours_validated.json"),
-    ArtifactType.CONTOURS_AUTO: ("contours", "contours_auto.json"),
+#: контуры прошлого поколения молча садились на узлы нового.
+#:
+#: ⛔ Путь — канонический, из этой таблицы, а НЕ `Artifact.file_path`: строка
+#: `ORIGINAL_CLEANED` хранит путь к САМОМУ `original/image.png`
+#: (`app/api/frame.py`), и удаление «по пути строки» при откате к загрузке
+#: снесло бы лист. Папку `original/` таблица не содержит (заперто тестом).
+#:
+#: Файлы БЕЗ строки идут с типом своего этапа: отладочный дамп сборки
+#: `graph_raw_preprocess.json` — с графом, `visualization.png` — с перекрёстками,
+#: обучающая выгрузка `contours_training.json` — с проверенными контурами.
+#: Новый выход этапа обязан попасть сюда тем же коммитом — сторож
+#: `tests/test_rollback_stage_files.py::test_every_written_file_is_registered`.
+_ARTIFACT_FILES = {
+    ArtifactType.YOLO_PREDICTED: (("detection", "yolo_predicted.txt"),),
+    ArtifactType.COCO_PREDICTED: (("detection", "coco_predicted.json"),),
+    ArtifactType.YOLO_VALIDATED: (("detection", "yolo_validated.txt"),),
+    ArtifactType.COCO_VALIDATED: (("detection", "coco_validated.json"),),
+    ArtifactType.NODE_MASK: (("segmentation", "node_mask.png"),),
+    ArtifactType.PIPE_MASK: (("segmentation", "pipe_mask.png"),),
+    ArtifactType.SEGMENTATION_OVERLAY: (("segmentation", "segmentation_overlay.png"),),
+    ArtifactType.SKELETON: (("skeleton", "skeleton.png"),),
+    ArtifactType.SKELETON_MASK: (("skeleton", "skeleton_mask.png"),),
+    ArtifactType.PIPE_MASK_VALIDATED: (("segmentation", "pipe_mask_validated.png"),),
+    ArtifactType.SKELETON_FINAL: (("skeleton", "skeleton_final.png"),),
+    ArtifactType.PIPE_MASK_REFINED: (("segmentation", "pipe_mask_refined.png"),),
+    ArtifactType.JUNCTION_MASK: (("junction", "junction_mask.png"),
+                                 ("junction", "visualization.png")),
+    ArtifactType.BRIDGE_MASK: (("junction", "bridge_mask.png"),),
+    ArtifactType.JUNCTION_POINTS: (("junction", "points.json"),),
+    ArtifactType.JUNCTION_MASK_VALIDATED: (("junction", "junction_mask_validated.png"),),
+    ArtifactType.BRIDGE_MASK_VALIDATED: (("junction", "bridge_mask_validated.png"),),
+    ArtifactType.JUNCTION_POINTS_VALIDATED: (("junction", "points_validated.json"),),
+    ArtifactType.GRAPH_JSON: (("graph", "graph.json"),
+                              ("graph", "graph_raw_preprocess.json")),
+    ArtifactType.GRAPH_OVERLAY: (("graph", "graph_overlay.png"),),
+    ArtifactType.GRAPH_VALIDATED: (("graph", "graph_validated.json"),),
+    ArtifactType.GRAPH_CANVAS: (("graph", "graph_canvas.json"),),
+    ArtifactType.RESIDUAL_DEFECTS: (("graph", "residual_defects.json"),),
+    ArtifactType.CONTOURS_AUTO: (("contours", "contours_auto.json"),),
+    ArtifactType.CONTOURS_VALIDATED: (("contours", "contours_validated.json"),
+                                      ("contours", "contours_training.json")),
+    ArtifactType.OCR_RESULT: (("ocr", "ocr_result.json"),),
+    ArtifactType.OCR_BINDING: (("ocr_binding", "ocr_binding.json"),),
+    ArtifactType.OCR_VALIDATION: (("ocr_validation", "ocr_validation.json"),),
+    ArtifactType.FXML: (("fxml", "diagram.fxml"),),
+    ArtifactType.PRTX: (("fxml", "diagram.prtx"),),
+}
+
+#: Типы, файлы которых откат НЕ сносит, — с причиной.
+_NO_FILE_ON_ROLLBACK = {
+    ArtifactType.ORIGINAL_IMAGE: "оригинал листа: откат его не удаляет никогда",
+    ArtifactType.ORIGINAL_CLEANED: "указывает на сам original/image.png; сырой "
+                                   "возвращается из image_raw.png в rollback_diagram",
+    ArtifactType.DETECTION_OVERLAY: "не пишется нигде (опись 2026-10-17)",
+    ArtifactType.OCR_CLEANED: "не пишется нигде (опись 2026-10-17)",
 }
 
 #: Цель отката, начиная с которой холст переживает возврат.
@@ -243,24 +301,22 @@ def _unlink_orphan_files(uid: UUID, art_types) -> None:
     из ФАЙЛА (`worker/tasks/layout.py`) и при нём выбрасывает свой результат:
     откат звал пересчёт с force=True, тот честно считал и молча ничего не писал.
 
-    Тот же счёт у контуров (возврат ревизии связки 3+5), поэтому перечень стал
-    таблицей `_ORPHAN_FILES`: сносится ровно то, чья СТРОКА в этом же вызове
-    снимается, — «файл без строки» опаснее удалённого.
+    Тот же счёт у контуров (возврат ревизии связки 3+5), а с п. 25 — у всех
+    типов, поэтому перечень — таблица `_ARTIFACT_FILES`: сносится ровно то, чья
+    СТРОКА в этом же вызове снимается, — «файл без строки» опаснее удалённого.
     """
     from app.services.storage import StorageService
     base = StorageService().base_path / str(uid)
     for art_type in art_types:
-        location = _ORPHAN_FILES.get(art_type)
-        if location is None:
-            continue
-        f = base / location[0] / location[1]
-        try:
-            f.unlink()
-            logger.info("rollback %s: снят %s", uid, f.name)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.warning("rollback %s: %s не удалён (%s)", uid, f.name, exc)
+        for subdir, name in _ARTIFACT_FILES.get(art_type, ()):
+            f = base / subdir / name
+            try:
+                f.unlink()
+                logger.info("rollback %s: снят %s/%s", uid, subdir, name)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("rollback %s: %s/%s не удалён (%s)", uid, subdir, name, exc)
 
 
 async def purge_artifacts(uid: UUID, art_types: list, db) -> int:
