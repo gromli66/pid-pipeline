@@ -257,7 +257,9 @@ def test_canvas_artifacts_are_no_longer_owned_by_completed():
     граница, и `_STAGE_ARTIFACTS` про него не знает вовсе.
     """
     owned = set(_STAGE_ARTIFACTS[DiagramStatus.COMPLETED])
-    assert owned == {ArtifactType.FXML}
+    # PRTX — с п. 25 плана работ 17.10: собирается из FXML и без отката
+    # оставался «готовым» после возврата за финал.
+    assert owned == {ArtifactType.FXML, ArtifactType.PRTX}
     assert not (CANVAS_ARTIFACTS & owned)
 
 
@@ -377,18 +379,18 @@ def test_missing_diagram_is_404(storage, layout):
 # Ожидание СНЯТО ЧТЕНИЕМ `_STAGE_ARTIFACTS`, а не вычислено из него: таблица
 # ниже — независимый литерал, и правка кода без правки таблицы краснеет здесь.
 DOOMED_BY_TARGET = {
-    # Н1: возврат НА привязку холст не трогает — только FXML.
-    "ocr_bound": {ArtifactType.FXML},
-    "ocr_completed": {ArtifactType.OCR_VALIDATION, ArtifactType.FXML,
+    # Н1: возврат НА привязку холст не трогает — только FXML (и PRTX с п. 25).
+    "ocr_bound": {ArtifactType.FXML, ArtifactType.PRTX},
+    "ocr_completed": {ArtifactType.OCR_VALIDATION, ArtifactType.FXML, ArtifactType.PRTX,
                       ArtifactType.GRAPH_CANVAS, ArtifactType.RESIDUAL_DEFECTS},
     "contours_validated": {ArtifactType.OCR_CLEANED, ArtifactType.OCR_RESULT,
                            ArtifactType.OCR_BINDING, ArtifactType.OCR_VALIDATION,
-                           ArtifactType.FXML, ArtifactType.GRAPH_CANVAS,
+                           ArtifactType.FXML, ArtifactType.PRTX, ArtifactType.GRAPH_CANVAS,
                            ArtifactType.RESIDUAL_DEFECTS},
     "validated_graph": {ArtifactType.CONTOURS_AUTO, ArtifactType.CONTOURS_VALIDATED,
                         ArtifactType.OCR_CLEANED, ArtifactType.OCR_RESULT,
                         ArtifactType.OCR_BINDING, ArtifactType.OCR_VALIDATION,
-                        ArtifactType.FXML, ArtifactType.GRAPH_CANVAS,
+                        ArtifactType.FXML, ArtifactType.PRTX, ArtifactType.GRAPH_CANVAS,
                         ArtifactType.RESIDUAL_DEFECTS},
 }
 
@@ -577,10 +579,14 @@ def test_cvat_reopen_deletes_the_canvas_file_too(storage, monkeypatch):
     удалял только строки. Осиротевший `graph_canvas.json` нёс `operator_saved`,
     который читают `worker/tasks/layout.py` и `app/services/layout_dispatch.py`.
 
-    Тест судит НАСТОЯЩУЮ `purge_artifacts`, а не текст исходника: сторож по
-    исходнику проверял бы форму, а не решение.
+    Тест судит НАСТОЯЩИЕ функции, а не текст исходника: сторож по исходнику
+    проверял бы форму, а не решение.
+
+    С п. 25 (red-team 17.10) договор двухшаговый: `purge_artifacts` снимает
+    строки в открытой транзакции, файлы — `unlink_artifact_files` ПОСЛЕ коммита
+    вызывающего, иначе сбой коммита оставлял лист без файлов.
     """
-    from app.api.rollback import purge_artifacts
+    from app.api.rollback import purge_artifacts, unlink_artifact_files
 
     doomed = _artifacts_to_delete(DiagramStatus.DETECTED)
     assert CANVAS_ARTIFACTS <= set(doomed), "цель `detected` холст не сносит"
@@ -592,6 +598,10 @@ def test_cvat_reopen_deletes_the_canvas_file_too(storage, monkeypatch):
     deleted = asyncio.run(purge_artifacts(UID, doomed, db))
 
     assert deleted == 1
+    for name in CANVAS_FILES:
+        assert (storage / name).exists(), f"{name} удалён до коммита"
+
+    unlink_artifact_files(UID, doomed)
     for name in CANVAS_FILES:
         assert not (storage / name).exists(), f"{name} остался сиротой"
 

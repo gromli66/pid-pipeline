@@ -74,10 +74,14 @@ _STAGE_ARTIFACTS = {
     DiagramStatus.DETECTED_JUNCTIONS: [
         ArtifactType.JUNCTION_MASK,
         ArtifactType.BRIDGE_MASK,
+        ArtifactType.JUNCTION_POINTS,
     ],
     DiagramStatus.VALIDATED_JUNCTIONS: [
         ArtifactType.JUNCTION_MASK_VALIDATED,
         ArtifactType.BRIDGE_MASK_VALIDATED,
+        # Клиент берёт эти точки РАНЬШЕ модельных (`ui/tabs/junction_tab.py`):
+        # переживший откат файл показывал центры прошлого поколения (п. 25).
+        ArtifactType.JUNCTION_POINTS_VALIDATED,
     ],
     DiagramStatus.BUILT: [
         ArtifactType.GRAPH_JSON,
@@ -102,6 +106,7 @@ _STAGE_ARTIFACTS = {
     ],
     DiagramStatus.COMPLETED: [
         ArtifactType.FXML,
+        ArtifactType.PRTX,   # строится из GRAPH_VALIDATED на финале; без отката оставался «готовым»
     ],
 }
 
@@ -129,9 +134,15 @@ _CANVAS_ARTIFACTS = [
 #: Файлы холста на диске. Строка БД и файл сносятся ВМЕСТЕ — см. `purge_artifacts`.
 _CANVAS_FILES = ("graph_canvas.json", "residual_defects.json")
 
-#: Артефакты, у которых есть ЧИТАТЕЛИ ПО ПУТИ — мимо строки `Artifact`. Файл
-#: такого артефакта обязан сноситься вместе со строкой, иначе он остаётся
-#: сиротой: клиент его не покажет (он ходит по БД), а конвейер прочитает.
+#: Файлы на диске по типу артефакта: `(подкаталог, имя)`. Файл сносится ВМЕСТЕ
+#: со строкой, иначе он остаётся сиротой: клиент его не покажет (он ходит по
+#: БД), а конвейер прочитает ПО ПУТИ.
+#:
+#: До п. 25 плана работ 17.10 таблица знала четыре типа (холст и контуры), и
+#: после отката на диске оставались файлы ещё 26 типов. Часть из них читается
+#: по пути: `pipe_mask_refined.png` перекрёстки, граф и контуры берут первым,
+#: `points_validated.json` клиент берёт раньше модельных точек, — после отката
+#: и пересчёта такой файл приезжал из прошлого поколения.
 #:
 #: ⛔ Контуры попали сюда возвратом ревизии связки 3+5: блок 5 убрал `graph` из
 #: `_PRESERVE_CONTOURS_KEYS` («после пересборки контуры сбрасываются»), но
@@ -139,14 +150,73 @@ _CANVAS_FILES = ("graph_canvas.json", "residual_defects.json")
 #: оставались лежать, а читают их ТРИ потребителя по пути:
 #: `worker/tasks/layout.py` (влив в холст), `app/services/layout_dispatch.py`
 #: (sha), `worker/tasks/graph.py` (растровый enrich). Влив идёт по IoU, то есть
-#: контуры прошлого поколения молча садились на узлы нового — ровно тот
-#: механизм, ради которого ключ и убирали. Тот же класс сироты, что
-#: `graph_canvas.json` до pains-3, и то же лекарство.
-_ORPHAN_FILES = {
-    ArtifactType.GRAPH_CANVAS: ("graph", "graph_canvas.json"),
-    ArtifactType.RESIDUAL_DEFECTS: ("graph", "residual_defects.json"),
-    ArtifactType.CONTOURS_VALIDATED: ("contours", "contours_validated.json"),
-    ArtifactType.CONTOURS_AUTO: ("contours", "contours_auto.json"),
+#: контуры прошлого поколения молча садились на узлы нового.
+#:
+#: ⛔ Путь — канонический, из этой таблицы, а НЕ `Artifact.file_path`: строка
+#: `ORIGINAL_CLEANED` хранит путь к САМОМУ `original/image.png`
+#: (`app/api/frame.py`), и удаление «по пути строки» при откате к загрузке
+#: снесло бы лист. Папку `original/` таблица не содержит (заперто тестом).
+#:
+#: Файлы БЕЗ строки идут с типом своего этапа: отладочный дамп сборки
+#: `graph_raw_preprocess.json` — с графом, `visualization.png` — с перекрёстками.
+#: Новый выход этапа обязан попасть сюда (или в `_FILES_KEPT_ON_ROLLBACK` с
+#: причиной) тем же коммитом — сторож
+#: `tests/test_rollback_stage_files.py::test_every_written_file_is_registered`.
+_ARTIFACT_FILES = {
+    ArtifactType.YOLO_PREDICTED: (("detection", "yolo_predicted.txt"),),
+    ArtifactType.COCO_PREDICTED: (("detection", "coco_predicted.json"),),
+    ArtifactType.YOLO_VALIDATED: (("detection", "yolo_validated.txt"),),
+    ArtifactType.COCO_VALIDATED: (("detection", "coco_validated.json"),),
+    ArtifactType.NODE_MASK: (("segmentation", "node_mask.png"),),
+    ArtifactType.PIPE_MASK: (("segmentation", "pipe_mask.png"),),
+    ArtifactType.SEGMENTATION_OVERLAY: (("segmentation", "segmentation_overlay.png"),),
+    ArtifactType.SKELETON: (("skeleton", "skeleton.png"),),
+    ArtifactType.SKELETON_MASK: (("skeleton", "skeleton_mask.png"),),
+    ArtifactType.PIPE_MASK_VALIDATED: (("segmentation", "pipe_mask_validated.png"),),
+    ArtifactType.SKELETON_FINAL: (("skeleton", "skeleton_final.png"),),
+    ArtifactType.PIPE_MASK_REFINED: (("segmentation", "pipe_mask_refined.png"),),
+    ArtifactType.JUNCTION_MASK: (("junction", "junction_mask.png"),
+                                 ("junction", "visualization.png")),
+    ArtifactType.BRIDGE_MASK: (("junction", "bridge_mask.png"),),
+    ArtifactType.JUNCTION_POINTS: (("junction", "points.json"),),
+    ArtifactType.JUNCTION_MASK_VALIDATED: (("junction", "junction_mask_validated.png"),),
+    ArtifactType.BRIDGE_MASK_VALIDATED: (("junction", "bridge_mask_validated.png"),),
+    ArtifactType.JUNCTION_POINTS_VALIDATED: (("junction", "points_validated.json"),),
+    ArtifactType.GRAPH_JSON: (("graph", "graph.json"),
+                              ("graph", "graph_raw_preprocess.json")),
+    ArtifactType.GRAPH_OVERLAY: (("graph", "graph_overlay.png"),),
+    ArtifactType.GRAPH_VALIDATED: (("graph", "graph_validated.json"),),
+    ArtifactType.GRAPH_CANVAS: (("graph", "graph_canvas.json"),),
+    ArtifactType.RESIDUAL_DEFECTS: (("graph", "residual_defects.json"),),
+    ArtifactType.CONTOURS_AUTO: (("contours", "contours_auto.json"),),
+    ArtifactType.CONTOURS_VALIDATED: (("contours", "contours_validated.json"),),
+    ArtifactType.OCR_BINDING: (("ocr_binding", "ocr_binding.json"),),
+    ArtifactType.FXML: (("fxml", "diagram.fxml"),),
+    ArtifactType.PRTX: (("fxml", "diagram.prtx"),),
+}
+
+#: Файлы этапов, которые откат оставляет на диске, хотя их строки снимает.
+#: Решение Максима 2026-10-18 «сохранять до п. 27а»: ручной труд и дорогой счёт
+#: не должны пропадать без копии, пока не действует правило 27а.3 («текст
+#: снимается только откатом к рамке/загрузке или поворотом листа»). Строки
+#: уходят как раньше, следующий прогон этапа файл перезапишет; читателей по пути,
+#: которые взяли бы его без строки, нет (опись 2026-10-17).
+_FILES_KEPT_ON_ROLLBACK = {
+    ("contours", "contours_training.json"): "обучающая выгрузка ручных полигонов SAM2 — "
+                                            "последняя копия контуров оператора",
+    ("ocr", "ocr_result.json"): "распознавание — ~17 мин CPU на лист",
+    ("ocr_validation", "ocr_validation.json"): "правки текста оператором",
+}
+
+#: Типы, файлы которых откат НЕ сносит, — с причиной.
+_NO_FILE_ON_ROLLBACK = {
+    ArtifactType.ORIGINAL_IMAGE: "оригинал листа: откат его не удаляет никогда",
+    ArtifactType.ORIGINAL_CLEANED: "указывает на сам original/image.png; сырой "
+                                   "возвращается из image_raw.png в rollback_diagram",
+    ArtifactType.DETECTION_OVERLAY: "не пишется нигде (опись 2026-10-17)",
+    ArtifactType.OCR_CLEANED: "не пишется нигде (опись 2026-10-17)",
+    ArtifactType.OCR_RESULT: "файл живёт до п. 27а — _FILES_KEPT_ON_ROLLBACK",
+    ArtifactType.OCR_VALIDATION: "файл живёт до п. 27а — _FILES_KEPT_ON_ROLLBACK",
 }
 
 #: Цель отката, начиная с которой холст переживает возврат.
@@ -235,43 +305,46 @@ def _artifacts_to_delete(
     return types
 
 
-def _unlink_orphan_files(uid: UUID, art_types) -> None:
-    """Снести с диска файлы тех артефактов, у которых есть читатели ПО ПУТИ.
+def unlink_artifact_files(uid: UUID, art_types) -> None:
+    """Снести с диска файлы артефактов, чьи строки сняты. Звать ПОСЛЕ коммита.
 
     Раньше удалялась только строка `Artifact`, а `graph_canvas.json` оставался
     лежать — и вместе с ним флаг `operator_saved`. Задача раскладки читает флаг
     из ФАЙЛА (`worker/tasks/layout.py`) и при нём выбрасывает свой результат:
     откат звал пересчёт с force=True, тот честно считал и молча ничего не писал.
 
-    Тот же счёт у контуров (возврат ревизии связки 3+5), поэтому перечень стал
-    таблицей `_ORPHAN_FILES`: сносится ровно то, чья СТРОКА в этом же вызове
-    снимается, — «файл без строки» опаснее удалённого.
+    Тот же счёт у контуров (возврат ревизии связки 3+5), а с п. 25 — у всех
+    типов, поэтому перечень — таблица `_ARTIFACT_FILES`: сносится ровно то, чья
+    СТРОКА в этом же вызове снимается, — «файл без строки» опаснее удалённого.
+
+    ⛔ Только после `commit` (red-team 17.10): строку откатит транзакция, а файл
+    не вернуть. Удаление до коммита при сбое БД оставляло лист со строками и
+    статусом, но без файлов — в том числе плодов ручного труда. Сбой удаления
+    после коммита оставляет сироту, которую снимет следующий откат.
     """
     from app.services.storage import StorageService
     base = StorageService().base_path / str(uid)
     for art_type in art_types:
-        location = _ORPHAN_FILES.get(art_type)
-        if location is None:
-            continue
-        f = base / location[0] / location[1]
-        try:
-            f.unlink()
-            logger.info("rollback %s: снят %s", uid, f.name)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.warning("rollback %s: %s не удалён (%s)", uid, f.name, exc)
+        for subdir, name in _ARTIFACT_FILES.get(art_type, ()):
+            f = base / subdir / name
+            try:
+                f.unlink()
+                logger.info("rollback %s: снят %s/%s", uid, subdir, name)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("rollback %s: %s/%s не удалён (%s)", uid, subdir, name, exc)
 
 
 async def purge_artifacts(uid: UUID, art_types: list, db) -> int:
-    """Снять артефакты: строки БД и осиротевшие файлы ВМЕСТЕ. Вернуть число строк.
+    """Снять строки артефактов в открытой транзакции. Вернуть число строк.
 
     Общая точка для отката по бусине и для переоткрытия валидации CVAT
-    (`app/api/cvat.py`), который раньше сносил только строки. Осиротевший
-    `graph_canvas.json` опаснее удалённого: раскладка читает холст С ДИСКА и
-    МИМО строки (`app/services/layout_dispatch.py`), видит в нём чужой
-    `operator_saved` и выбрасывает свой результат. Клиент при этом артефакт не
-    покажет вовсе — он ходит только по БД (`app/api/diagrams.py`).
+    (`app/api/cvat.py`), который раньше сносил только строки. Файлы тех же
+    типов вызывающий сносит `unlink_artifact_files` ПОСЛЕ своего коммита:
+    осиротевший `graph_canvas.json` опаснее удалённого — раскладка читает холст
+    С ДИСКА и МИМО строки (`app/services/layout_dispatch.py`), — но файл,
+    удалённый до неудавшегося коммита, не вернуть.
     """
     if not art_types:
         return 0
@@ -281,7 +354,6 @@ async def purge_artifacts(uid: UUID, art_types: list, db) -> int:
             Artifact.artifact_type.in_(art_types),
         )
     )
-    _unlink_orphan_files(uid, art_types)
     return result.rowcount
 
 
@@ -336,9 +408,18 @@ async def rollback_diagram(
                    f"is not ahead of target '{target_status}'",
         )
 
-    # Собрать типы артефактов для удаления и снести их вместе с файлами.
+    # Собрать типы артефактов для удаления и снять их строки; файлы — после коммита.
     art_types = _artifacts_to_delete(target, preserve_ocr=preserve_ocr, preserve_contours=preserve_contours)
     deleted_count = await purge_artifacts(uid, art_types, db)
+
+    # Установить статус
+    diagram.status = target
+    diagram.error_message = None
+    diagram.error_stage = None
+    await db.commit()
+
+    # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
+    unlink_artifact_files(uid, art_types)
 
     # Откат за этап рамки: вернуть сырое изображение в канонический image.png из
     # бэкапа image_raw.png (при очистке мы перезаписали image.png очищенным).
@@ -351,12 +432,6 @@ async def rollback_diagram(
         if raw.exists():
             shutil.copy2(str(raw), str(canon))
             raw.unlink()
-
-    # Установить статус
-    diagram.status = target
-    diagram.error_message = None
-    diagram.error_stage = None
-    await db.commit()
 
     # Откат проходит мимо точек запуска раскладки: вернуться можно на бусину
     # привязки, а она ПОСЛЕ контуров, и `complete_contour_validation` второй
