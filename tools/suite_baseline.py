@@ -85,6 +85,16 @@ exit 1, то есть «в наборе новый красный» (замер 
 Вердикты обоих путей печатаются в **stdout** — как у `layout_determinism.py`
 и `lint_gate.py` (пункт 1-30: форма у трёх стендов была одна, а поток разный,
 и вывод пересъёма разъезжался с выводом сверки в одном и том же логе).
+
+Быстрый режим `--check --fast` (пункт 55 плана работ 2026-10-17, `MEASUREMENTS
+§152`): весь не-UI набор одним процессом и каждый файл `tests/ui` своим,
+`FAST_WORKERS` параллельно. Полный прогон одним процессом идёт ~19 мин, из них
+~17.5 — UI-наборы, которые в одном процессе замедляют друг друга; по частям —
+~2 мин при том же составе красных. Вердикты и коды те же; своих отказов у
+режима три — часть повисла, умерла или потерялась (прогнано меньше, чем
+собрано), — все три «судить нечем». ⛔ Крахов Qt «в компании» (1-42, 1-46)
+быстрый режим не видит по построению, поэтому база снимается только полным
+прогоном, а полный прогон остаётся гейтом пачки и слияния (`WORKLIST` раздел Т).
 """
 from __future__ import annotations
 
@@ -97,6 +107,7 @@ import platform
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -187,6 +198,16 @@ TEST_TIMEOUT = 120
 RUN_TIMEOUT = 1800
 COLLECT_TIMEOUT = 300
 
+# Быстрый режим (пункт 55): потолок ОДНОЙ части и число параллельных частей.
+# Самая долгая часть — не-UI набор одним процессом, 68–70 с (замер 2026-10-17,
+# N = 3955); самый долгий UI-файл — 33 с. 300 с — это > 4× самой долгой части
+# (формула выше требует ≥ 2×) и всё ещё > TEST_TIMEOUT, чтобы дамп успел
+# назвать кадр. Зависшая часть стоит 5 минут, а не 30, как в полном режиме.
+# 8 частей параллельно: при 16 логических ядрах UI-файлы целиком — 61–64 с.
+FAST_PART_TIMEOUT = 300
+FAST_WORKERS = 8
+UI_DIR = "tests/ui/"
+
 PYTEST_RUN = ["-q", "--tb=no", "-rEf", "-p", "no:cacheprovider",
               "-o", f"faulthandler_timeout={TEST_TIMEOUT}"]
 PYTEST_COLLECT = ["-q", "--collect-only", "-p", "no:cacheprovider"]
@@ -262,6 +283,11 @@ def _pytest(args: list[str], timeout: float | None = None) -> tuple[str, int]:
     # PYTEST_ADDOPTS у родителя выпалывается: `-x` или `-k` из окружения
     # обрезали бы прогон, а обрезанный прогон — это ложное «позеленело».
     env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    # Qt без окон, как в CI (`tests.yml`): быстрый режим поднимает до восьми
+    # UI-процессов разом, и без этого они рисовали бы окна на столе. Режим
+    # задаётся здесь и для полного прогона — база обязана сниматься так же,
+    # как с ней потом сверяются.
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
     try:
         proc = subprocess.run(
             [sys.executable, "-X", "utf8", "-m", "pytest", *args],
@@ -533,7 +559,8 @@ def compare(base_red: set[str], cur_red: set[str]) -> tuple[list[str], list[str]
     return sorted(cur_red - base_red), sorted(base_red - cur_red)
 
 
-def verdict(red: set[str], totals: dict[str, int], run_rc: int) -> list[str]:
+def verdict(red: set[str], totals: dict[str, int], run_rc: int,
+            run_timeout: int = RUN_TIMEOUT) -> list[str]:
     """Причины «СУДИТЬ НЕЧЕМ» у самого прогона (пустой список = прогон состоялся).
 
     Порядок проверок важен: сначала «прогон вообще состоялся», потом уже
@@ -557,7 +584,7 @@ def verdict(red: set[str], totals: dict[str, int], run_rc: int) -> list[str]:
 
     if run_rc == RC_HUNG:
         fail.append(
-            f"прогон ЗАВИС: pytest не вернулся за {RUN_TIMEOUT} с и убит стендом. "
+            f"прогон ЗАВИС: pytest не вернулся за {run_timeout} с и убит стендом. "
             f"На чём повис — в дампе `faulthandler` ниже (окно одного теста "
             f"{TEST_TIMEOUT} с). Если дампа ниже НЕТ — зависание пришлось не "
             "на тест: на сбор, на финал сессии или на сам интерпретатор"
@@ -651,15 +678,92 @@ def _load_baseline() -> dict:
     return json.loads(BASELINE.read_text(encoding="utf-8"))
 
 
-def _measure() -> tuple[set[str], dict[str, int], int, dict[str, int], int, str, int]:
-    """Замер набора. Мерить оказалось нечем — «судить нечем» на ОБОИХ путях.
+# Итоговая строка ОДНОЙ части быстрого режима — строже, чем у `parse_totals`:
+# вся строка из «N слово, …» и « in N.NNs». ⛔ Часть, где все тесты упали
+# ошибкой, закрывается `1 error in 0.50s` — без `passed`/`failed`, и разбор
+# полного режима счёл бы её оборванной (у полного прогона зелёные есть всегда).
+_PART_SUMMARY = re.compile(r"^=*\s*((?:\d+ [a-z]+(?:, )?)+) in [\d.]+s\b")
+# Код pytest «в файле не собрано ни одного теста». Для ЧАСТИ он штатен: потерю
+# ловит `fast_coverage` сверкой с общим сбором, а не код возврата.
+RC_NO_TESTS = 5
 
-    До пункта 1-30 у `--check` тут была единица: считалось, что шаг CI
-    1 и 2 не различает. Он их и не различает — но обе не нулевые, значит
-    сборка краснеет одинаково, а вызывающий человек получает диагноз
-    «чини обстановку (это пункт 0.0), а не код».
+
+def parse_part_totals(text: str) -> dict[str, int] | None:
+    """Счётчики одной части быстрого режима; None — итоговой строки нет."""
+    for line in reversed(text.splitlines()):
+        if m := _PART_SUMMARY.match(line.strip()):
+            totals: dict[str, int] = {}
+            for count, kind in _TOTAL.findall(m.group(1)):
+                key = "errors" if kind == "error" else kind
+                totals[key] = totals.get(key, 0) + int(count)
+            return totals
+    return None
+
+
+def fast_parts(collect_text: str) -> list[list[str]]:
+    """Части быстрого прогона: не-UI одним процессом + каждый файл `tests/ui` своим.
+
+    UI-файлы берутся из того же сбора, по которому судится пол набора: файл
+    вне сбора не прогоняется и здесь, а файл из сбора не теряется молча —
+    его потерю ловит `fast_coverage`.
     """
-    run_text, run_rc = _pytest(PYTEST_RUN)
+    ui = sorted({m.group(1) for raw in collect_text.splitlines()
+                 if (m := _TEST_ID.match(raw.rstrip())) and m.group(1).startswith(UI_DIR)})
+    return [["tests", f"--ignore={UI_DIR.rstrip('/')}"], *([path] for path in ui)]
+
+
+def run_fast(collect_text: str) -> tuple[set[str], dict[str, int], str, int]:
+    """Прогон по частям -> (красные, счётчики, склейка вывода, код) в форме полного прогона.
+
+    Код склейки: повисла хоть одна часть — `RC_HUNG`; умерла — код первой
+    умершей; иначе 1, если есть упавшие, и 0. Счётчики пусты, если у живой
+    части нет итоговой строки, — `verdict()` скажет «вывод оборван».
+    ⛔ Части с отказом идут в склейке ПОСЛЕДНИМИ: `crash_excerpt` берёт
+    последний маркер, а медленный, но живой тест соседней части печатает
+    свой дамп и назвал бы не тот тест.
+    """
+    parts = fast_parts(collect_text)
+    with ThreadPoolExecutor(FAST_WORKERS) as pool:
+        outs = list(pool.map(lambda part: _pytest([*PYTEST_RUN, *part], FAST_PART_TIMEOUT), parts))
+
+    red: set[str] = set()
+    totals: dict[str, int] = {}
+    torn = False
+    healthy: list[str] = []
+    broken: list[str] = []
+    for part, (text, rc) in zip(parts, outs):
+        red |= parse_red(text)
+        part_totals = parse_part_totals(text)
+        bad = rc not in (*RUN_RC_OK, RC_NO_TESTS) or (rc in RUN_RC_OK and part_totals is None)
+        torn |= rc in RUN_RC_OK and part_totals is None
+        for key, value in (part_totals or {}).items():
+            totals[key] = totals.get(key, 0) + value
+        (broken if bad else healthy).append(
+            f"--- часть быстрого прогона: {' '.join(part)} · exit {rc} ---\n{text}")
+
+    rcs = [rc for _text, rc in outs]
+    dead = [rc for rc in rcs if rc not in (*RUN_RC_OK, RC_NO_TESTS, RC_HUNG)]
+    run_rc = RC_HUNG if RC_HUNG in rcs else dead[0] if dead else int(1 in rcs)
+    return red, ({} if torn else totals), "\n".join(healthy + broken), run_rc
+
+
+def fast_coverage(totals: dict[str, int], collected: int) -> list[str]:
+    """Своя ложь быстрого режима: прогнано меньше, чем собрано.
+
+    Файл, который в отдельном процессе не собрал ничего (код 5), не даёт ни
+    красных, ни счётчиков — склейка выглядит здоровой. Ошибки считаются
+    прогнанными: ошибка подготовки — это собранный тест; ошибка уборки даёт
+    лишнюю строку счёта, то есть «больше», а не «меньше» собранного.
+    """
+    ran = sum(totals.get(k, 0) for k in ("passed", "failed", "skipped", "errors", "xfailed", "xpassed"))
+    if totals and ran < collected:
+        return [f"быстрый режим потерял тесты: прогнано {ran} из собранных {collected} — "
+                "файл не собрал своих тестов в отдельном процессе (код 5) или выпал из разбиения"]
+    return []
+
+
+def _collect() -> str:
+    """Сбор набора; сломан или завис — «судить нечем» (выход из стенда)."""
     collect_text, collect_rc = _pytest(PYTEST_COLLECT, COLLECT_TIMEOUT)
     if collect_rc == RC_HUNG:
         # Отдельная ветка, а не «сбор сломан»: у зависшего сбора код возврата
@@ -676,9 +780,29 @@ def _measure() -> tuple[set[str], dict[str, int], int, dict[str, int], int, str,
         print(f"[СУДИТЬ НЕЧЕМ] сбор pytest сломан (exit {collect_rc}) — "
               f"это пункт 0.0, а не база")
         sys.exit(EXIT_UNJUDGED)
+    return collect_text
+
+
+def _measure(fast: bool = False) -> tuple[set[str], dict[str, int], int, dict[str, int], int, str, int]:
+    """Замер набора. Мерить оказалось нечем — «судить нечем» на ОБОИХ путях.
+
+    До пункта 1-30 у `--check` тут была единица: считалось, что шаг CI
+    1 и 2 не различает. Он их и не различает — но обе не нулевые, значит
+    сборка краснеет одинаково, а вызывающий человек получает диагноз
+    «чини обстановку (это пункт 0.0), а не код».
+
+    В быстром режиме сбор идёт ПЕРВЫМ: по нему режутся части.
+    """
+    if fast:
+        collect_text = _collect()
+        red, totals, run_text, run_rc = run_fast(collect_text)
+    else:
+        run_text, run_rc = _pytest(PYTEST_RUN)
+        collect_text = _collect()
+        red, totals = parse_red(run_text), parse_totals(run_text)
     collected = parse_collected(collect_text)
     per_file, local = split_collected(collect_text, local_corpus_uids())
-    return parse_red(run_text), parse_totals(run_text), collected, per_file, local, run_text, run_rc
+    return red, totals, collected, per_file, local, run_text, run_rc
 
 
 def cmd_write() -> int:
@@ -740,11 +864,14 @@ def cmd_write() -> int:
     return 0
 
 
-def cmd_check() -> int:
+def cmd_check(fast: bool = False) -> int:
     base = _load_baseline()
-    red, totals, collected, per_file, local, run_text, run_rc = _measure()
+    red, totals, collected, per_file, local, run_text, run_rc = _measure(fast)
     git_visible = sum(per_file.values())
 
+    mode = (f"быстрый (не-UI одним процессом + UI по файлу, {FAST_WORKERS} параллельно)"
+            if fast else "полный (один процесс)")
+    print(f"режим:   {mode}")
     print(f"сейчас:  собрано {collected} (git-видимых {git_visible} в {len(per_file)} файлах, "
           f"корпус вне git {local}), {totals}, pytest exit {run_rc}")
     print(f"база ({base['recorded']}, {base['platform']}): собрано {base['collected']}, "
@@ -761,7 +888,9 @@ def cmd_check() -> int:
     # 10)` и отдавал 1 — код 1 прочли как красный гейт и сняли `revert`-ом
     # чужую работу. Сравнивать не с чем — значит не сравнивать вовсе, ни в ту
     # сторону, ни в другую: обстановку чинят и перемеряют.
-    dead = verdict(red, totals, run_rc)
+    dead = verdict(red, totals, run_rc, FAST_PART_TIMEOUT if fast else RUN_TIMEOUT)
+    if fast and not dead:
+        dead = fast_coverage(totals, collected)
     if dead:
         for msg in dead:
             print(f"\n[СУДИТЬ НЕЧЕМ] {msg}")
@@ -820,8 +949,13 @@ def main() -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--check", action="store_true", help="сверить прогон с базой, exit 1 при регрессии")
     g.add_argument("--write-baseline", action="store_true", help="пересъём базы")
+    ap.add_argument("--fast", action="store_true",
+                    help="только с --check: не-UI одним процессом + каждый файл tests/ui своим (~2 мин)")
     args = ap.parse_args()
-    return cmd_write() if args.write_baseline else cmd_check()
+    if args.fast and args.write_baseline:
+        ap.error("--fast только для --check: база снимается полным прогоном "
+                 "(быстрый не видит крахов Qt «в компании»)")
+    return cmd_write() if args.write_baseline else cmd_check(fast=args.fast)
 
 
 if __name__ == "__main__":
