@@ -65,6 +65,7 @@ def merge_ocr_result_into_graph(
     new_run: bool = False,
     prior_ocr: dict | None = None,
     tab_saved: bool = False,
+    accept_differs: bool = False,
 ) -> int:
     """Слить блоки из ocr_result.json в graph["text_blocks"].
 
@@ -75,6 +76,8 @@ def merge_ocr_result_into_graph(
     `prior_ocr` — прежний сырой ocr_result (из него собран старый лист),
     `tab_saved` — вкладка привязки лист сохраняла: по ним видны правки
     старого листа без привязок (`text_binding.legacy_rerun_blocked`).
+    `accept_differs` — оператор подтвердил замену текста свежим OCR
+    (`POST /ocr/start?force=true`, ревью Fable R2-1).
     """
     graph_path = Path(graph_path)
     ocr_result_path = Path(ocr_result_path)
@@ -109,7 +112,8 @@ def merge_ocr_result_into_graph(
                      if isinstance(prior_ocr, dict) else None)
         stats = text_binding.merge_run(graph, src_blocks,
                                        raw_blocks=raw_prior,
-                                       tab_saved=tab_saved)
+                                       tab_saved=tab_saved,
+                                       accept_differs=accept_differs)
     except text_binding.LegacyRerunBlocked as exc:
         # Сюда доходит только мимо гейта `POST /ocr/start` (прямой вызов
         # задачи, гонка). Граф не трогаем: правки оператора дороже свежего

@@ -101,3 +101,56 @@ def test_status_is_not_asked_on_every_tick(bench):
     for _ in range(20):
         ws._light_ocr_button(DiagramStatus.OCR_BOUND)
     assert api.status_calls - before <= 1
+
+
+DIVERGED = ("Повторное распознавание недоступно: привязка подписей на этом "
+            "листе сделана в старом формате (лист расходится с прежним OCR).")
+
+
+class ForceableAPI(BlockingAPI):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.forced = []
+
+    def get_ocr_status(self, uid):
+        out = super().get_ocr_status(uid)
+        out["rerun_forceable"] = True
+        return out
+
+    def start_ocr(self, uid, force=False):
+        self.forced.append(force)
+        return super().start_ocr(uid)
+
+
+@pytest.mark.parametrize("answer, started", [
+    (QMessageBox.StandardButton.Yes, [True]),
+    (QMessageBox.StandardButton.No, []),
+])
+def test_diverged_legacy_sheet_offers_confirmed_replacement(
+        qapp, monkeypatch, answer, started):
+    """Ревью Fable R2-1: лист лишь расходится с прежним OCR — кнопка
+    зелёная, клик спрашивает «текст листа будет заменён» и шлёт force."""
+    FakeMsgBox.calls = []
+    FakeMsgBox.answer = answer
+    monkeypatch.setattr(dw, "QMessageBox", FakeMsgBox)
+    api = ForceableAPI(DiagramStatus("ocr_bound"), True, [],
+                       rerun_blocked=DIVERGED)
+    ws = dw.DiagramWorkspace(api, FakeStatusProvider())
+    try:
+        ws.load_diagram(UID, "схема оператора")
+        ws._on_stages_updated(UID, [])
+        ws._light_ocr_button(DiagramStatus.OCR_BOUND)
+        btn = ws._action_buttons["ocr"]
+        assert btn.isEnabled()
+        assert btn.toolTip() == DIVERGED
+        _click_ocr(ws)
+        questions = [c for c in FakeMsgBox.calls if c[0] == "question"]
+        assert len(questions) == 1
+        assert "заменён свежим OCR" in questions[0][2]
+        assert api.forced == started
+    finally:
+        ws._stop_ocr_poll()
+        ws.hide()
+        ws.setParent(None)
+        ws.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

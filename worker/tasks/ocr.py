@@ -64,12 +64,14 @@ def pick_graph_artifact(db, diagram_uid):
     soft_time_limit=3300,  # 55 мин warning
     acks_late=True,
 )
-def task_run_ocr(self, diagram_uid: str):
+def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
     """
     Чистый OCR pipeline для одной диаграммы.
 
     Запускается параллельно с task_build_graph после complete_junction_validation,
     или отдельно через start_ocr endpoint. Не меняет DiagramStatus.
+    `force_replace` — оператор подтвердил замену текста старого листа,
+    расходящегося с прежним OCR (`POST /ocr/start?force=true`, ревью R2-1).
     """
     # Surya читает TORCH_DEVICE из окружения — проставляем по PID_DEVICE
     from worker.utils.device import apply_torch_device_env
@@ -230,6 +232,7 @@ def task_run_ocr(self, diagram_uid: str):
                 n_merged = merge_ocr_result_into_graph(
                     storage_path / graph_art.file_path, ocr_result_path,
                     new_run=True, prior_ocr=prior_ocr, tab_saved=tab_saved,
+                    accept_differs=force_replace,
                 )
                 if n_merged:
                     logger.info("[%s] merged %d OCR blocks into graph", diagram_uid, n_merged)

@@ -122,7 +122,8 @@ def _layer_sig(blocks) -> list:
 
 
 def legacy_rerun_blocked(graph: dict, *, raw_blocks: list[dict] | None = None,
-                         tab_saved: bool = False) -> str | None:
+                         tab_saved: bool = False,
+                         accept_differs: bool = False) -> str | None:
     """Причина запрета повторного OCR (по-русски, для оператора) или None.
 
     Запрет — только на листе старого формата и только при правках оператора.
@@ -137,6 +138,13 @@ def legacy_rerun_blocked(graph: dict, *, raw_blocks: list[dict] | None = None,
       * сырого OCR нет, но вкладка лист сохраняла (`tab_saved`) — проверить
         нечем, сомнение в пользу оператора.
     Без правок повторный прогон законно переводит лист в v3: терять нечего.
+
+    `accept_differs` — оператор подтвердил замену текста свежим OCR (ревью
+    Fable R2-1): расхождение с сырым OCR при «чистой структуре» листа
+    (`block_1..N`, OCR-ные источники, без привязок) не запрещает прогон.
+    Такое расхождение бывает и без правок: до v3 `/ocr/start` переписывал
+    ocr_result.json, а граф оставался от прошлого прогона. Прочие следы
+    правок `accept_differs` не снимает.
     """
     if format_of(graph) != "legacy":
         return None
@@ -151,7 +159,7 @@ def legacy_rerun_blocked(graph: dict, *, raw_blocks: list[dict] | None = None,
                      or b.get("merged_into") is not None))
     renumbered = [b.get("id") for b in blocks] != [
         f"block_{i + 1}" for i in range(len(blocks))]
-    differs = (raw_blocks is not None
+    differs = (raw_blocks is not None and not accept_differs
                and _layer_sig(blocks) != _layer_sig(raw_blocks))
     unverifiable = raw_blocks is None and tab_saved
     if not (n_bind or n_manual or n_tab or renumbered or differs
@@ -167,13 +175,28 @@ def legacy_rerun_blocked(graph: dict, *, raw_blocks: list[dict] | None = None,
     if renumbered:
         what.append("блоки удалены или переставлены")
     if differs:
-        what.append("текст или рамки блоков исправлены")
+        what.append("лист расходится с прежним OCR")
     if unverifiable and not what:
         what.append("лист сохранялся во вкладке «Привязка подписей»")
-    return ("Повторное распознавание недоступно: привязка подписей на этом "
-            "листе сделана в старом формате (" + ", ".join(what) + "). "
-            "Новый прогон OCR переставил бы блоки, и правки оператора "
-            "уехали бы на чужие подписи или пропали бы.")
+    reason = ("Повторное распознавание недоступно: привязка подписей на этом "
+              "листе сделана в старом формате (" + ", ".join(what) + "). "
+              "Новый прогон OCR переставил бы блоки, и правки оператора "
+              "уехали бы на чужие подписи или пропали бы.")
+    if what == ["лист расходится с прежним OCR"]:
+        reason += (" Если правок не было, распознайте заново с "
+                   "подтверждением: текст листа будет заменён свежим OCR.")
+    return reason
+
+
+def legacy_rerun_forceable(graph: dict, *,
+                           raw_blocks: list[dict] | None = None,
+                           tab_saved: bool = False) -> bool:
+    """Запрет снимается подтверждением оператора (`accept_differs`)."""
+    return (legacy_rerun_blocked(graph, raw_blocks=raw_blocks,
+                                 tab_saved=tab_saved) is not None
+            and legacy_rerun_blocked(graph, raw_blocks=raw_blocks,
+                                     tab_saved=tab_saved,
+                                     accept_differs=True) is None)
 
 
 # ───────────────────────── id блоков ─────────────────────────
@@ -335,12 +358,13 @@ def _fresh_block(src: dict, block_id: str) -> dict:
 
 def merge_run(graph: dict, ocr_blocks: list[dict], *,
               raw_blocks: list[dict] | None = None,
-              tab_saved: bool = False) -> dict:
+              tab_saved: bool = False,
+              accept_differs: bool = False) -> dict:
     """Влить блоки нового прогона OCR в граф. Мутирует `graph`, -> статистика.
 
     `ocr_blocks` — `[{bbox, text, confidence, source}]` в координатах листа.
     Лист старого формата с правками оператора -> `LegacyRerunBlocked`
-    (`raw_blocks`/`tab_saved` — см. `legacy_rerun_blocked`).
+    (`raw_blocks`/`tab_saved`/`accept_differs` — см. `legacy_rerun_blocked`).
 
     Правила v3:
       * новый блок, совпавший по месту со старым, получает СТАРЫЙ id —
@@ -357,7 +381,8 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
       * ручные блоки оператора прогон не трогает.
     """
     reason = legacy_rerun_blocked(graph, raw_blocks=raw_blocks,
-                                  tab_saved=tab_saved)
+                                  tab_saved=tab_saved,
+                                  accept_differs=accept_differs)
     if reason:
         raise LegacyRerunBlocked(reason)
 

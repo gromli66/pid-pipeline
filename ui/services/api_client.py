@@ -752,8 +752,15 @@ class APIClient:
         """
         return self._request("POST", f"/api/validation/{uid}/graph/complete-simple")
 
-    def start_ocr(self, uid: str) -> Dict[str, Any]:
-        """Ручной запуск/retry OCR."""
+    def start_ocr(self, uid: str, force: bool = False) -> Dict[str, Any]:
+        """Ручной запуск/retry OCR.
+
+        `force` — оператор подтвердил «текст листа будет заменён свежим OCR»
+        (старый лист, расходящийся с прежним OCR; ревью Fable R2-1).
+        """
+        if force:
+            return self._request("POST", f"/api/ocr/{uid}/start",
+                                 params={"force": "true"})
         return self._request("POST", f"/api/ocr/{uid}/start")
 
     def get_ocr_status(self, uid: str) -> Dict[str, Any]:

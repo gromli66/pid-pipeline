@@ -32,14 +32,37 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-async def _rerun_blocked_reason(uid: UUID, db: AsyncSession) -> str | None:
+async def _rerun_blocked_reason(uid: UUID, db: AsyncSession, *,
+                                accept_differs: bool = False) -> str | None:
     """Почему повторный OCR на листе запрещён (привязка v3, п. 23), или None.
 
     Граф — тот же, куда воркер будет сливать текст (`pick_graph_artifact`):
     правленый оператором вперёд сырого. Запрет — только у листа старого
     формата (позиционные `block_N`) с правками оператора: новый прогон
     переставил бы блоки, и привязки уехали бы на чужие подписи.
+    `accept_differs` — оператор подтвердил замену текста (`force`).
     """
+    inputs = await _rerun_inputs(uid, db)
+    if inputs is None:
+        return None
+    graph, raw_blocks, tab_saved = inputs
+    return text_binding.legacy_rerun_blocked(
+        graph, raw_blocks=raw_blocks, tab_saved=tab_saved,
+        accept_differs=accept_differs)
+
+
+async def _rerun_forceable(uid: UUID, db: AsyncSession) -> bool:
+    """Запрет снимается подтверждением «текст будет заменён» (ревью R2-1)."""
+    inputs = await _rerun_inputs(uid, db)
+    if inputs is None:
+        return False
+    graph, raw_blocks, tab_saved = inputs
+    return text_binding.legacy_rerun_forceable(
+        graph, raw_blocks=raw_blocks, tab_saved=tab_saved)
+
+
+async def _rerun_inputs(uid: UUID, db: AsyncSession):
+    """(граф, сырой OCR, след вкладки) старого листа или None (не старый)."""
     art = None
     for kind in (ArtifactType.GRAPH_VALIDATED, ArtifactType.GRAPH_JSON):
         res = await db.execute(
@@ -94,8 +117,7 @@ async def _rerun_blocked_reason(uid: UUID, db: AsyncSession) -> str | None:
         Artifact.artifact_type == ArtifactType.OCR_BINDING,
     ))
     tab_saved = res.scalar_one_or_none() is not None
-    return text_binding.legacy_rerun_blocked(
-        graph, raw_blocks=raw_blocks, tab_saved=tab_saved)
+    return graph, raw_blocks, tab_saved
 
 # Статусы, при которых у привязки подписей есть что сохранять: граф уже
 # проверен, `graph_validated.json` существует. Набор — весь «хвост» конвейера
@@ -157,11 +179,15 @@ _BINDING_SAVE_STATUSES = (
 async def start_ocr(
     uid: UUID,
     db: AsyncSession = Depends(get_async_db),
+    force: bool = False,
 ):
     """
     Запустить OCR pipeline (ручной запуск или retry).
 
     Допустимые статусы: VALIDATED_GRAPH, OCR_COMPLETED, ERROR.
+    `?force=true` — оператор подтвердил «текст листа будет заменён свежим
+    OCR»: снимает запрет старого листа, который лишь расходится с прежним
+    OCR (ревью Fable R2-1). Прочие запреты (привязки, правки вкладки) в силе.
     """
     result = await db.execute(select(Diagram).where(Diagram.uid == uid))
     diagram = result.scalar_one_or_none()
@@ -185,9 +211,12 @@ async def start_ocr(
 
     # Привязка v3 (п. 23): на листе старого формата с правками оператора
     # повторный прогон запрещён. ДО сноса OCR_RESULT — отказ ничего не ломает.
-    blocked = await _rerun_blocked_reason(uid, db)
+    blocked = await _rerun_blocked_reason(uid, db, accept_differs=force)
     if blocked:
         raise HTTPException(status_code=409, detail=blocked)
+    if force:
+        logger.info("[%s] повторный OCR с заменой текста старого листа "
+                    "(подтверждение оператора)", uid)
 
     # Удалить существующий OCR результат (retry case),
     # чтобы worker не пропустил из-за idempotency check
@@ -207,10 +236,12 @@ async def start_ocr(
     try:
         from worker.celery_app import celery_app
 
+        extra = {"kwargs": {"force_replace": True}} if force else {}
         result = celery_app.send_task(
             "worker.tasks.ocr.task_run_ocr",
             args=[str(uid)],
             queue="ocr",
+            **extra,
         )
         task_id = result.id
     except Exception as e:
@@ -263,6 +294,9 @@ async def get_ocr_status(
         # Причина запрета повторного OCR (None — можно). Клиент гасит по ней
         # кнопку распознавания с пояснением; `POST /start` — страховка.
         "rerun_blocked": await _rerun_blocked_reason(uid, db),
+        # Запрет снимается подтверждением «текст листа будет заменён свежим
+        # OCR» (`POST /start?force=true`, ревью Fable R2-1).
+        "rerun_forceable": await _rerun_forceable(uid, db),
         "error_message": diagram.error_message,
         "error_stage": diagram.error_stage,
     }

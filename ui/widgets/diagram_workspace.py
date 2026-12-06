@@ -679,6 +679,7 @@ class DiagramWorkspace(QWidget):
         # Причина запрета повторного OCR (привязка v3, п. 23) и когда её
         # спрашивали: сервер отвечает полем `rerun_blocked` в /ocr/status.
         self._ocr_rerun_blocked: Optional[str] = None
+        self._ocr_rerun_forceable = False   # снимается подтверждением (R2-1)
         self._ocr_rerun_checked_at: Optional[float] = None
         self._was_status_watching = False  # Paused status polling while tab is open
         # Отказы отправки, о которых сказал веер: ключ бусины → отпечаток строк
@@ -852,6 +853,7 @@ class DiagramWorkspace(QWidget):
         self._ocr_notified = False
         self._ocr_rerunning = False
         self._ocr_rerun_blocked = None
+        self._ocr_rerun_forceable = False
         self._ocr_rerun_checked_at = None
         self._fxml_save_prompted = True
         self._prtx_armed = False
@@ -1093,6 +1095,12 @@ class DiagramWorkspace(QWidget):
             btn.setEnabled(False)
             btn.setStyleSheet(_BTN_STYLE_GRAY)
             btn.setToolTip("")
+        elif blocked and getattr(self, "_ocr_rerun_forceable", False):
+            # Лист лишь расходится с прежним OCR (ревью Fable R2-1): кнопка
+            # зелёная, клик спросит подтверждение замены текста.
+            btn.setEnabled(True)
+            btn.setStyleSheet(_BTN_STYLE_GREEN)
+            btn.setToolTip(blocked)
         elif blocked:
             # Привязка v3 (п. 23): лист старого формата с правками оператора —
             # новый прогон переставил бы блоки под привязками. Кнопка серая
@@ -1138,6 +1146,7 @@ class DiagramWorkspace(QWidget):
 
         if isinstance(info, dict):
             self._ocr_rerun_blocked = info.get("rerun_blocked") or None
+            self._ocr_rerun_forceable = bool(info.get("rerun_forceable"))
             self._ocr_rerun_checked_at = time.monotonic()
 
     # =================================================================
@@ -2346,16 +2355,32 @@ class DiagramWorkspace(QWidget):
         новая кнопка, ведущая сюда, получит вопрос без правки её ветки.
         """
         blocked = self._ocr_rerun_block_reason()
-        if blocked:
+        force = False
+        if blocked and getattr(self, "_ocr_rerun_forceable", False):
+            # Старый лист лишь расходится с прежним OCR (ревью Fable R2-1):
+            # выход — подтверждённая замена текста свежим OCR.
+            reply = QMessageBox.question(
+                self, "Распознавание текста",
+                blocked + "\n\nТекст листа будет заменён свежим OCR. "
+                "Распознать заново?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            force = True
+        elif blocked:
             # Кнопку могла зажечь общая ветка этапов мимо `_light_ocr_button`;
             # спрашивать «Перезапустить?» ради заведомого отказа незачем.
             QMessageBox.information(self, "Распознавание текста", blocked)
             self._light_ocr_button(self._last_status)
             return
-        if self._ocr_already_ran() and not self._confirm_ocr_restart():
+        elif self._ocr_already_ran() and not self._confirm_ocr_restart():
             return
         try:
-            self.api_client.start_ocr(self._uid)
+            # Одна дверь к эндпоинту; `force` — только после подтверждения.
+            self.api_client.start_ocr(
+                self._uid, **({"force": True} if force else {}))
             # Immediately show OCR bead as in-progress (don't wait for poll)
             self.beads.set_state(BEAD_OCR, BeadState.IN_PROGRESS)
             if "ocr" in self._action_buttons:

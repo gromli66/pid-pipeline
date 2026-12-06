@@ -796,3 +796,91 @@ def test_fable_r2_2_edited_mark_round_trips_through_the_tab():
     by_id = {b["id"]: b for b in text_blocks}
     assert by_id[blk["id"]].get("edited") is True
     assert all("edited" not in b for i, b in by_id.items() if i != blk["id"])
+
+
+# ───────── ревью Fable R2-1: выход для листа, расходящегося с прежним OCR ─────────
+
+def _r21_sheet():
+    """Граф от 1-го прогона, ocr_result.json уже от 2-го (рамка +1 px):
+    в базе `/ocr/start` переписывал ocr_result.json, граф не трогал."""
+    raw2 = copy.deepcopy(RUN1)
+    raw2[1]["bbox"] = [300, 200, 381, 214]
+    return _legacy_raw_graph(RUN1), raw2
+
+
+def test_fable_r2_1_diverged_sheet_reason_and_forced_exit(tmp_path):
+    g, raw2 = _r21_sheet()
+    reason = tb.legacy_rerun_blocked(g, raw_blocks=raw2)
+    assert "расходится с прежним OCR" in reason
+    assert "исправлены" not in reason
+    assert "заменён свежим OCR" in reason
+    assert tb.legacy_rerun_forceable(g, raw_blocks=raw2)
+    assert tb.legacy_rerun_blocked(g, raw_blocks=raw2,
+                                   accept_differs=True) is None
+
+    gp = tmp_path / "graph_validated.json"
+    _write(gp, g)
+    p = tmp_path / "ocr_new.json"
+    _write(p, _ocr(RUN1))
+    assert merge_ocr_result_into_graph(gp, p, new_run=True,
+                                       prior_ocr=_ocr(raw2)) == 0
+    assert _read(gp) == g                           # без подтверждения — нет
+    assert merge_ocr_result_into_graph(gp, p, new_run=True,
+                                       prior_ocr=_ocr(raw2),
+                                       accept_differs=True) == 3
+    assert tb.is_v3(_read(gp))
+
+
+def test_fable_r2_1_force_does_not_lift_real_operator_edits():
+    g, raw2 = _r21_sheet()
+    g["bindings"] = [{"block_id": "block_1", "node_id": "pump_1",
+                      "text": "10LAC10AP001"}]
+    assert not tb.legacy_rerun_forceable(g, raw_blocks=raw2)
+    assert tb.legacy_rerun_blocked(g, raw_blocks=raw2, accept_differs=True)
+    g, raw2 = _r21_sheet()
+    g["text_blocks"][0]["source"] = "manual"
+    assert tb.legacy_rerun_blocked(g, raw_blocks=raw2, accept_differs=True)
+
+
+def test_fable_r2_1_server_409_then_force(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+    from worker.celery_app import celery_app
+
+    g, raw2 = _r21_sheet()
+    api_ocr, db0 = _server(tmp_path, monkeypatch, g)
+    _write(tmp_path / "ocr_result.json", _ocr(raw2))
+    ocr_art = SimpleNamespace(file_path="ocr_result.json")
+    db = _DBArtifacts(db0.diagram, db0.graph_art, ocr_art=ocr_art)
+    uid = uuid.uuid4()
+    st = asyncio.run(api_ocr.get_ocr_status(uid, db))
+    assert "расходится с прежним OCR" in st["rerun_blocked"]
+    assert st["rerun_forceable"] is True
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api_ocr.start_ocr(uid, db))
+    assert exc.value.status_code == 409
+    assert "расходится с прежним OCR" in exc.value.detail
+    assert db.deleted == []
+
+    sent = []
+    monkeypatch.setattr(celery_app, "send_task", lambda *a, **kw: (
+        sent.append((a, kw)) or SimpleNamespace(id="t-1")))
+    out = asyncio.run(api_ocr.start_ocr(uid, db, force=True))
+    assert out["status"] == "dispatched"
+    assert db.deleted == [ocr_art]
+    ((args, kw),) = sent
+    assert args == ("worker.tasks.ocr.task_run_ocr",)
+    assert kw["args"] == [str(uid)]
+    assert kw["kwargs"] == {"force_replace": True}
+
+    # Лист с привязкой оператора force не открывает.
+    g["bindings"] = [{"block_id": "block_1", "node_id": "pump_1",
+                      "text": "10LAC10AP001"}]
+    _write(tmp_path / "graph_validated.json", g)
+    assert asyncio.run(api_ocr.get_ocr_status(uid, db))[
+        "rerun_forceable"] is False
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api_ocr.start_ocr(uid, db, force=True))
+    assert exc.value.status_code == 409
