@@ -649,7 +649,7 @@ Red-team — `tests/ui/test_mask_tabs_redteam.py` (24 теста). **9 крас�
 
 ---
 
-<!-- road/sw-p43 @ bcea82d -->
+<!-- road/sw-p43 @ aa21e9a -->
 
 # SWARM_REPORT — ветка road/sw-p43 (п. 43, п. 51)
 
