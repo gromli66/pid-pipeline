@@ -139,3 +139,178 @@ OCR выдаёт блоки в другом порядке, привязка о�
    оператору в UI пока нет.
 5. **Чем собран torch.** `download.pytorch.org` закрыт прокси окружения, поэтому
    torch поставлен из PyPI (`2.x+cu`), а не CPU-сборкой. На набор это не влияет.
+
+---
+
+# Починка ревью 07.12
+
+Порядок для каждого пункта: красный тест → правка → зелёный тест. Правило
+ревью «запись в граф только через одну точку с ревизией и замком» теперь
+закрыто сторожем `tests/test_graph_rebuild_gate.py`: черновики `*.tmp`
+пишут только `app/services/graph_store.py` и запись FXML в `worker/tasks/graph.py`.
+
+## 1. Единая точка записи графа (ревизия + замок, 409)
+
+**Что изменено**
+- Новый модуль `app/services/graph_store.py`: `write_graph(path, graph,
+  base_revision=)` и `update_graph(path, mutate)`.
+  - Под файловым замком `<graph>.lock` (POSIX — `flock`, Windows —
+    `msvcrt.locking`); при таймауте — `GraphLockTimeout` → 503.
+  - Запись атомарная: tmp-файл и `os.replace`.
+  - Ревизия — `graph_revision` внутри графа (`modules/graph/core/graph_revision.py`).
+  - Если `base_revision` не совпадает с текущей, `RevisionConflict` → 409,
+    файл не меняется ни на байт.
+  - Сквозной счётчик `<graph>.rev`: после удаления файла ревизия не
+    начинается заново (ABA).
+- Через эту точку теперь идут все три писателя:
+  - `POST /graph/save` — заголовок `If-Match`; битый заголовок → 400;
+    ответ содержит `revision`;
+  - `POST /binding/apply` — в ответе `revision` и `base_revision`; если
+    ничего не вписано, файл не пишется;
+  - воркерное слияние OCR `app/services/ocr_graph_merge.py` — через `update_graph`.
+- Клиент `upload_validated_graph(..., base_revision=)` шлёт `If-Match`.
+- Вкладка привязки (`ui/tabs/ocr_binding_tab.py`):
+  - ревизию запоминает при загрузке;
+  - при 409 от кнопки показывает диалог и перечитывает граф с сервера;
+  - при 409 от автосохранения выводит строку, автосохранение
+    останавливается до перечитывания;
+  - пока граф не перечитан, сохранение закрыто.
+- Графовые вкладки (`ui/tabs/base_graph_tab.py`, это 🟡 из self-review —
+  вторая дверь того же дефекта): ревизия уходит в `If-Match`, 409
+  показывается оператору («закройте вкладку и откройте заново»), а не глотается.
+- Документация: `docs/API.md`, `docs/DATA_FORMATS.md`.
+
+**Тесты**
+- `tests/test_graph_store_revision.py`:
+  - `test_tab_open_then_ocr_rerun_then_save_is_409`
+  - `test_ocr_merge_raises_revision`
+  - `test_binding_apply_goes_through_the_point`
+  - `test_lock_serialises_writers`
+  - `test_conflict_leaves_file_byte_identical`
+  - `test_revision_never_reused_after_file_removed`
+  - `test_noop_binding_apply_does_not_bump_revision`
+  - `test_client_sends_if_match`
+  - и др.
+- `tests/ui/test_binding_tab_graph_conflict.py`:
+  - `test_conflict_on_button_save_shows_and_reloads`
+  - `test_conflict_on_autosave_is_a_line_not_a_modal`
+  - `test_no_save_while_reload_pending_or_failed`
+  - `test_reload_finishing_unlocks_saving_with_new_revision`
+  - `test_autosave_after_conflict_does_not_hammer_the_server`
+  - `test_unreadable_saved_graph_has_no_revision`
+  - `test_adopted_apply_keeps_its_kks_in_the_buffer`
+- `tests/ui/test_graph_tab_revision.py` — 4 теста.
+
+## 2. Правки оператора не перезаписываются повторным OCR
+
+**Что изменено** (`modules/graph/core/text_binding.py`)
+- Блок, который оператор исправил, получает пометку `edited: true`.
+  - Пометку ставят двери редактора (`mark_edited`, сведено с коммитами Fable).
+  - При сохранении вкладка дополнительно сравнивает блок со снимком,
+    сделанным при загрузке (`edit_baseline`). Правкой считается только
+    изменённый текст: сдвиг рамки при привязке правкой не считается.
+- `merge_run` не трогает защищённые блоки: привязка оператора, `edited`,
+  ручное слияние.
+  - Куски нового прогона, которые лежат под защищённым блоком, поглощаются.
+  - Перекрытие проверяется только по месту из id блока; текущая рамка
+    учитывается, только если её выбрал оператор. Поэтому сдвинутая
+    привязкой рамка не «съедает» новую подпись.
+- Пометка не входит в хеш текстового слоя холста (`canvas_state._TEXT_KEYS`),
+  так что холст из-за неё не пересчитывается.
+
+**Тесты**
+- `tests/test_text_binding_operator_edits.py`:
+  - `test_operator_text_fix_survives_rerun`
+  - `test_operator_moved_frame_survives_rerun`
+  - `test_operator_merge_of_two_blocks_survives_rerun`
+  - `test_untouched_block_is_not_marked_and_still_follows_ocr`
+  - `test_edit_mark_does_not_change_canvas_text_hash`
+  - `test_binding_moved_frame_does_not_swallow_a_new_label`
+  - `test_bind_moved_frame_is_not_an_operator_edit`
+- `tests/ui/test_binding_tab_operator_edits.py::test_tab_marks_operator_text_fix_and_rerun_keeps_it`
+
+## 3. KKS оператора не пропадает из FXML, предупреждение видно
+
+**Что изменено**
+- Если прогон разрезал или не увидел блок с привязкой оператора, блок и
+  привязка остаются, и KKS попадает в FXML.
+- Если прогон не подтвердил подпись, в `header.attention` пишется причина:
+  `not_confirmed` или `absorbed`.
+  - Чистый разрез, склейка которого по x даёт ровно текст оператора,
+    считается подтверждением, а не тревогой.
+- Вкладка привязки при открытии показывает `attention` оператору диалогом
+  и строкой статуса. Сохранение снимает показанное предупреждение (`clear_attention`).
+
+**Тесты**
+- `tests/test_text_binding_operator_edits.py`:
+  - `test_split_by_rerun_keeps_operator_kks_in_fxml`
+  - `test_split_by_rerun_is_visible_to_operator`
+  - `test_split_read_the_same_is_a_confirmation_not_an_alarm`
+  - `test_operator_block_not_seen_at_all_is_kept_and_reported`
+  - `test_rerun_reading_exactly_the_operator_merge_raises_no_alarm`
+- `tests/ui/test_binding_tab_operator_edits.py::test_tab_shows_rerun_attention_and_save_clears_it`
+
+## Свод с Fable
+
+Пока шла работа, Fable закоммитил в ветку: legacy-гейт повторного прогона
+(`legacy_rerun_blocked`, `POST /ocr/start?force=true`) и пометки
+`mark_edited` в дверях редактора. При rebase изменения объединены, ключ
+пометки один — `edited` (собственный `edited_by` убран).
+
+## Red-team
+
+Субагент нашёл 9 пунктов. Подтверждено, что держится:
+- других писателей графа нет;
+- замок не теряет записей (4 процесса × 4 потока);
+- хеш холста не меняется;
+- поток «409 → перечитывание» работает;
+- оси `[x,y]`/`[y,x]` нигде не перепутаны.
+
+Исправлено с регрессиями (коммит «починка по red-team 07.12»):
+- **(блок)** Сохранение во время или после неудачного перечитывания уходило
+  без `If-Match`, то есть вслепую. Теперь закрыто.
+- Повторные заливки при автосохранении после 409.
+- ABA ревизии после удаления файла.
+- Сдвиг рамки при привязке считался правкой.
+- Сдвинутая рамка поглощала новую подпись.
+- Ложная тревога на чистом разрезе.
+- Ревизия при нескачанном графе.
+- Пустой `/binding/apply` тратил ревизию.
+- `kks_full` терялся из буфера при принятии ревизии apply.
+
+`except Exception: pass` в правке нет.
+
+## Гейт
+
+`python -X utf8 tools/suite_baseline.py --check --fast` → rc=0,
+«[OK] новых красных нет».
+- Собрано 5576 тестов: failed 22 / errors 9; база — 23 / 9.
+- Позеленел `test_t10_corpus_chain[c78e1f02]`. Базу стоит переснять
+  отдельным коммитом на Windows, где она снималась.
+- Затронутые файлы: 636 passed.
+
+Окружение (Linux, не дефект правки):
+- `.pyd` libavoid нет; собран вручную через `vendor/adaptagrams/build_linux.sh`
+  в `vendor/adaptagrams/linux` (не в git). Без него набор «усыхает» на 42
+  теста: `test_avoid_router`, `test_edit_avoid`, `test_drag_avoid`,
+  `test_smooth_redteam`.
+- 6 тестов `test_canvas_gate_instead_of_fallback` зависят от времени и
+  красные и на базе.
+
+## Остаток (решено сознательно, без вопросов)
+
+- **Нет файла графа → любая база принимается.** Иначе вкладка, открытая на
+  сыром `graph.json`, никогда бы не сохранилась. Затирать при этом нечего.
+- **Повреждённый JSON графа читается как ревизия 0.**
+- **Ошибка записи в воркерном слиянии OCR** — warning и `return 0`, как
+  было до правки. Оператор увидит старый граф, но не потерю данных.
+- **Нет fsync перед `os.replace`.**
+- **Предупреждение `attention` показывается при каждом открытии** вкладки,
+  пока граф не сохранён.
+- **`ocr_binding.json` пишется до графа.** При 409 привязка на сервере
+  новее графа — это шум, а не потеря: вкладка перечитает граф.
+- **Графовые вкладки не перечитывают граф сами** при 409, оператор
+  переоткрывает вкладку. Их буфер — целая модель редактора, и
+  автоматическое слияние там опаснее отказа.
+- **Ревизию из ответа apply вкладка принимает**, только если `base_revision`
+  совпал с её ревизией; иначе следующее сохранение честно получит 409.
