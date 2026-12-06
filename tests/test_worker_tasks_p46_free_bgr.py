@@ -208,6 +208,7 @@ def test_junction_drops_bgr_and_heatmaps(storage, monkeypatch, vis):
         junction_seg=SimpleNamespace(
             weights=str(storage.weights), tile_size=32, overlap=8, batch_size=1,
             junction_threshold=0.5, bridge_threshold=0.5, nms_kernel=3, square_size=5,
+            nms_radius=0,  # поле П11 (sw-p11), 0 = NMS по радиусу выключен
         ),
     )
     _common(monkeypatch, jt, "SKELETONIZED_FINAL", cfg)
