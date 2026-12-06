@@ -38,7 +38,7 @@ def test_limit_lifted_on_package_import(pkg):
             "from PIL import Image; print(Image.MAX_IMAGE_PIXELS)")
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert res.returncode == 0, res.stderr[-2000:]
-    assert res.stdout.strip().splitlines()[-1] == "None"
+    assert res.stdout.strip().splitlines()[-1] == str(16000 * 16000)
 
 
 def test_open_over_179mp_after_import():
@@ -55,7 +55,7 @@ def test_load_binary_mask_large_header_not_bomb(tmp_path, monkeypatch):
     # настоящий маленький PNG + проверка, что лимит не вернулся после импорта utils
     Image.fromarray((np.eye(8) * 255).astype(np.uint8)).save(p)
     assert U.load_binary_mask(str(p)).sum() == 8
-    assert Image.MAX_IMAGE_PIXELS is None
+    assert Image.MAX_IMAGE_PIXELS == 16000 * 16000
 
 
 class _Upload:
@@ -103,7 +103,7 @@ def test_limit_lifted_for_upload_storage_graph(pkg):
     if res.returncode != 0 and "ModuleNotFoundError" in res.stderr and pkg.startswith("worker"):
         pytest.skip(f"{pkg}: нет зависимостей воркера в окружении: {res.stderr[-300:]}")
     assert res.returncode == 0, res.stderr[-2000:]
-    assert res.stdout.strip().splitlines()[-1] == "None"
+    assert res.stdout.strip().splitlines()[-1] == str(16000 * 16000)
 
 
 def test_limit_lifted_in_standalone_graph_cli():
@@ -118,7 +118,7 @@ def test_limit_lifted_in_standalone_graph_cli():
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                          timeout=120, cwd=str(mods))
     assert res.returncode == 0, res.stderr[-2000:]
-    assert res.stdout.strip().splitlines()[-1] == "None"
+    assert res.stdout.strip().splitlines()[-1] == str(16000 * 16000)
 
 
 class _UploadFile:
@@ -220,7 +220,7 @@ def test_upload_over_179mp_not_invalid_image(monkeypatch, tmp_path):
     assert resp.status == DiagramStatus.UPLOADED
 
 
-# ── Ревью Fable R1 ──────────────────────────────────────────
+# ── Ревью Fable R1/R2 ──────────────────────────────────────────
 
 @pytest.mark.parametrize("exc_type", [RuntimeError, NotImplementedError, AttributeError])
 def test_storage_corrupt_image_any_pil_error_logged(tmp_path, caplog, monkeypatch, exc_type):
@@ -240,3 +240,39 @@ def test_storage_corrupt_image_any_pil_error_logged(tmp_path, caplog, monkeypatc
     assert dims is None and size == 16
     msgs = [r.getMessage() for r in caplog.records if r.name == "app.services.storage"]
     assert any(str(uid) in m and exc_type.__name__ in m for m in msgs), msgs
+
+
+@pytest.mark.parametrize("pkg", ["app", "worker", "modules"])
+def test_png_bomb_rejected_on_open_in_clean_process(pkg):
+    """R2: PNG 100000×100000 (заголовок, ~60 байт) отклоняется на Image.open —
+    до декодирования, без выделения гигабайт; легальный лист 16000×16000
+    (PDF_MAX_SIDE) открывается без ошибки и без предупреждения."""
+    code = (
+        f"import sys, io, warnings; sys.path.insert(0, {str(REPO)!r}); "
+        f"sys.path.insert(0, {str(Path(__file__).parent)!r}); import {pkg}; "
+        "from PIL import Image; from test_pil_limit_global import _png_header_only as h; "
+        "warnings.simplefilter('error'); "
+        "assert Image.open(io.BytesIO(h(16000, 16000))).size == (16000, 16000)\n"
+        "try:\n"
+        "    Image.open(io.BytesIO(h(100000, 100000)))\n"
+        "except Image.DecompressionBombError:\n"
+        "    print('BOMB')\n"
+        "else:\n"
+        "    print('OPENED')\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr[-2000:]
+    assert res.stdout.strip().splitlines()[-1] == "BOMB"
+
+
+def test_storage_png_bomb_dimensions_none_logged(tmp_path, caplog):
+    """R2: storage на «бомбе» не читает размеры (None) и пишет в лог с uid."""
+    import modules  # noqa: F401
+    from app.services.storage import StorageService
+    st = StorageService(base_path=str(tmp_path))
+    uid = uuid.uuid4()
+    with caplog.at_level(logging.WARNING, logger="app.services.storage"):
+        _, _, dims = asyncio.run(st.save_upload(uid, _Upload(_png_header_only(100000, 100000), "x.png")))
+    assert dims is None
+    msgs = [r.getMessage() for r in caplog.records if r.name == "app.services.storage"]
+    assert any(str(uid) in m and "DecompressionBombError" in m for m in msgs), msgs

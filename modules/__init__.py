@@ -9,4 +9,4 @@ ML Modules для P&ID Pipeline.
 - (graph: построение графа - Phase 5)
 """
 
-from . import pil_limits  # noqa: F401  лимит PIL снят для процесса (п. 51)
+from . import pil_limits  # noqa: F401  потолок PIL на число пикселей (п. 51)
