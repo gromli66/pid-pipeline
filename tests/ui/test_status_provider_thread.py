@@ -305,3 +305,54 @@ def test_provider_deleted_during_poll_no_crash(qapp):
     thread.join(10.0)
     assert not thread.is_alive()
     _spin(qapp, 0.2)
+
+
+
+def test_list_reload_does_not_starve_other_uids(qapp):
+    """Ревью Fable R1: перезагрузка списка из `status_updated` не рвёт опрос.
+
+    Сценарий окна: `status_updated` → `MainWindow._on_status_updated` →
+    `DiagramList.load_diagrams` → `_update_table` → `watch(uid)` для КАЖДОГО
+    «обрабатываемого» листа. Повторный `watch` уже отслеживаемого uid менял
+    эпоху, и ответы остальных uid того же опроса отбрасывались как устаревшие:
+    сигналы получал один лист, переход прочих в `error` клиент не замечал.
+    Как в базе (синхронный опрос), сигналы обязаны доходить по каждому uid.
+    """
+    from ui.services.api_client import DiagramInfo
+    from ui.widgets.diagram_list import DiagramListWidget
+
+    uids = [UID_A, UID_B, "cccccccc-0000-0000-0000-000000000003"]
+    api = FakeApi(statuses={u: DiagramStatus.DETECTING for u in uids},
+                  stages={u: RUNNING for u in uids}, sleep_s=0.01)
+    api.list_diagrams = lambda: [
+        DiagramInfo(uid=u, number=n, project_code="P", filename=f"{n}.png",
+                    status=api.statuses[u])
+        for n, u in enumerate(uids, 1)]
+    provider = StatusProvider(api, poll_interval_ms=POLL_MS)
+    log = _record(provider)
+    dlist = DiagramListWidget(api, provider)
+    # Как `MainWindow._on_status_updated` на экране списка.
+    provider.status_updated.connect(lambda uid, info: dlist.load_diagrams())
+    try:
+        dlist.load_diagrams()
+        assert all(provider.is_watching(u) for u in uids)
+
+        def all_seen():
+            return {e[1] for e in log if e[0] == "status"} == set(uids)
+
+        _spin(qapp, 3.0, until=all_seen)
+        by_uid = {u: sum(1 for e in log if e[0] == "status" and e[1] == u)
+                  for u in uids}
+        assert all(by_uid.values()), f"status_updated не по всем uid: {by_uid}"
+
+        # Переход листа в `error` замечается и у «не первого» uid.
+        for u in uids:
+            api.statuses[u] = DiagramStatus.ERROR
+        _spin(qapp, 3.0, until=lambda: not any(
+            provider.is_watching(u) for u in uids))
+        errs = {e[1] for e in log
+                if e[0] == "status" and e[2] == DiagramStatus.ERROR}
+        assert errs == set(uids), f"ERROR дошёл не по всем uid: {errs}"
+    finally:
+        _teardown(provider, api)
+        dlist.deleteLater()
