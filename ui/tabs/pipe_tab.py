@@ -17,6 +17,7 @@ from PySide6.QtCore import Signal, Slot, Qt, QThread
 
 from ui.services.api_client import APIClient, APIError
 from ui.services.thread_lifetime import hand_over
+from ui.services.off_gui import run_off_gui
 from ui.services.artifact_downloader import (
     ArtifactDownloader, Job, artifact, one,
 )
@@ -78,9 +79,10 @@ def _editor_paths(artifacts: dict) -> dict:
 
 def _make_prepare(brightness: float):
     """Подготовка листа для потока загрузчика (п. 48): только QImage/numpy."""
-    def prepare(artifacts: dict):
+    def prepare(artifacts: dict, should_stop=None):
         from ui.editors.polyline_mask_editor import prepare_pipe_load
-        return prepare_pipe_load(**_editor_paths(artifacts), brightness=brightness)
+        return prepare_pipe_load(**_editor_paths(artifacts), brightness=brightness,
+                   should_stop=should_stop)
     return prepare
 
 
@@ -133,7 +135,12 @@ class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         self._editor = None
         self._saved = False
         self._confirmed = False
-        self._undo_baseline = 0
+        #: ревизия стека отмены, совпадающая с сервером (п. 48): на загрузке
+        #: и на каждом удачном сохранении. Длина стека для этого не годится —
+        #: см. `ui/editors/revision_deque.py`.
+        self._saved_revision = 0
+        #: идёт сохранение — тик автосейва в это время не входит повторно
+        self._saving = False
         self._project_code: Optional[str] = None
         # Артефакты, чью серверную копию прочитать не удалось: запись в них
         # заперта до явного «да» оператора (пункт 1-41, механизм 1.x9).
@@ -385,7 +392,7 @@ class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self.width_label.setText(f"{start_w}px")
             self._editor.set_line_width(start_w)
 
-            self._undo_baseline = len(self._editor.undo_stack)
+            self._saved_revision = self._editor.undo_stack.revision
             self.apply_saved_appearance()
             self.status_label.setText("Артефакты загружены")
         except Exception as exc:
@@ -492,13 +499,28 @@ class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
     # === Save & Confirm ===
 
     def has_unsaved_changes(self) -> bool:
-        if self._editor and not self._saved:
-            return len(self._editor.undo_stack) > self._undo_baseline
-        return False
+        """На экране не то, что на сервере: было действие или отмена после
+        последнего удачного сохранения (ревизия стека, п. 48)."""
+        if self._editor is None:
+            return False
+        return self._editor.undo_stack.revision != self._saved_revision
 
     def _save_mask(self) -> bool:
-        """Сохранить маску + обновлённый COCO на сервер. Возвращает True при успехе."""
+        """Сохранить маску + обновлённый COCO на сервер. Возвращает True при успехе.
+
+        Кодирование PNG и выгрузка идут в рабочем потоке (п. 48), окно в это
+        время перерисовывается; ввод оператора ждёт конца сохранения.
+        «Сохранено» ставится только после того, как ВСЁ доехало.
+        """
         if not self._editor:
+            return False
+        if getattr(self, "_saving", False):
+            # Тик автосейва, пока идёт ручное сохранение (таймер — не ввод,
+            # вложенный цикл его доставляет). Второе сохранение того же — лишнее.
+            logger.info("Pipe %s: сохранение уже идёт, повторный вход пропущен",
+                        self.uid[:8])
+            if not self._save_interactive:
+                self._refuse_save("💾 Сохранение уже идёт — автосохранение пропущено")
             return False
 
         # Артефакт, чью серверную копию прочитать не удалось, пишется только
@@ -507,33 +529,44 @@ class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self.status_label.setText("Сохранение отменено")
             return False
 
+        self._saved = False
+        self._saving = True
         try:
             QApplication.setOverrideCursor(Qt.WaitCursor)
 
-            # 1. Save pipe mask
+            # GUI-поток: снимок того, что уходит (маска + полилинии, COCO)
             pipe_path = self.temp_dir / "pipe_mask_validated.png"
-            self._editor.save_mask(str(pipe_path))
-
-            self.status_label.setText("Загрузка pipe mask...")
-            self.api_client.upload_validated_mask(
-                self.uid, "pipe_mask_validated", pipe_path
-            )
-
-            # 2. Save updated COCO + regenerate node_mask (if nodes were added)
+            mask = self._editor.mask_for_save()
+            revision = self._editor.undo_stack.revision
+            coco_path = None
             if self._editor.has_coco_changes:
                 coco_path = self.temp_dir / "coco_validated.json"
-                if self._editor.save_coco(str(coco_path)):
-                    self.status_label.setText("Загрузка обновлённых узлов...")
-                    self.api_client.upload_updated_nodes(self.uid, coco_path)
-                    logger.info("COCO + node_mask updated on server")
+                if not self._editor.save_coco(str(coco_path)):
+                    coco_path = None
+            write_mask = self._editor.write_mask
+            api, uid = self.api_client, self.uid
+
+            def work():
+                # 1. Save pipe mask
+                write_mask(mask, pipe_path)
+                api.upload_validated_mask(uid, "pipe_mask_validated", pipe_path)
+                # 2. Updated COCO + regenerate node_mask (if nodes were added)
+                if coco_path is not None:
+                    api.upload_updated_nodes(uid, coco_path)
+
+            self.status_label.setText("Сохранение pipe mask...")
+            run_off_gui(work, name=f"сохранение труб {self.uid[:8]}")
+            if coco_path is not None:
+                logger.info("COCO + node_mask updated on server")
 
             self._saved = True
-            self._undo_baseline = len(self._editor.undo_stack)
+            self._saved_revision = revision
             self.status_label.setText("Pipe маска сохранена")
             return True
 
         except Exception as exc:
             # По таймеру — строкой, а не модалкой посреди работы (1-38).
+            logger.warning("Pipe %s: сохранение не удалось: %s", self.uid[:8], exc)
             if self._save_interactive:
                 QMessageBox.warning(
                     self, "Ошибка",
@@ -543,6 +576,7 @@ class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 self._refuse_save(f"⚠️ Автосохранение не удалось: {exc}")
             return False
         finally:
+            self._saving = False
             QApplication.restoreOverrideCursor()
 
     @Slot()

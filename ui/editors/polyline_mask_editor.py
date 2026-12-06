@@ -16,7 +16,6 @@ Escape: отменить текущую полилинию.
 
 import json
 import numpy as np
-from collections import deque
 from pathlib import Path
 from enum import Enum, auto
 
@@ -30,10 +29,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import Qt, QRectF, QPointF
 
+from ui.editors.revision_deque import RevisionDeque
 from ui.editors.mask_prep import (
     qimage_to_bgra, bgra_to_qimage, white_ge128, mask_to_rgba,
     gray_f32, darken_gray8, gray8_to_qimage, gray8_to_bgra,
-    read_coco, render_bbox_frames,
+    read_coco, render_bbox_frames, save_png, stop_point,
 )
 
 MAX_UNDO_STEPS = 50
@@ -69,7 +69,7 @@ def _save_binary_mask_fast(mask_qimage: QImage, path: str):
     binary[:, :, 3] = 255  # Все пиксели непрозрачные
 
     qimg = _numpy_to_qimage(binary)
-    qimg.save(path)
+    save_png(qimg, path)
 
 
 def _make_mask_colored(mask_qimage: QImage, color: QColor) -> QImage:
@@ -92,6 +92,7 @@ def prepare_pipe_load(
     coco_path: str = "",
     pipe_mask_path: str = "",
     brightness: float = 0.4,
+    should_stop=None,
 ) -> dict | None:
     """Вся тяжёлая подготовка вкладки «Трубы» — без виджетов и `QPixmap`.
 
@@ -117,6 +118,7 @@ def prepare_pipe_load(
         data["coco_loaded"] = False
         data["coco_annotations"] = []
 
+    stop_point(should_stop, "маска сегментации")
     data["pipe_mask_image"] = None
     data["median_thickness"] = None
     if pipe_mask_path and Path(pipe_mask_path).exists():
@@ -125,6 +127,7 @@ def prepare_pipe_load(
             data["pipe_mask_image"] = _make_mask_colored(pipe_raw, QColor(0, 120, 255))
             data["median_thickness"] = _estimate_median_thickness(pipe_raw)
 
+    stop_point(should_stop, "маска труб")
     if mask_path and Path(mask_path).exists():
         mask_raw = QImage(mask_path)
         if mask_raw.isNull():
@@ -135,6 +138,7 @@ def prepare_pipe_load(
         mask_image.fill(QColor(0, 0, 0, 0))
     data["mask_image"] = mask_image
 
+    stop_point(should_stop, "подложка")
     gray = gray_f32(original)
     data["gray"] = gray
     data["bg_brightness"] = brightness
@@ -143,6 +147,7 @@ def prepare_pipe_load(
     if data["coco_annotations"]:
         data["bbox_frames"] = render_bbox_frames(w, h, data["coco_annotations"])
 
+    stop_point(should_stop, "эндпоинты")
     # Первый полный проход эндпоинтов: полилиний ещё нет, сцена не нужна.
     from ui.editors.endpoint_overlay import EndpointOverlay, build_node_region
     node_region = build_node_region(
@@ -251,7 +256,7 @@ class PolylineMaskEditor(QGraphicsView):
         self.polylines: list[QGraphicsPathItem] = []
 
         # Undo
-        self.undo_stack: deque = deque(maxlen=MAX_UNDO_STEPS)
+        self.undo_stack: RevisionDeque = RevisionDeque(maxlen=MAX_UNDO_STEPS)
 
         # Eraser
         self.eraser_cursor: QGraphicsEllipseItem | None = None
@@ -711,10 +716,8 @@ class PolylineMaskEditor(QGraphicsView):
         self.polylines.clear()
 
         # Remove polyline undo entries
-        self.undo_stack = deque(
-            [a for a in self.undo_stack if a[0] != "polyline"],
-            maxlen=MAX_UNDO_STEPS,
-        )
+        self.undo_stack = self.undo_stack.rebuilt(
+            [a for a in self.undo_stack if a[0] != "polyline"])
 
         self.update_mask_display()
         if _ep_rect is not None:
@@ -1021,21 +1024,21 @@ class PolylineMaskEditor(QGraphicsView):
 
     # ==================== SAVE ====================
 
-    def save_mask(self, output_path: str = "") -> str | None:
-        """
-        Сохранить маску с вмерженными полилиниями.
+    def mask_for_save(self) -> QImage | None:
+        """Маска с вмерженными полилиниями — ровно то, что уходит в файл.
 
-        Returns:
-            путь к сохранённому файлу или None
+        Только GUI-поток (читает полилинии сцены); результат — СВОЯ картинка
+        (копия по записи), её можно кодировать в рабочем потоке, пока
+        редактор живёт дальше (п. 48). Маска редактора не меняется: раньше
+        полилинии впекались в неё на месте мимо стека отмены. None — листа нет.
         """
         if not self.original_image:
-            self._update_status("Нечего сохранять")
             return None
-
-        # Merge polylines into mask
-        painter = QPainter(self.mask_image)
+        if not self.polylines:
+            return QImage(self.mask_image)
+        out = self.mask_image.copy()
+        painter = QPainter(out)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
         for item in self.polylines:
             pen = QPen(QColor(255, 255, 255), item.pen().width())
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -1043,11 +1046,30 @@ class PolylineMaskEditor(QGraphicsView):
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(item.path())
-
         painter.end()
+        return out
+
+    @staticmethod
+    def write_mask(mask: QImage, path) -> None:
+        """Бинарный PNG из `mask_for_save()`; любой поток; OSError при отказе."""
+        _save_binary_mask_fast(mask, str(path))
+
+    def save_mask(self, output_path: str = "") -> str | None:
+        """
+        Сохранить маску с вмерженными полилиниями (синхронно, в этом потоке).
+
+        Returns:
+            путь к сохранённому файлу или None
+        Raises:
+            OSError: PNG не записан.
+        """
+        mask = self.mask_for_save()
+        if mask is None:
+            self._update_status("Нечего сохранять")
+            return None
 
         path = output_path or "pipe_mask_validated.png"
-        _save_binary_mask_fast(self.mask_image, path)
+        self.write_mask(mask, path)
 
         self._update_status(f"Сохранено: {Path(path).name}")
         return path

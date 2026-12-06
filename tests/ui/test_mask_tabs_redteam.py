@@ -388,3 +388,67 @@ def test_square_mask_tiles(qapp, rasters, open_junction, dialogs, monkeypatch):
                 p.drawPixmap(item.pos().toPoint(), item.pixmap())
         p.end()
         assert canvas == mask.convertToFormat(QImage.Format.Format_ARGB32)
+
+
+# ── сохранение в рабочем потоке ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize("key", MASK_TABS)
+@pytest.mark.parametrize("autosave", [False, True], ids=["manual", "autosave"])
+def test_save_runs_off_gui_thread(key, autosave, rasters, open_pipe, open_junction,
+                                  dialogs):
+    """Кодирование PNG и выгрузка — не в GUI-потоке, а GUI-цикл в это время
+    крутится: выгрузка ждёт события, которое ставит таймер GUI-потока. Будь
+    сохранение в GUI-потоке (или GUI заблокирован), таймер не сработал бы."""
+    from PySide6.QtCore import QTimer
+    tab, api = _open_tab(key, None, open_pipe, open_junction, rasters)
+    save = tab._save_mask if key == "pipe" else tab._save_masks
+    gui = threading.get_ident()
+    seen = []
+    gate = threading.Event()
+    orig = api.upload_validated_mask
+
+    def upload(uid, mask_type, file_path):
+        seen.append(threading.get_ident())
+        assert gate.wait(HOLD_S), "GUI-цикл стоял, пока шла выгрузка"
+        return orig(uid, mask_type, file_path)
+
+    api.upload_validated_mask = upload
+    _edit(tab, key)
+    QTimer.singleShot(0, gate.set)
+    if autosave:
+        with tab.non_interactive_save():
+            ok = save()
+    else:
+        ok = save()
+    assert ok is True
+    assert seen and gui not in seen, "выгрузка шла в GUI-потоке"
+    assert tab.has_unsaved_changes() is False
+
+
+@pytest.mark.parametrize("key", MASK_TABS)
+def test_autosave_tick_during_save_does_not_reenter(key, rasters, open_pipe,
+                                                    open_junction, dialogs):
+    """Тик автосейва (таймер, не ввод) приходит, пока идёт сохранение:
+    второе сохранение не начинается поверх первого."""
+    from PySide6.QtCore import QTimer
+    tab, api = _open_tab(key, None, open_pipe, open_junction, rasters)
+    save = tab._save_mask if key == "pipe" else tab._save_masks
+    gate = threading.Event()
+    reentry = []
+    orig = api.upload_validated_mask
+
+    def upload(uid, mask_type, file_path):
+        assert gate.wait(HOLD_S)
+        return orig(uid, mask_type, file_path)
+
+    def tick():
+        with tab.non_interactive_save():
+            reentry.append(save())
+        gate.set()
+
+    api.upload_validated_mask = upload
+    _edit(tab, key)
+    QTimer.singleShot(0, tick)
+    assert save() is True
+    assert reentry == [False], f"повторный вход: {reentry}"

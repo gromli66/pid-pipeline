@@ -17,6 +17,7 @@ from PySide6.QtCore import Signal, Slot, Qt, QThread
 
 from ui.services.api_client import APIClient, APIError
 from ui.services.thread_lifetime import hand_over
+from ui.services.off_gui import run_off_gui
 from ui.services.artifact_downloader import (
     ArtifactDownloader, Job, artifact, one,
 )
@@ -82,9 +83,10 @@ def _editor_paths(artifacts: dict) -> dict:
 
 def _make_prepare(brightness: float):
     """Подготовка листа для потока загрузчика (п. 48): только QImage/numpy."""
-    def prepare(artifacts: dict):
+    def prepare(artifacts: dict, should_stop=None):
         from ui.editors.square_mask_editor import prepare_junction_load
-        return prepare_junction_load(**_editor_paths(artifacts), brightness=brightness)
+        return prepare_junction_load(**_editor_paths(artifacts), brightness=brightness,
+                   should_stop=should_stop)
     return prepare
 
 class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
@@ -161,7 +163,12 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         self._editor = None
         self._saved = False
         self._confirmed = False
-        self._undo_baseline = 0
+        #: ревизия стека отмены, совпадающая с сервером (п. 48): на загрузке
+        #: и на каждом удачном сохранении. Длина стека для этого не годится —
+        #: см. `ui/editors/revision_deque.py`.
+        self._saved_revision = 0
+        #: идёт сохранение — тик автосейва в это время не входит повторно
+        self._saving = False
         # Артефакты, чью серверную копию прочитать не удалось: запись в них
         # заперта до явного «да» оператора (пункт 1-41, механизм 1.x9).
         self._init_blind_overwrite()
@@ -396,7 +403,7 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self._editor_layout.insertWidget(
                 self._editor_layout.count() - 1, self._editor
             )
-            self._undo_baseline = len(self._editor.undo_stack)
+            self._saved_revision = self._editor.undo_stack.revision
             self.apply_saved_appearance()
             self.status_label.setText("Артефакты загружены")
         except Exception as exc:
@@ -489,13 +496,24 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
     # === Save & Confirm ===
 
     def has_unsaved_changes(self) -> bool:
-        if self._editor and not self._saved:
-            return len(self._editor.undo_stack) > self._undo_baseline
-        return False
+        """На экране не то, что на сервере: было действие или отмена после
+        последнего удачного сохранения (ревизия стека, п. 48). Неудачное
+        сохранение центров ревизию не двигает — вопрос при закрытии жив."""
+        if self._editor is None:
+            return False
+        return self._editor.undo_stack.revision != self._saved_revision
 
     def _save_masks(self) -> bool:
         """Сохранить маски на сервер. Возвращает True при успехе."""
         if not self._editor:
+            return False
+        if getattr(self, "_saving", False):
+            # Тик автосейва, пока идёт ручное сохранение (таймер — не ввод,
+            # вложенный цикл его доставляет). Второе сохранение того же — лишнее.
+            logger.info("Junction %s: сохранение уже идёт, повторный вход пропущен",
+                        self.uid[:8])
+            if not self._save_interactive:
+                self._refuse_save("💾 Сохранение уже идёт — автосохранение пропущено")
             return False
 
         # Артефакт, чью серверную копию прочитать не удалось, пишется только
@@ -505,22 +523,27 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self.status_label.setText("Сохранение отменено")
             return False
 
+        self._saved = False
+        self._saving = True
         try:
             QApplication.setOverrideCursor(Qt.WaitCursor)
 
+            # GUI-поток: снимок масок с квадратами; кодирование PNG и
+            # выгрузка — в рабочем потоке (п. 48), окно не замерзает.
             junction_path = self.temp_dir / "junction_mask_validated.png"
             bridge_path = self.temp_dir / "bridge_mask_validated.png"
-            self._editor.save_masks(str(junction_path), str(bridge_path))
+            masks = self._editor.masks_for_save()
+            revision = self._editor.undo_stack.revision
+            write_masks = self._editor.write_masks
+            api, uid = self.api_client, self.uid
 
-            self.status_label.setText("Загрузка junction mask...")
-            self.api_client.upload_validated_mask(
-                self.uid, "junction_mask_validated", junction_path
-            )
+            def work():
+                write_masks(masks, junction_path, bridge_path)
+                api.upload_validated_mask(uid, "junction_mask_validated", junction_path)
+                api.upload_validated_mask(uid, "bridge_mask_validated", bridge_path)
 
-            self.status_label.setText("Загрузка bridge mask...")
-            self.api_client.upload_validated_mask(
-                self.uid, "bridge_mask_validated", bridge_path
-            )
+            self.status_label.setText("Сохранение масок перекрёстков и мостов...")
+            run_off_gui(work, name=f"сохранение перекрёстков {self.uid[:8]}")
 
             if not self._upload_points():
                 # Причину и цену оператор уже увидел. Маски на сервере
@@ -532,12 +555,13 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 return False
 
             self._saved = True
-            self._undo_baseline = len(self._editor.undo_stack)
+            self._saved_revision = revision
             self.status_label.setText("Маски перекрёстков и мостов сохранены")
             return True
 
         except Exception as exc:
             # По таймеру — строкой, а не модалкой посреди работы (1-38).
+            logger.warning("Junction %s: сохранение не удалось: %s", self.uid[:8], exc)
             if self._save_interactive:
                 QMessageBox.warning(
                     self, "Ошибка",
@@ -547,6 +571,7 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 self._refuse_save(f"⚠️ Автосохранение не удалось: {exc}")
             return False
         finally:
+            self._saving = False
             QApplication.restoreOverrideCursor()
 
     def _upload_points(self) -> bool:
@@ -579,9 +604,10 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(self._editor.export_points(), f, ensure_ascii=False)
             self.status_label.setText("Загрузка центров...")
-            self.api_client.upload_validated_mask(
-                self.uid, "junction_points_validated", path
-            )
+            api, uid = self.api_client, self.uid
+            run_off_gui(
+                lambda: api.upload_validated_mask(uid, "junction_points_validated", path),
+                name=f"центры перекрёстков {self.uid[:8]}")
             return True
         except Exception as exc:  # noqa: BLE001 — класс отказа цены не меняет
             logger.warning("Центры не сохранены на сервер: %s", exc)

@@ -104,6 +104,29 @@ def gray8_to_bgra(g8: np.ndarray) -> np.ndarray:
     return result
 
 
+def stop_point(should_stop, what: str) -> None:
+    """Точка остановки подготовки листа (red-team п. 48).
+
+    Подготовка A0 идёт секунды; вкладку за это время могли закрыть. Тогда
+    дальше считать незачем, а выход клиента ждёт поток не дольше
+    `thread_lifetime.EXIT_WAIT_MS` — поэтому между шагами проверяем.
+    """
+    if should_stop is not None and should_stop():
+        from ui.services.thread_lifetime import Stopped
+        raise Stopped(f"подготовка листа прервана перед шагом «{what}» — вкладки больше нет")
+
+
+def save_png(img: QImage, path) -> None:
+    """Записать PNG или поднять OSError (пункт 48).
+
+    `QImage.save` об отказе (нет места, нет прав, путь — каталог) говорит
+    только `False`. Его глотали: вкладка грузила на сервер то, что лежало
+    под тем же именем с ПРОШЛОГО сохранения, и ставила «сохранено».
+    """
+    if not img.save(str(path)):
+        raise OSError(f"PNG не записан: {path} ({img.width()}×{img.height()})")
+
+
 def read_coco(path: str) -> dict | None:
     """COCO JSON или None (битый/нечитаемый файл — как прежний `_load_coco`)."""
     try:
