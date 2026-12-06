@@ -61,3 +61,25 @@ def test_ui_has_shapely_pin():
         f"shapely в ui.txt ({ui}) разъехался с worker.txt ({_pins('worker.txt')['shapely']})"
     )
 
+
+def _lock_names(name: str) -> list[str]:
+    return [n for n in _pins(name) if n.startswith("opencv")]
+
+
+def test_single_opencv_package():
+    """П. 53: три пакета OpenCV пишут в одну папку cv2 — есть ли cv2.ximgproc,
+    решает порядок установки. В lock — ровно один, contrib-headless.
+
+    Текст lock — только половина: ultralytics/albumentations тянут свои opencv
+    всё равно, поэтому Dockerfile.worker после установки снимает лишние,
+    переставляет contrib и проверяет `cv2.ximgproc` (сборка падает, если нет).
+    Окончательная проверка — `pip list` в собранном образе (TESTS.md §53).
+    """
+    assert _lock_names("worker.lock.txt") == ["opencv-contrib-python-headless"], (
+        f"в requirements/worker.lock.txt не один OpenCV: {_lock_names('worker.lock.txt')}"
+    )
+    docker = (REQUIREMENTS.parent / "Dockerfile.worker").read_text(encoding="utf-8")
+    assert re.search(r"pip uninstall -y opencv-python opencv-python-headless", docker), (
+        "Dockerfile.worker не снимает opencv-python/-headless, притянутые ultralytics/albumentations"
+    )
+    assert "cv2.ximgproc" in docker, "Dockerfile.worker не проверяет cv2.ximgproc при сборке"
