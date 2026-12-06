@@ -309,6 +309,23 @@ class GenerationGuardedTask(Task):
         capture_for_task(self.request, args, kwargs, SessionLocal)
         acquire_task_lock(SessionLocal)
 
+    def retry(self, args=None, kwargs=None, exc=None, *rest, **options):
+        """Запись отклонена сторожем поколения — повторять нечего: лист откатили.
+
+        Задачи зовут `self.retry(exc=exc)` из общего `except Exception`; повтор
+        ушёл бы в очередь лишь затем, чтобы сняться до старта. Снимаем сразу
+        (`Ignore`), с WARNING вместо второго круга ERROR.
+        """
+        if isinstance(exc, StaleGenerationError):
+            logger.warning(
+                "stale task not retried: uid=%s task_generation=%s sheet_generation=%s",
+                exc.uid, exc.expected, exc.actual,
+                extra={"uid": exc.uid, "event": "stale_generation",
+                       "task_generation": exc.expected, "sheet_generation": exc.actual},
+            )
+            raise Ignore(str(exc))
+        return super().retry(args, kwargs, exc, *rest, **options)
+
 
 # --- Ф9: замок задачи на лист -----------------------------------------------------
 
