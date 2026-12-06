@@ -101,7 +101,9 @@ def _file_sha256(path: Path) -> str:
 
 def _file_key(path: Path) -> tuple:
     st = path.stat()
-    return (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    # ctime_ns и inode — red-team П45: `cp -p`/rsync восстанавливают mtime, размер тот же;
+    # ctime пользователь выставить не может, замена через os.replace меняет inode.
+    return (str(path.resolve()), st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino)
 
 
 def get_yolo_text_model(model_path, device: str = "cpu"):

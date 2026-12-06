@@ -269,3 +269,15 @@ def test_merge_overlap_ordered_equal(seed, kind):
     old = _old_merge_overlap(boxes)
     assert new == old          # с порядком: порядок групп = номера block_{idx}
     assert [type(v) for b in new for v in b] == [type(v) for b in old for v in b]
+
+
+def test_red_team_cp_p_same_size_same_mtime_reloads(pc, tmp_path):
+    """Red-team П45: веса подменены `cp -p`-ом/rsync — размер и mtime прежние → всё равно перечитать."""
+    img, model = _files(tmp_path)
+    _run(pc, img, model, tmp_path)
+    st = model.stat()
+    model.write_bytes(b"weights-v9")  # тот же размер
+    os.utime(model, ns=(st.st_atime_ns, st.st_mtime_ns))  # mtime восстановлен
+    _run(pc, img, model, tmp_path)
+    assert len(pc.counter.yolo) == 2
+    assert pc.loaded_model_info()["yolo_text"]["sha256"] == hashlib.sha256(b"weights-v9").hexdigest()
