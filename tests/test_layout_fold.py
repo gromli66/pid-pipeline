@@ -391,3 +391,197 @@ def test_deterministic_across_hash_seeds():
         got[seed] = r.stdout
     assert got["0"] == got["1"] == got["2"], got
     assert len(got["0"].splitlines()) == len(paths)
+
+
+# ─────────────────────────── red-team: края входа ───────────────────────────
+
+def _conn(nid, cy, cx):
+    return {"id": nid, "type": "connector", "class_name": "connection",
+            "centroid": [cy, cx]}
+
+
+@pytest.mark.parametrize("graph", [
+    {"nodes": [], "links": []},
+    {},
+    {"nodes": [], "links": [], "graph": {"canvas_transform": {"s": 1.0}}},
+], ids=["empty", "no-keys", "empty-with-graph"])
+def test_empty_graph(graph, monkeypatch):
+    """Пустой граф — свёртка отрабатывает без отказа, вход не портится."""
+    monkeypatch.delenv("FOLD", raising=False)
+    g = deepcopy(graph)
+    out, st = layout(g, LayoutParams())
+    assert out is g and st["fold_failed"] is None
+    assert out.get("nodes", []) == [] and out.get("graph") == graph.get("graph")
+    assert (st["defects_before"], st["defects_after"]) == (0, 0)
+
+
+@pytest.mark.parametrize("node", [
+    _conn("a", 5.0, 5.0),
+    {"id": "v", "type": "equipment", "class_name": "armatura_ruchn",
+     "_axis": "H", "centroid": [1070.0, 1910.0],
+     "bbox": [1889.0, 1059.5, 1931.0, 1080.5]},
+    {"id": "b", "type": "block", "class_name": "nasos",
+     "centroid": [5.0, 5.0], "bbox": [-45.0, -45.0, 55.0, 55.0]},
+], ids=["connector", "valve", "block"])
+def test_single_node_lands_inside_field(node, monkeypatch):
+    """Граф из одного узла у самого края (и за краем) — без отказа, узел в
+    поле листа, рамка не меняет размера."""
+    monkeypatch.delenv("FOLD", raising=False)
+    g = {"nodes": [deepcopy(node)], "links": []}
+    out, st = layout(g, LayoutParams())
+    assert st["fold_failed"] is None
+    n = out["nodes"][0]
+    W, H = LayoutParams().canvas
+    cy, cx = n["centroid"]
+    assert FIELD <= cx <= W - FIELD and FIELD <= cy <= H - FIELD, n
+    if "bbox" in node:
+        bb, b0 = n["bbox"], node["bbox"]
+        assert abs((bb[2] - bb[0]) - (b0[2] - b0[0])) <= 0.01
+        assert abs((bb[3] - bb[1]) - (b0[3] - b0[1])) <= 0.01
+        assert bb[0] >= FIELD and bb[1] >= FIELD
+        assert bb[2] <= W - FIELD and bb[3] <= H - FIELD
+
+
+def test_dangling_and_self_loop_edges(monkeypatch):
+    """Висячее ребро (второго узла нет) и петля — без отказа, рёбра на месте."""
+    monkeypatch.delenv("FOLD", raising=False)
+    g = {"nodes": [_conn("a", 500.0, 900.0), _conn("b", 500.0, 1100.0)],
+         "links": [{"id": "e1", "source": "a", "target": "zz", "waypoints": []},
+                   {"id": "e2", "source": "b", "target": "b", "waypoints": []},
+                   {"id": "e3", "source": "a", "target": "b", "waypoints": []}]}
+    out, st = layout(g, LayoutParams())
+    assert st["fold_failed"] is None
+    assert [e["id"] for e in out["links"]] == ["e1", "e2", "e3"]
+
+
+def test_nan_centroid_falls_back(monkeypatch):
+    """Битая геометрия (NaN в центроиде) роняет свёртку ошибкой данных —
+    задача не падает, холст считает штатный путь, причина — в fold_failed."""
+    monkeypatch.delenv("FOLD", raising=False)
+    g = {"nodes": [_conn("a", float("nan"), 900.0), _conn("b", 500.0, 900.0)],
+         "links": [{"id": "e", "source": "a", "target": "b", "waypoints": []}]}
+    out, st = layout(g, LayoutParams())
+    assert st["fold"] == "vlsi_compact"
+    assert st["fold_failed"] and st["fold_failed"].split(":")[0] in {
+        c.__name__ for c in L._FOLD_ERRORS} | {"ValueError"}
+    assert [n["id"] for n in out["nodes"]] == ["a", "b"]
+
+
+def _tiled(k):
+    """Синтетика synth_med, размноженная k×k по растру (k² копий)."""
+    src = json.loads(FIXTURES[0].read_text(encoding="utf-8"))
+    H, W = src["graph"]["image_size"]
+    out = {"graph": {"image_size": [H * k, W * k]}, "nodes": [], "links": []}
+    for i in range(k):
+        for j in range(k):
+            dy, dx, suf = i * H, j * W, f"_{i}{j}"
+            for n in src["nodes"]:
+                m = deepcopy(n)
+                m["id"] += suf
+                m["centroid"] = [m["centroid"][0] + dy, m["centroid"][1] + dx]
+                if "bbox" in m:
+                    b = m["bbox"]
+                    m["bbox"] = [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy]
+                m.pop("segmentation", None)
+                out["nodes"].append(m)
+            for e in src["links"]:
+                f = deepcopy(e)
+                f["id"] += suf
+                f["source"] += suf
+                f["target"] += suf
+                for key in ("source_point", "target_point"):
+                    if f.get(key):
+                        f[key] = [f[key][0] + dy, f[key][1] + dx]
+                f["waypoints"] = [[p[0] + dy, p[1] + dx]
+                                  for p in f.get("waypoints") or []]
+                out["links"].append(f)
+    return out
+
+
+def test_large_graph_folds_in_budget(monkeypatch):
+    """Крупный граф (832 узла, synth_med ×4): свёртка не отказывает, рамки в
+    поле листа, укладывается в бюджет. Замер облака: 832 узла — 5 с,
+    1872 — 24 с (штатному пути 1872 узлов не хватило 20 мин)."""
+    import time
+
+    monkeypatch.delenv("FOLD", raising=False)
+    g, _t = to_canvas(_tiled(2))
+    t0 = time.perf_counter()
+    out, st = layout(g, LayoutParams())
+    assert time.perf_counter() - t0 < 120.0
+    assert st["fold"] == "vlsi_compact" and st["fold_failed"] is None
+    assert len(out["nodes"]) == 832
+    W, H = LayoutParams().canvas
+    for n in out["nodes"]:
+        bb = n.get("bbox")
+        if bb:
+            assert bb[0] >= FIELD - 1e-6 and bb[2] <= W - FIELD + 1e-6, n["id"]
+            assert bb[1] >= FIELD - 1e-6 and bb[3] <= H - FIELD + 1e-6, n["id"]
+
+
+# ─────────────────────── red-team: контракт выхода свёртки ───────────────────────
+
+def _drop_node(g):
+    g["nodes"].pop()
+
+
+def _swap_links(g):
+    g["links"][0], g["links"][1] = g["links"][1], g["links"][0]
+
+
+def _rewire(g):
+    g["links"][0]["target"] = g["nodes"][0]["id"]
+
+
+def _reclass(g):
+    g["nodes"][0]["class_name"] = "nasos"
+
+
+def _nan_centroid(g):
+    g["nodes"][0]["centroid"] = [float("nan"), 10.0]
+
+
+def _inf_point(g):
+    g["links"][0]["waypoints"] = [[float("inf"), 5.0]]
+
+
+def _str_bbox(g):
+    n = next(n for n in g["nodes"] if n.get("bbox"))
+    n["bbox"] = ["1", "2", "3", "4"]
+
+
+def _graph_meta(g):
+    g["graph"]["image_size"] = [1, 1]
+
+
+@pytest.mark.parametrize("spoil", [_drop_node, _swap_links, _rewire, _reclass,
+                                   _nan_centroid, _inf_point, _str_bbox,
+                                   _graph_meta],
+                         ids=lambda f: f.__name__.strip("_"))
+def test_contract_violation_falls_back(spoil, small, monkeypatch):
+    """Свёртка, вернувшая граф с нарушенным контрактом (узел потерян, порядок
+    или концы рёбер сменились, класс сменился, геометрия не конечна или не
+    число, graph.* тронут), — отказ: штатный путь побайтно + fold_failed.
+    Прежде такой выход уходил в холст молча (red-team п. 32)."""
+    want, _st, _stages = _standard(small, monkeypatch)
+
+    def bad(graph, params):
+        spoil(graph)
+        return graph, {}
+
+    _probe(monkeypatch, bad)
+    out, st = layout(deepcopy(small), LayoutParams())
+    assert st["fold_failed"] and st["fold_failed"].startswith(
+        "RuntimeError: fold: нарушен контракт"), st.get("fold_failed")
+    assert _dump(out) == _dump(want)
+
+
+def test_input_odd_geometry_untouched_is_not_a_violation(small, monkeypatch):
+    """Поле входа не числами (иной формат контура), которое свёртка не
+    трогала, — не нарушение: ложного отката нет."""
+    g = deepcopy(small)
+    g["nodes"][0]["segmentation"] = {"counts": "rle", "size": [4, 4]}
+    _probe(monkeypatch, lambda graph, params: (graph, {}))
+    out, st = layout(g, LayoutParams())
+    assert st["fold"] == FAKE and st["fold_failed"] is None
+    assert out["nodes"][0]["segmentation"] == {"counts": "rle", "size": [4, 4]}

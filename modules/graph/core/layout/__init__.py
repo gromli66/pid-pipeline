@@ -21,6 +21,7 @@ SOLUTION.md`; порядок интеграции — `docs/planning/AUTO_LAYOUT
 from __future__ import annotations
 
 import logging
+import math
 from copy import deepcopy
 
 from . import _shapes, axial, spread, valve_turn
@@ -180,6 +181,61 @@ def _strip_fold_keys(graph):
                 del it[k]
 
 
+_GEOM_NODE = ("centroid", "bbox", "segmentation")
+_GEOM_EDGE = ("source_point", "target_point")
+
+
+def _finite_numbers(v):
+    """Плоский или вложенный список — только конечные числа (bool — не число)."""
+    if isinstance(v, (list, tuple)):
+        return all(_finite_numbers(x) for x in v)
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v))
+
+
+def _check_fold_contract(orig, graph):
+    """Контракт выхода свёртки (docs/AUTO_LAYOUT.md, «Свёртка vc4»): id,
+    порядок, классы и типы узлов, id, порядок и концы рёбер, `graph.*` — как
+    во входе; геометрия — конечные числа. Нарушение — RuntimeError (в
+    `_FOLD_ERRORS`: откат на штатный путь), а не молча в холст (red-team
+    п. 32: потерянный узел или NaN доезжали до файла холста)."""
+    def nodes_key(g):
+        return [(n.get("id"), n.get("class_name"), n.get("type"))
+                for n in g.get("nodes") or []]
+
+    def edges_key(g):
+        return [(e.get("id"), e.get("source"), e.get("target"))
+                for e in edges(g)]
+
+    bad = []
+    if nodes_key(graph) != nodes_key(orig):
+        bad.append("узлы (id, порядок, класс, тип)")
+    if edges_key(graph) != edges_key(orig):
+        bad.append("рёбра (id, порядок, концы)")
+    if graph.get("graph") != orig.get("graph"):
+        bad.append("graph.*")
+    if bad:   # без совпадения состава поэлементная сверка геометрии бессмысленна
+        raise RuntimeError("fold: нарушен контракт выхода — " + "; ".join(bad))
+
+    def spoiled(after, before, keys):
+        # геометрия, испорченная свёрткой: во входе была числами (или её не
+        # было), на выходе — не числа. Вход, битый сам по себе (поле не
+        # числами, иной формат), — не вина свёртки и не повод для отката.
+        return [k for k in keys
+                if after.get(k) is not None and not _finite_numbers(after[k])
+                and (before.get(k) is None or _finite_numbers(before[k]))]
+
+    for n, n0 in zip(graph.get("nodes") or [], orig.get("nodes") or []):
+        for k in spoiled(n, n0, _GEOM_NODE):
+            bad.append(f"узел {n.get('id')}: {k} — не конечные числа")
+    for e, e0 in zip(edges(graph), edges(orig)):
+        for k in spoiled(e, e0, _GEOM_EDGE + ("waypoints",)):
+            bad.append(f"ребро {e.get('id')}: {k} — не конечные числа")
+    if bad:
+        raise RuntimeError("fold: нарушен контракт выхода — "
+                           + "; ".join(bad[:5]))
+
+
 def _layout_fold(graph, p, mod, stages):
     """Ветка свёртки-варианта: fold(graph, p) вместо расстановки+раздвигания,
     затем общий хвост по `mod.FINISH` (docs/AUTO_LAYOUT.md, «Свёртка vc4»):
@@ -200,6 +256,7 @@ def _layout_fold(graph, p, mod, stages):
     graph = out if out is not None else graph
     t_fold = time.perf_counter() - t0
     _strip_fold_keys(graph)
+    _check_fold_contract(orig, graph)
     base = deepcopy(graph)
     if stages is not None:
         stages["orig"] = deepcopy(orig)
