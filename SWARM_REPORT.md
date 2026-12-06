@@ -16,8 +16,8 @@
   копии функций базы 06e1e74 в `tests/_skeleton_legacy_ref.py`; сравнение PNG побайтно).
 - `tests/test_mask_refinement.py` — зелёный. Падения `tests/test_refactoring.py` — нет fastapi в
   облачном окружении (ModuleNotFoundError), к П44 не относятся.
-- `tools/suite_baseline.py --check --fast` НЕ прогнан: срок (00:50 МСК) и неполное окружение
-  (нет fastapi/torch/PySide6). Сделать первым шагом при приёмке.
+- `tools/suite_baseline.py --check --fast` запущен: «СУДИТЬ НЕЧЕМ — сбор pytest сломан (exit 2)» из-за неполного
+  облачного окружения (нет fastapi/torch/PySide6), не из-за ветки. Прогнать при приёмке локально.
 - Замер A0 138 → 31 с в облаке не повторён (реальных листов нет).
 
 ## Риск
