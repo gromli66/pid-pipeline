@@ -11,7 +11,9 @@ OCR). Сторож:
    из прошлого поколения: она снимается до начала работы (`Ignore`), без ERROR.
 2. На каждый `commit` любой сессии процесса, пока идёт задача, сверяет номер с БД;
    не совпал — коммит не проходит (`StaleGenerationError`), строки и статус
-   откатывает транзакция. Сессия, которая сама меняет строку листа, читает номер
+   откатывает транзакция. Исключение — коммит, который только закрывает
+   стадию этого листа FAILED/SKIPPED (ветка отказа задачи): иначе стадия
+   навсегда RUNNING и этап больше не ставится (ревью R1). Сессия, которая сама меняет строку листа, читает номер
    с `FOR UPDATE` — встаёт в очередь за транзакцией отката и видит её итог.
 3. Задачи, которые задача ставит сама (повтор, следующий этап), получают её номер
    заголовком (`before_task_publish`).
@@ -124,6 +126,66 @@ def _session_touches_diagram(session) -> bool:
     return any(isinstance(obj, Diagram) for obj in (*session.new, *session.dirty, *session.deleted))
 
 
+#: ключи `session.info` на одну внешнюю транзакцию сессии задачи:
+#: в ней уже ушла запись помимо закрытия стадии листа (flush, bulk, text) —
+_FOREIGN_WRITE = "pid_generation_foreign_write"
+#: в ней flush'ем ушло закрытие стадии листа FAILED/SKIPPED.
+_STAGE_CLOSED = "pid_generation_stage_closed"
+
+
+def _closes_own_stage(obj, uid: str) -> bool:
+    """Строка — стадия этого листа, переведённая в FAILED/SKIPPED."""
+    from app.models.stage import ProcessingStage, StageStatus
+
+    return (
+        isinstance(obj, ProcessingStage)
+        and str(obj.diagram_uid) == uid
+        and obj.status in (StageStatus.FAILED, StageStatus.SKIPPED)
+    )
+
+
+def _pending_only_closes_own_stage(session, uid: str) -> bool:
+    """Незаписанные изменения сессии — только закрытие стадий листа (или их нет)."""
+    if session.new or session.deleted:
+        return False
+    return all(_closes_own_stage(obj, uid) for obj in session.dirty)
+
+
+def _commit_only_closes_own_stage(session, uid: str) -> bool:
+    """Вся транзакция — закрытие стадии листа FAILED/SKIPPED и ничего больше."""
+    if session.info.get(_FOREIGN_WRITE):
+        return False
+    if not _pending_only_closes_own_stage(session, uid):
+        return False
+    return bool(session.dirty) or bool(session.info.get(_STAGE_CLOSED))
+
+
+def track_flush(session, flush_context) -> None:
+    """Слушатель `after_flush`: что ушло в БД в этой транзакции задачи."""
+    bound = _current.get()
+    if bound is None:
+        return
+    if not _pending_only_closes_own_stage(session, bound[0]):
+        session.info[_FOREIGN_WRITE] = True
+    elif session.dirty:
+        session.info[_STAGE_CLOSED] = True
+
+
+def track_execute(orm_execute_state) -> None:
+    """Слушатель `do_orm_execute`: UPDATE/INSERT/DELETE мимо unit of work (bulk,
+    text) — чужая запись, исключение для закрытия стадии на неё не распространяется."""
+    if _current.get() is None or orm_execute_state.is_select:
+        return
+    orm_execute_state.session.info[_FOREIGN_WRITE] = True
+
+
+def reset_write_marks(session, transaction) -> None:
+    """Слушатель `after_transaction_end`: метки живут одну внешнюю транзакцию."""
+    if transaction.parent is None:
+        session.info.pop(_FOREIGN_WRITE, None)
+        session.info.pop(_STAGE_CLOSED, None)
+
+
 def check_before_commit(session) -> None:
     """Слушатель `before_commit`: запись из прошлого поколения не коммитится."""
     bound = _current.get()
@@ -134,9 +196,23 @@ def check_before_commit(session) -> None:
     # всё равно заблокирует на flush). Остальные (репортер под-шага — отдельная
     # сессия той же задачи) читают без блокировки: иначе вторая сессия ждала бы
     # замок, который держит первая сессия этой же задачи.
+    # до чтения номера: оно делает autoflush, и незаписанное уйдёт из session.dirty
+    closes_stage_only = _commit_only_closes_own_stage(session, uid)
     found, actual = read_generation(session, uid, lock=_session_touches_diagram(session))
     if not found:
         return  # лист удалён — это решает check_deleted, не сторож поколения
+    if actual != expected and closes_stage_only:
+        # Ревью R1: задача прошлого поколения закрывает СВОЮ стадию (ветка
+        # except/skip: rollback → fail_stage → commit). Без этого стадия
+        # оставалась RUNNING навсегда, и диспетчер раскладки отвечал
+        # already_running даже при force. Прочие её записи отклоняются ниже.
+        logger.warning(
+            "stale task closes its stage only: uid=%s task_generation=%s sheet_generation=%s",
+            uid, expected, actual,
+            extra={"uid": uid, "event": "stale_generation_stage_closed",
+                   "task_generation": expected, "sheet_generation": actual},
+        )
+        return
     if actual != expected:
         logger.warning(
             "stale task write rejected: uid=%s task_generation=%s sheet_generation=%s",
@@ -159,6 +235,9 @@ def install() -> None:
     from sqlalchemy.orm import Session
 
     event.listen(Session, "before_commit", check_before_commit)
+    event.listen(Session, "after_flush", track_flush)
+    event.listen(Session, "do_orm_execute", track_execute)
+    event.listen(Session, "after_transaction_end", reset_write_marks)
     _installed = True
 
 
