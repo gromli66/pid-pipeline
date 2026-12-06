@@ -337,8 +337,9 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
         ничего: и текст, и рамку уже выбрал оператор;
       * блок, удалённый оператором, остаётся удалённым; блок, удалённый
         прошлым прогоном, воскресает, если OCR снова его видит;
-      * старый OCR-блок без пары — надгробие `deleted.by = "ocr"`; его
-        авто-привязки снимаются, привязки оператора остаются в файле;
+      * старый OCR-блок без пары — надгробие `deleted.by = "ocr"`, его
+        авто-привязки снимаются; блок с привязкой оператора без пары
+        остаётся живым, как ручной: иначе KKS пропал бы из выгрузки;
       * ручные блоки оператора прогон не трогает.
     """
     reason = legacy_rerun_blocked(graph, raw_blocks=raw_blocks,
@@ -367,6 +368,9 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
     bindings = list(graph.get("bindings") or [])
     operator_bound = {b.get("block_id") for b in bindings
                       if binding_origin(b) == ORIGIN_OPERATOR}
+    # Блоки, текст и рамку которых выбрал оператор (ревью Fable R3). Прогон
+    # их не перезаписывает и не хоронит.
+    operator_owned = set(operator_bound)
 
     cands = [(i, sheet_place(b)) for i, b in enumerate(old)]
     cands = [(i, p) for i, p in cands if p is not None]
@@ -401,7 +405,7 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
             deleted = blk.get("deleted") or {}
             if deleted.get("by") == DELETED_BY_OPERATOR:
                 pass                                   # удалён оператором
-            elif blk.get("id") in operator_bound:
+            elif blk.get("id") in operator_owned:
                 # Выбор оператора: текст и рамку не трогаем. Надгробие
                 # прошлого прогона снимаем — OCR снова видит блок.
                 if deleted:
@@ -423,8 +427,11 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
                     "merged_into": None,
                 })
         elif sheet_place(blk) is not None and not is_deleted(blk):
-            tombstone(blk, DELETED_BY_OCR, run)
-            stats["deleted"] += 1
+            if blk.get("id") in operator_owned:
+                stats["orphaned_operator"] += 1        # живой, как ручной
+            else:
+                tombstone(blk, DELETED_BY_OCR, run)
+                stats["deleted"] += 1
         out.append(blk)
 
     fresh = [src for j, src in enumerate(new) if j not in used_new]
@@ -436,17 +443,15 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
     dead = {b.get("id") for b in out if is_deleted(b)}
     kept_bindings = []
     for b in bindings:
-        if b.get("block_id") in dead:
-            if binding_origin(b) == ORIGIN_AUTO:
-                stats["dropped_auto"] += 1
-                continue
-            stats["orphaned_operator"] += 1
+        if b.get("block_id") in dead and binding_origin(b) == ORIGIN_AUTO:
+            stats["dropped_auto"] += 1
+            continue
         kept_bindings.append(b)
     if stats["orphaned_operator"]:
         logger.warning(
-            "OCR прогон %d: %d привязок оператора указывают на блоки, которых "
-            "новый OCR не нашёл; блоки помечены удалёнными, привязки "
-            "сохранены в файле", run, stats["orphaned_operator"])
+            "OCR прогон %d: %d блоков с привязкой оператора новый OCR не "
+            "нашёл; блоки оставлены живыми, как ручные", run,
+            stats["orphaned_operator"])
 
     graph["text_blocks"] = out
     graph["bindings"] = kept_bindings

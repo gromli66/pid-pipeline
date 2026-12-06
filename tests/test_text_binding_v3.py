@@ -131,16 +131,18 @@ def test_vanished_block_is_marked_not_dropped(tmp_path, sheet):
     g = _read(sheet)
 
     assert len(g["text_blocks"]) == 3               # ничего не выброшено
-    gone_a = next(b for b in g["text_blocks"] if b["id"] == a["id"])
     gone_c = next(b for b in g["text_blocks"] if b["id"] == c["id"])
-    for gone in (gone_a, gone_c):
-        assert gone["merged_into"] == -1            # читатели его фильтруют
-        assert gone["deleted"] == {"by": "ocr", "run": 2}
+    assert gone_c["merged_into"] == -1              # читатели его фильтруют
+    assert gone_c["deleted"] == {"by": "ocr", "run": 2}
+    # Блок с привязкой оператора не хоронится (ревью Fable R3): иначе KKS
+    # пропал бы из выгрузки, а редактор показывал бы его по-прежнему.
+    kept_a = next(b for b in g["text_blocks"] if b["id"] == a["id"])
+    assert kept_a["merged_into"] is None and "deleted" not in kept_a
     # Привязка оператора — в файле; авто-привязка снята.
     assert any(b["block_id"] == a["id"] for b in g["bindings"])
     assert not any(b["block_id"] == c["id"] for b in g["bindings"])
-    # ...но потребителям текста (FXML, холст) она не отдаётся.
-    assert [b["node_id"] for b in tb.live_bindings(g)] == ["valve_2"]
+    assert sorted(b["node_id"] for b in tb.live_bindings(g)) == [
+        "pump_1", "valve_2"]
 
     # Блок вернулся в следующем прогоне — надгробие снято, id прежний.
     _run(tmp_path, sheet, RUN1, "ocr3")
@@ -662,3 +664,27 @@ def test_fable_r1_server_refuses_rerun_on_legacy_text_fix(tmp_path,
                       binding_art=SimpleNamespace(file_path="b.json"))
     assert asyncio.run(api_ocr.get_ocr_status(uid, db))["rerun_blocked"] \
         is None
+
+
+def test_fable_r3_operator_bound_block_missed_by_rerun_keeps_kks(tmp_path):
+    from modules.graph_to_fxml import build_node_kks_map
+
+    gp = tmp_path / "graph_validated.json"
+    _write(gp, {"nodes": [{"id": "n1"}], "links": []})
+    _run(tmp_path, gp, [
+        {"bbox": [10, 10, 60, 22], "text": "10LAB10AA001", "confidence": .9},
+        {"bbox": [300, 300, 360, 312], "text": "DN50", "confidence": .9}],
+        "ocr1")
+    g = _read(gp)
+    bid = _block_by_text(g, "10LAB10AA001")["id"]
+    g["bindings"] = [tb.make_binding(bid, node_id="n1", text="10LAB10AA001")]
+    _write(gp, g)
+    assert build_node_kks_map(g) == {"n1": "10LAB10AA001"}
+
+    _run(tmp_path, gp, [{"bbox": [300, 300, 360, 312], "text": "DN50",
+                         "confidence": .9}], "ocr2")
+    g = _read(gp)
+    assert build_node_kks_map(g) == {"n1": "10LAB10AA001"}
+    blk = _block_by_text(g, "10LAB10AA001")
+    assert blk["merged_into"] is None and "deleted" not in blk
+    assert [b["node_id"] for b in tb.live_bindings(g)] == ["n1"]
