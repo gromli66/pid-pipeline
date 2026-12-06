@@ -159,7 +159,13 @@ def test_node_detector_ndarray_sahi_no_copy(yd):
     d = yd.det.NodeDetector(weights="x.pt", device="cpu", use_sahi=True,
                             sahi_slice_size=128, apply_preprocessing=False)
     d.detect(frame)
-    assert _CALLS[-1] is frame
+    seen = _CALLS[-1]
+    # тот же буфер (ни байта копии), но read-only вид: sahi >= 0.12 режет
+    # ndarray без копии, и запись модели в срез испортила бы кадр вызывающего
+    assert isinstance(seen, np.ndarray) and seen.base is frame
+    assert np.shares_memory(seen, frame)
+    assert not seen.flags.writeable
+    assert frame.flags.writeable  # кадр вызывающего не тронут и флагом
     assert _sha(frame) == before
 
 

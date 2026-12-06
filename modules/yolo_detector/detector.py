@@ -216,10 +216,15 @@ class NodeDetector:
                 raise ValueError(f"Не удалось загрузить: {image}")
         elif isinstance(image, np.ndarray):
             # Кадр не копируем (п. 46): предобработка строит новые массивы
-            # (cvtColor/NLM/...), SAHI — свой PIL-образ; кадр никто не меняет.
-            # Прямой путь ultralytics (вне ансамбля) — с копией, как было.
+            # (cvtColor/NLM/...), SAHI 0.11.x — свой PIL-образ (Image.fromarray).
+            # Но в sahi >= 0.12 slice_image режет ndarray БЕЗ копии — срезы
+            # смотрят в кадр вызывающего. Поэтому отдаём read-only вид (0 байт):
+            # попытка модели/SAHI писать в кадр — громкая ошибка, а не тихо
+            # испорченный вход следующей модели. Прямой путь ultralytics — с
+            # копией, как было.
             if self.use_sahi or self.apply_preprocessing:
-                img = image
+                img = image.view()
+                img.flags.writeable = False
             else:
                 img = image.copy()
         else:
