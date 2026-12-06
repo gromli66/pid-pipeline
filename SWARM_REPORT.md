@@ -19,3 +19,8 @@
 ## Что осталось
 - Реальная сборка образа `docker build -f Dockerfile.worker` в облаке не выполнялась (нет docker) — проверить на машине с docker.
 - `tools/suite_baseline.py --check --fast` не прогнан: в облаке нет полного окружения и срок 00:50 МСК.
+
+## Результаты (облако, 06.12 ~21:45 UTC)
+- `pytest tests/test_requirements_pins.py tests/test_project_loader_defaults.py tests/test_client_spec.py`: 11 passed, 2 skipped (нет `vendor/adaptagrams/linux` — платформенный пропуск).
+- Установка по lock (`opencv-contrib-python-headless==4.11.0.86`, `numpy==1.26.4`) в чистое окружение: `cv2.__version__ == 4.11.0`, `cv2.ximgproc.thinning` доступен.
+- WIP-коммит b777fc5 проверен и оставлен (не WIP по сути: тест-страж зелёный).
