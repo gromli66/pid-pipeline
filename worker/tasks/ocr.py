@@ -55,6 +55,36 @@ def pick_graph_artifact(db, diagram_uid):
     )
 
 
+def ocr_code_fixes(project_code) -> bool:
+    """Флаг проекта `ocr.code_fixes` (п. 20). Один для авто- и ручного пути.
+
+    Проекта нет в конфигах → выкл (прежнее поведение). Кривое значение флага
+    (не bool) — ValueError из загрузчика, этап падает честно, а не включается молча.
+    """
+    from app.services.project_loader import get_project_loader
+    pc = get_project_loader().load(project_code) if project_code else None
+    # Только настоящий True: truthy-значение (строка "false", заглушка конфига)
+    # не включает лечение молча — red-team п. 20.
+    return pc is not None and pc.ocr.code_fixes is True
+
+
+def _diagram_project_code(diagram_uid):
+    """project_code листа — ручному пути нужен флаг проекта (п. 20)."""
+    import uuid
+
+    from app.db.session import SessionLocal
+    from app.models import Diagram
+
+    db = SessionLocal()
+    try:
+        d = db.query(Diagram).filter(Diagram.uid == uuid.UUID(str(diagram_uid))).first()
+        if d is None:
+            raise ArtifactMissingError(f"Diagram not found: {diagram_uid}")
+        return d.project_code
+    finally:
+        db.close()
+
+
 @celery_app.task(
     bind=True,
     name="worker.tasks.ocr.task_run_ocr",
@@ -145,9 +175,10 @@ def task_run_ocr(self, diagram_uid: str):
         whiten = os.getenv("OCR_WHITEN", "0") == "1"
         expand_frac = float(os.getenv("OCR_EXPAND_FRAC", "0.07"))
         pad_frac = float(os.getenv("OCR_PAD_FRAC", "0.25"))
+        code_fixes = ocr_code_fixes(diagram.project_code)
         logger.info(
-            "[%s] Clean OCR: model=%s device=%s whiten=%s expand=%.2f pad=%.2f",
-            diagram_uid, model_path, device, whiten, expand_frac, pad_frac,
+            "[%s] Clean OCR: model=%s device=%s whiten=%s expand=%.2f pad=%.2f code_fixes=%s",
+            diagram_uid, model_path, device, whiten, expand_frac, pad_frac, code_fixes,
         )
 
         with obs.step("compute", logger):
@@ -159,6 +190,7 @@ def task_run_ocr(self, diagram_uid: str):
                 expand_frac=expand_frac,
                 pad_frac=pad_frac,
                 whiten=whiten,
+                code_fixes=code_fixes,
             )
 
         # === Освободить GPU ===
@@ -293,9 +325,11 @@ def task_recognize_boxes(diagram_uid: str, boxes: list):
     whiten = os.getenv("OCR_WHITEN", "0") == "1"
     expand_frac = float(os.getenv("OCR_EXPAND_FRAC", "0.07"))
     pad_frac = float(os.getenv("OCR_PAD_FRAC", "0.25"))
+    code_fixes = ocr_code_fixes(_diagram_project_code(diagram_uid))
     items = recognize_given_boxes(
         image, bxs, device=device,
         expand_frac=expand_frac, pad_frac=pad_frac, whiten=whiten,
+        code_fixes=code_fixes,
     )
     try:
         import torch

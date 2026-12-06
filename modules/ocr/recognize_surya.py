@@ -118,8 +118,11 @@ def _split_horizontal_gaps(img, seg_target: int = 250, thr: int = 160):
 
 def recognize_boxes(rec, bgr, boxes, expand_frac: float = 0.15,
                     pad_frac: float = 0.25, whiten: bool = False, batch=None,
-                    max_line_px: int = 350, seg_target: int = 250):
+                    max_line_px: int = 350, seg_target: int = 250, max_tokens=None):
     """boxes: [[x0,y0,x1,y1], ...]. Возврат: [(text, conf)] в исходном порядке.
+
+    max_tokens — потолок длины ответа Surya на кусок (п. 20, флаг проекта
+    ocr.code_fixes). None — аргумент в Surya не передаётся вовсе (прежний вызов).
 
     Каждый бокс -> расширение/выбеление -> (вертикаль: поворот вправо) -> длинную
     строку режем по провалам чернил на куски -> паддинг -> Surya (одним батчем) ->
@@ -128,6 +131,8 @@ def recognize_boxes(rec, bgr, boxes, expand_frac: float = 0.15,
     if not boxes:
         return []
     bs = {"recognition_batch_size": batch} if batch else {}
+    if max_tokens is not None:
+        bs["max_tokens"] = int(max_tokens)
 
     # 1) собрать куски (crops) на каждый бокс
     box_crops = []                       # bi -> [crop, ...]

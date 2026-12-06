@@ -111,6 +111,8 @@ def test_manual_path_uses_cache(pc, tmp_path, monkeypatch):
     import worker.utils.device as dev
     monkeypatch.setattr(dev, "resolve_device", lambda: "cpu")
     monkeypatch.setattr(dev, "apply_torch_device_env", lambda: "cpu")
+    # п. 20: ручной путь читает флаг проекта листа; проекта нет -> флаг выкл
+    monkeypatch.setattr(task_module, "_diagram_project_code", lambda uid: None)
 
     img, model = _files(tmp_path)
     _run(pc, img, model, tmp_path)
