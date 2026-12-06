@@ -5,7 +5,7 @@
 
 ---
 
-<!-- road/sw-small @ f9b8a26 -->
+<!-- road/sw-small @ 17035de -->
 
 # SWARM_REPORT — road/sw-small (облачная проверка 06.12)
 
@@ -27,12 +27,65 @@
 
 ## Что осталось
 - Реальная сборка образа `docker build -f Dockerfile.worker` в облаке не выполнялась (нет docker) — проверить на машине с docker.
-- `tools/suite_baseline.py --check --fast` не прогнан: в облаке нет полного окружения и срок 00:50 МСК.
+- ~~`tools/suite_baseline.py --check --fast` не прогнан~~ — прогнан во втором заходе (ниже).
 
 ## Результаты (облако, 06.12 ~21:45 UTC)
 - `pytest tests/test_requirements_pins.py tests/test_project_loader_defaults.py tests/test_client_spec.py`: 11 passed, 2 skipped (нет `vendor/adaptagrams/linux` — платформенный пропуск).
 - Установка по lock (`opencv-contrib-python-headless==4.11.0.86`, `numpy==1.26.4`) в чистое окружение: `cv2.__version__ == 4.11.0`, `cv2.ximgproc.thinning` доступен.
 - WIP-коммит b777fc5 проверен и оставлен (не WIP по сути: тест-страж зелёный).
+
+## Второй заход (облако, 06.12, полное окружение)
+Окружение набора: CPython 3.11 venv, torch 2.6.0 (PyPI, исполнение на CPU), `worker.txt -c worker.lock.txt`
++ api/ui/dev с `-c constraints-ci.txt` (PySide6 6.11.2, numpy 1.26.4), `QT_QPA_PLATFORM=offscreen`;
+из venv удалён чужой `site-packages/tests` (ultralytics/pybboxes перекрывали `tests/` проекта).
+libavoid для Linux собран штатным `vendor/adaptagrams/build/build_linux.sh` (swig 4.2) и положен в
+`vendor/adaptagrams/linux/` (в .gitignore, в git не идёт) — без него гейт «усыхал» на 42 теста.
+
+### cv2.ximgproc при установке по lock — проверено имитацией слоёв Dockerfile.worker
+Чистый venv python3.11, слои по порядку: torch 2.6.0 → `sam2 --no-build-isolation` →
+`pip install -r worker.txt -c worker.lock.txt` (lock ветки) → слой OpenCV ветки → ensemble → lxml → flower.
+- После слоя worker.txt стоят ВСЕ ТРИ пакета (`opencv-python`, `-headless`, `-contrib-headless`, все
+  4.11.0.86 — их тянут ultralytics/albumentations/sahi, lock их больше не пинит, резолвер всё равно
+  берёт 4.11.0.86 из-за numpy 1.26.4). Слой OpenCV снимает три и ставит один contrib →
+  `4.11.0 ximgproc ok`; в финале один `opencv-contrib-python-headless`, `cv2.ximgproc.thinning` есть.
+  `pip check` ругается, что ultralytics/albumentations/albucore/sahi «требуют» opencv-python(-headless) —
+  ожидаемо, модуль `cv2` у них тот же.
+- **Пробой (найден имитацией):** слой `pip install ensemble-boxes==1.0.9 numba==0.60.0 llvmlite==0.43.0`
+  отдельным вызовом не видит ни lock, ни `numpy<2.0.0` из worker.txt; ensemble-boxes тянет pandas без пина,
+  свежий pandas 3.1.2 требует numpy>=2 — и образ тихо уезжал на **numpy 2.0.2** (мимо `numpy==1.26.4` lock и
+  комментария «numba/llvmlite запинены под numpy<2.0»). Было и до ветки (слой не менялся), но это тот же
+  класс дефекта, что п. 53: состав образа решает порядок/дата сборки, а не lock. Решил чинить здесь.
+- Починка: слои ensemble-boxes и flower идут с `-c requirements/worker.lock.txt` (lock лежит в /app к этому
+  моменту, стадия flower наследует его). Повторная имитация: numpy 1.26.4, pandas 3.0.6 (последний под
+  numpy 1.26), numba 0.60.0, celery 5.6.3/kombu 5.6.2 как в lock, один contrib, ximgproc есть; импорт
+  cv2/numpy/pandas/numba/ensemble_boxes/torch/ultralytics/albumentations/sahi — без ошибок.
+  Остаток: pandas по-прежнему без пина (подберётся под numpy 1.26). Реальный `docker build` не делался.
+
+### Red-team «сборка без contrib» (добавлено в `tests/test_requirements_pins.py`)
+- Код проверки `python -c "..."` вынимается из RUN-слоя Dockerfile и исполняется против заглушки `cv2`
+  БЕЗ `ximgproc` → обязан упасть (AttributeError про ximgproc), с ним → `ximgproc ok`. Мутация проверки
+  на `getattr(cv2, 'ximgproc', None)` (сборка прошла бы молча) — тест красный.
+- То же вживую в имитации: venv только с `opencv-python-headless` → команда из Dockerfile падает.
+- Без contrib рантайм не падает, а молча уходит на запасной путь: `_fast_skeletonize`
+  (морфологический скелет вместо Zhang-Suen — другой результат), `dataset.py`, junction —
+  skimage. Поэтому падение именно СБОРКИ — единственная защита; оно проверено.
+- Переустановка contrib в Dockerfile — с тем же пином, что lock, и с `--no-deps`.
+- Слой OpenCV — после `-r requirements/worker.txt`, поздние RUN не ставят opencv заново.
+- `test_redteam_later_layers_keep_lock_numpy`: каждый поздний `pip install` — с `-c worker.lock.txt` или
+  `--no-deps` (lxml без зависимостей — исключение). До починки красный (ensemble и flower), после — зелёный.
+
+### П. 7 и п. 33 — сверено
+- Единственный YAML проекта с секцией segmentation (`thermohydraulics.yaml`) задаёт `use_tta`/`binarize`
+  явно false — боевое поведение не меняется; других потребителей умолчаний загрузчика нет.
+- shapely в ui.txt == worker.txt == dev.txt (2.1.2); спеки PyInstaller — `tests/test_client_spec.py`
+  (с Linux-биндингом libavoid теперь не пропускается) — зелёный.
+
+### Прогоны
+- Все тесты, касающиеся изменённых файлов (project_loader, требования, спеки; 30 файлов) — красные только
+  из базы (22, все в 32 известных).
+- `python -X utf8 tools/suite_baseline.py --check --fast` → **exit 0, «новых красных нет»**
+  (собрано 5498; «позеленел» `test_t10_corpus_chain[c78e1f02]` — нет корпуса вне git). Гейт базы 06e1e74 в
+  том же окружении — тоже exit 0.
 
 ---
 
@@ -199,39 +252,65 @@ red-team теста про пограничные входы и на старо�
 
 ---
 
-<!-- road/sw-p49 @ c87bbff -->
+<!-- road/sw-p49 @ ab65536 -->
 
 # SWARM_REPORT — п. 49 (отмена хранит кусок, а не лист)
 
-Ветка `road/sw-p49`, база `06e1e74`. Диф против базы — только `ui/editors/{frame_editor,polyline_mask_editor,square_mask_editor,region_undo}.py`, `tests/ui/test_undo_region.py` (нет `app/`, `alembic/`, `worker/`) — проверено `git diff --stat 06e1e74..HEAD`.
+Ветка `road/sw-p49`, база `06e1e74`. Диф против базы — только `ui/editors/{frame_editor,polyline_mask_editor,square_mask_editor,region_undo}.py`, `tests/ui/test_undo_region{,_redteam}.py`, этот отчёт (нет `app/`, `alembic/`, `worker/`).
 
 ## Что сделано
-- `ui/editors/region_undo.py` — стек отмены по bbox изменения (код прошлого агента, WIP-коммит `e1a7724`).
-- Редакторы рамки, полилинейной и квадратной масок переведены на этот стек.
+- `ui/editors/region_undo.py` — стек отмены кусками (RectPatch / TilePatch / DiffPatch), редакторы рамки, полилинейной и квадратной масок переведены на него (заход 1).
+- **Red-team (заход 2, облако)** — `tests/ui/test_undo_region_redteam.py`, 16 тестов; 7 покраснели на коде захода 1 (коммит `8e437f6`), починка — `c87bbff`.
 
-## Как проверено
-`QT_QPA_PLATFORM=offscreen python -X utf8 -m pytest tests/ui/test_undo_region.py -q`: **14 passed**.
-Два красных из WIP оказались ошибкой теста: `_act_delete_blob` брал пятно по индексу в `_blobs`, а порядок списка после отмены (передетект) другой и пятна кончаются в цепочке. Пятно теперь выбирается по положению (y1, x1). Код редактора не менялся.
-- `tools/suite_baseline.py --check --fast` — не прогонялся (не хватило времени до срока).
+### Найденные пробои и починка
+Отмена кусками верна только при инварианте «текущая картинка == картинка сразу после верхней записи стека». Полная копия листа этого не требовала — она затирала всё. Нарушителей нашлось четыре:
 
-Покрыто тестами: frame_box / frame_polygon / frame_crop, pipe_erase / pipe_rect_erase, square_fill, delete_blob, resize, delete_all — действие → отмена → побайтно исходник → повтор → побайтно «после»; размер записи стека < ½ листа; цепочка 30 действий (у квадратов 6) с отменой каждого шага; память на шаг (`test_undo_memory_per_step`); старая запись-полная-копия всё ещё отменяется. Redo в редакторах нет — «повтор» = повторное действие.
-Смена листа: во всех трёх редакторах стек очищается при загрузке (`frame_editor.py:268`, `polyline_mask_editor.py:393`, `square_mask_editor.py:380`) — по коду, отдельным тестом не закреплено.
+1. **Сохранение (ручное и автосейв) впекало квадраты-кисти / полилинии в маску НА МЕСТЕ** (`save_masks`, `save_mask`). Сценарий: заливка → квадрат → сохранение → Ctrl+Z ×2 — квадрат оставался в маске и уходил на сервер следующим сохранением. С полной копией вторая отмена его затирала; с куском — нет.
+   Починка: сохранение рисует в КОПИЮ маски (`_with_squares`, `_paint_polylines(out)`); маска редактора не меняется, файл побайтно тот же (те же примитивы тем же пером поверх той же маски — тест `test_square_save_does_not_touch_masks` + все тесты сохранения вкладок).
+   Попутно ушли два старых бага того же корня: после сохранения Ctrl+ПКМ по квадрату убирал объект, а впечённые пиксели оставались; «изменить размер» после сохранения оставлял впечённый квадрат старого размера рядом с новым.
+2. **Ластик впекал полилинии мимо стека** (`_bake_polylines_to_mask` выкидывал их записи). Отмена мазка кусками вырезала впечённые линии плитками ластика (дыры по 256 px).
+   Починка: впёк — запись стека `("bake", TilePatch, линии)`: коридор плиток 64×64 вдоль каждого отрезка (`TilePatch.grab_segment`, не bbox: диагональ листа ≠ лист). Отмена возвращает маску до впёка, линии — объектами со своими записями, и сразу снимает последнюю линию, чтобы Ctrl+Z был виден (сам возврат линий картинку не меняет).
+3. **Ctrl+Z с зажатой кнопкой ластика**: продолжение мазка писало в уже снятый кусок и не имело записи (а следующий Ctrl+Z съедал чужую). Починка: `undo()` заканчивает мазок; продолжение — новое действие.
+4. **Кусок мог лечь в лист другой геометрии** молча (новый лист больше) или частично (TilePatch/DiffPatch). Сейчас так не бывает — загрузка чистит стек, — но защиты не было. Починка: куски помнят (ширина, высота, Б/px) листа и `restore` отказывает `ValueError` ДО любой записи; у квадратов обе маски проверяются до записи в первую. Редакторы ловят ТОЛЬКО этот `ValueError`, пишут `logger.error` с размерами и числом записей, сбрасывают стек и говорят оператору «история отмены сброшена». Без `except Exception`.
+
+### Что проверено и не пробилось
+- смена листа (другого размера) при непустом стеке — во всех трёх редакторах стек пуст, Ctrl+Z ничего не трогает;
+- перекрывающиеся действия: прямоугольники внахлёст, тянутые «назад», мазки по границе плиток 512, угол листа, за край листа — каждый шаг отмены побайтно;
+- «изменить размер» → заливка того же пятна → удаление пятна → «изменить размер» обратно → отмена ×4: маски, центры (`_points`) и применённый размер — побайтно на каждом шаге;
+- длинная серия: 120 действий ластика — в стеке ровно 50, память стека < 3 листов (было бы 50), отмена всех 50 — побайтно; рамка — 45 боксов, в стеке 30, < 1 листа;
+- отмена после сохранения у рамки (обрезка + бокс + полигон с сохранениями между ними).
+
+## Как проверено (Linux, offscreen, синтетика)
+- `QT_QPA_PLATFORM=offscreen python -X utf8 -m pytest tests/ui/test_undo_region.py tests/ui/test_undo_region_redteam.py -q` — **30 passed** (длинные серии держат хеши шагов, не листы — ~37 с на весь файл).
+- Полный UI-набор редакторов и вкладок масок/рамки (всё, что трогает `frame_editor` / `polyline_mask_editor` / `square_mask_editor` / `save_mask*` / `undo_stack`: 25 файлов) — **460 passed** (201 + 259).
+- `tools/suite_baseline.py --check --fast` — см. ниже.
+
+## Гейт
+`python -X utf8 tools/suite_baseline.py --check --fast` (Linux, CPython 3.13, PySide6 6.12.1, torch 2.15 с PyPI — CPU-индекс download.pytorch.org закрыт прокси облака): **exit 1**, но вердикт **тот же, что на чистой базе `06e1e74`** в этом же окружении (прогнан отдельно, worktree):
+- сейчас: собрано 5474, `failed 26 / passed 5426 / skipped 15 / errors 9`; база 06e1e74 здесь же: 5444, `failed 26 / passed 5396 / skipped 15 / errors 9` (+30 — новые тесты ветки, все зелёные);
+- «усохло» 42 теста — `test_avoid_router.py`, `test_edit_avoid.py`, `ui/test_drag_avoid.py` (15+15+12 → 0): adaptagrams есть только как `vendor/adaptagrams/win/_adaptagrams.pyd`, на Linux пропуск;
+- «новые красные» 4 — `test_collection_clean::test_suite_does_not_shrink` (то же усыхание), `test_layout_smoke::test_invariants_not_worse_than_base`, `ui/test_smooth_redteam::test_button_keeps_nodes_on_the_sheet[слева|справа]` — все четыре красные и на базе 06e1e74 (раскладка/числа платформенные; база снята на win32);
+- «позеленел» `test_canvas_pipeline_golden::test_t10_corpus_chain[c78e1f02]` — и на базе тоже.
+Множество красных ветки = множество красных базы (сверено скриптом по двум логам). Новых красных от п. 49 нет. Окончательный гейт — на Windows-машине Максима.
 
 ## Риск
-Высокий (данные оператора: маски). Основные тесты зелёные, но red-team не сделан — мержить после него.
+Высокий по-прежнему (данные оператора). Поведение сохранения изменилось по форме (маска в памяти больше не содержит квадраты/линии после сохранения), но не по содержанию файла. Где-то вне редакторов могли читать `editor.mask1_image`/`mask_image` после сохранения, рассчитывая на впечённые квадраты: grep по `ui/` таких мест не нашёл (`export_points` берёт `_points`, а не маску).
+
+## Конфликт с п. 48
+`road/sw-p48` переписывает загрузку тех же двух редакторов (`load_prepared`, `mask_prep`). Диф п. 49 их загрузку не трогает, но файлы общие — при слиянии будет текстовый конфликт в `polyline_mask_editor.py` / `square_mask_editor.py` (импорты, `_qimage_to_numpy`). Разрешение механическое; после слияния гонять оба набора тестов.
+
+## Найдено, но не чинилось (вне п. 49)
+- `PipeTab`/`JunctionTab.has_unsaved_changes()` = `len(undo_stack) > baseline`: (а) после сохранения и Ctrl+Z изменения есть, а вкладка говорит «нет»; (б) при полном стеке (50) новое действие длину не меняет; (в) `_saved` после первого успешного сохранения назад не сбрасывается. Это флаг «сохранено» — тема п. 48 (там же «флаг сохранено только после успеха»); здесь не трогал, чтобы не плодить конфликт.
 
 ## Как откатить
-`git revert` коммитов ветки после `06e1e74` (или просто не мержить ветку).
+`git revert` коммитов ветки после `06e1e74` (или просто не мержить ветку). Только red-team: `git revert c87bbff 8e437f6`.
 
 ## Что осталось
-- Red-team (не сделан — срок): перекрывающиеся действия, отмена после сохранения, смена листа при непустом стеке.
-- Отдельный тест «действие на краю листа» явно не выделен — проверить, что края кусков (RectPatch) обрезаются по листу.
-- Тест «смена листа при непустом стеке → стек пуст».
-- Прогон `suite_baseline --check --fast`.
+- Ревью Максима; ручной прогон на реальном листе A0 (замер памяти стека на 30–50 шагах).
 
 ---
 
-<!-- road/sw-p48 @ 0b0c1dc -->
+<!-- road/sw-p48 @ 83e8670 -->
 
 # SWARM_REPORT — поток П48 (ветка road/sw-p48)
 
@@ -464,7 +543,7 @@ Ctrl+Z (п. 49) не трогался.
 
 ---
 
-<!-- road/sw-p43 @ b96a225 -->
+<!-- road/sw-p43 @ 681c131 -->
 
 # SWARM_REPORT — ветка road/sw-p43 (п. 43, п. 51)
 
@@ -495,11 +574,218 @@ Ctrl+Z (п. 49) не трогался.
 
 ---
 
-<!-- road/sw-api @ 8c53dcb: SWARM_REPORT.md в ветке нет -->
+<!-- road/sw-api @ 646abd2 -->
+
+# SWARM_REPORT — поток `api` (п. 40, 41, 50, 54 плана работ), второй заход
+
+База: `road/sw-api` @ `8c53dcb` (WIP прошлого захода, не проверенный) поверх `06e1e74`.
+Коммиты этого захода запушены в ветку сессии `claude/upbeat-dirac-iz3e42`
+(fast-forward от `road/sw-api`; системные правила облачной сессии разрешают push
+только в неё). `road/sw-api` не тронута — влить `claude/upbeat-dirac-iz3e42` в неё
+или сразу по маршруту доски.
+
+## Что сделано
+
+### П40 — маска аппаратов в окне аннотации
+- `worker/tasks/segmentation.py::generate_node_mask` и
+  `app/api/validation.py::_generate_node_mask_from_coco` — WIP прошлого захода
+  проверен и оставлен: рисование PIL на ОДНОМ полноразмерном черновом холсте в
+  абсолютных координатах, чтение/обнуление только окна (крайние координаты ±2 px),
+  «пустой рисунок → bbox» по каждой аннотации, редкие ветки (RLE, битые/NaN/огромные
+  координаты, мусор в сегментации) — прежним расчётом во весь лист. Копии cv2/PIL
+  НЕ сведены; `bg_mask` в `worker/tasks/skeleton.py` не тронут.
+- API: размеры листа без `cv2.imread` оригинала — из `images` COCO, иначе из
+  заголовка PIL (`_image_size_hw`); при EXIF-повороте или сбое заголовка — прежний
+  `cv2.imread` (у него свои правила поворота).
+
+### П41 — синхронное из `async def` — в `asyncio.to_thread`
+- `update_nodes` (расчёт маски, размеры по заголовку), `upload`/`reupload`
+  (декод и PNG-кодирование, рендер PDF — общая `_to_canonical_png`),
+  `build_prtx` (чтение артефактов, base64 скана; ответ сервиса декодируется в
+  потоке), `storage.delete_diagram_folder` (`rmtree`).
+- `rollback.py`: `copy2`+`unlink` → `os.replace` — **инлайн**, без `await` между
+  коммитом и восстановлением (иначе `/frame/save` того же листа вклинивается и
+  затирается сырым). Сбой — `logger.error` с uid и прежний 500.
+- `build_prtx`: между проверкой `_PRTX_JOBS` и записью «building» `await` нет;
+  `to_thread` стоит ДО проверки. `--workers` не тронут.
+- **Red-team нашёл гонку, починено:** с расчётом маски в потоке два `update_nodes`
+  одного листа перемешивались (COCO одной правки, `node_mask.png` другой).
+  Новый `app/services/sheet_locks.py` — per-(операция, uid) `asyncio.Lock`
+  (WeakValueDictionary); под замком — `SELECT … FOR UPDATE` строки листа, чтобы
+  ждали и запросы других воркеров uvicorn.
+
+### П54 — `reupload_original` как `upload`
+- Канонический `original/image.png` (PDF — страница `page` @ `PDF_RENDER_DPI`,
+  исходник `source.pdf`), размеры, строка ORIGINAL_IMAGE обновляется/создаётся
+  (раньше не обновлялась вовсе — `file_size` оставался от прежнего листа).
+- Решено самостоятельно (спорное): перезагрузка снимает следы ПРЕЖНЕГО листа —
+  `image_raw.png` (бэкап очистки рамки), `source.pdf` (если новый лист не PDF) и
+  маркер `ORIGINAL_CLEANED`. Без этого: `/frame/save` нового листа не делал своего
+  бэкапа («уже есть»), а откат за рамку возвращал в `image.png` СТАРЫЙ лист;
+  `/frame/complete` пропускал новый лист без очистки. Заперто сквозным тестом.
+- **Red-team нашёл гонку, починено:** две перезагрузки разом давали файл от одной
+  и размеры от другой — запись под `sheet_lock("original", uid)` + FOR UPDATE.
+- Не тронуто (правило «статус листа не менять инлайном»): прежняя строка
+  `diagram.status = UPLOADED` в reupload осталась как была — пункт её не касается.
+
+### П50 — ETag и сессионный кэш оригинала
+- Сервер `download_artifact`: `ETag` = sha256 СОДЕРЖИМОГО (в потоке; кэш тега по
+  stat-ключу inode/размер/mtime_ns/ctime_ns, LRU 512), `If-None-Match` (список,
+  `W/`, `*`) → `304` без тела. Файл, изменившийся во время подсчёта, отдаётся без
+  тега. Почему не mtime+размер (как штатный тег Starlette): откат рамки возвращает
+  бэкап со СТАРЫМ mtime, `/frame/save` пишет на месте — тег по stat полагался бы на
+  зернистость часов ФС; тест с подделанным mtime того же размера это запирает.
+- Клиент `APIClient.download_artifact`: для `original_image` — кэш
+  (uid, тип) → (ETag, копия в своём temp-каталоге), запрос всегда идёт с
+  `If-None-Match`; 304 → копия в `dest`. Пропавшая копия → полная перекачка; ответ
+  без тега → запись забыта; каталог снимается в `close()`. Остальные типы — как раньше.
+
+## Как проверено
+- Тесты пункта (все зелёные):
+  `tests/test_node_mask_crop.py` (41: старый == новый побайтно на случайных и
+  краевых COCO, 3 000 дробных полигонов в абсолютных координатах, доказательство
+  неинвариантности PIL к сдвигу, листы 1×1/1×7/5×1, края/углы, пустой полигон,
+  инвариант «всё нарисованное — в окне»);
+  `tests/test_api_offload.py` (6: не в главном потоке, цикл не стоит,
+  `node_mask.png` == прежний код + тот же `imencode`, гонка `update_nodes`,
+  `os.replace` == `copy2`+`unlink` по байтам/mtime/правам);
+  `tests/test_reupload_original.py` (13: PNG == прежний код `upload` на 7 режимах,
+  JPEG/PDF, строка артефакта, 400 без записи, сквозная цепочка
+  очистка→перезагрузка→очистка→откат, гонка двух перезагрузок);
+  `tests/test_download_etag.py` (13: приёмка «два скачивания → второе 304; после
+  `/frame/save` → 200» на настоящем HTTP клиент↔сервер, ETag после отката рамки,
+  тот же размер+mtime, запись посреди хэша, параллельные скачивания одного листа);
+  `tests/test_prtx_build_endpoint.py` (+2: два `build_prtx` разом → одно задание,
+  скан читается/кодируется вне цикла).
+- Мутации: «`await` между проверкой и записью `_PRTX_JOBS`» → красный; «запас окна
+  0» → 21 красный; «без 304» → 7 красных; «копия кэша не та» → 3 красных; оба
+  red-team теста гонок были красными до починки.
+- `python -X utf8 tools/lint_gate.py --check` → долг не вырос (mypy 0).
+- Гейт `python -X utf8 tools/suite_baseline.py --check --fast`: см. ниже.
+
+## Гейт и окружение облака
+`python -X utf8 tools/suite_baseline.py --check --fast` на итоговом коде →
+**rc=0, «[OK] новых красных нет»**, усыхания нет (база — 32 известных красных).
+Позеленел 1 тест вне потока — `tests/test_canvas_pipeline_golden.py::test_t10_corpus_chain[c78e1f02]`
+(корпусный, зависит от окружения); базу не переснимал — по Д6 это отдельный
+коммит на машине владельца. Правка лога в `rollback.py` и `docs/API.md` легли после
+старта гейта — их файлы прогнаны отдельно (`test_rollback_endpoint`,
+`test_api_offload`, `test_download_etag`: 82 passed).
+
+Окружение облака: Python 3.11 venv (системный 3.13 не держит `numpy<2`),
+torch — с PyPI (индекс download.pytorch.org закрыт прокси), Qt-библиотеки apt.
+**libavoid** собран штатным `vendor/adaptagrams/build/build_linux.sh` в
+`vendor/adaptagrams/linux/` (в .gitignore): без него гейт давал 4 «новых
+красных» (`test_collection_clean::test_suite_does_not_shrink`,
+`test_layout_smoke::test_invariants_not_worse_than_base`, два
+`test_smooth_redteam::test_button_keeps_nodes_on_the_sheet`) и «усыхание» на
+42 теста (`test_avoid_router`, `test_edit_avoid`, `ui/test_drag_avoid` → skip) —
+это окружение, не код: с биндингом все 61 зелёные.
+
+## Риск
+- П40: низкий — побайтность заперта эталоном (прежний код дословно в тесте) и
+  инвариантом окна; редкие ветки идут прежним путём.
+- П41: замки листа — новое поведение под нагрузкой: вторая правка того же листа
+  теперь ЖДЁТ первую (раньше шла вперемешку). FOR UPDATE держится до коммита
+  (после расчёта маски — секунды; до П40 — десятки). `os.replace` на Windows
+  падает при открытом `image.png` — api в Linux-контейнере, на Windows-dev — риск.
+- П50: первая отдача файла после изменения читает его дважды (хэш + отправка);
+  для A0 это доли секунды из page cache против секунд сети. Кэш клиента — копия
+  оригинала на диске на каждый открытый лист до закрытия клиента.
+- П54: перезагрузка теперь снимает бэкап рамки и маркер очистки прежнего листа —
+  после неё рамку нового листа надо чистить заново (это и есть правильное
+  поведение; раньше этап молча считался пройденным).
+
+## Как откатить
+Пофайлово, все изменения в `app/`, `ui/services/api_client.py`, `worker/tasks/segmentation.py`:
+- П50: `git revert` коммита «ETag по содержимому…» (`490cdeb`) — сервер снова без
+  304, клиент без кэша; совместимо в любую сторону (клиент без кэша просто не
+  шлёт `If-None-Match`, старый сервер его игнорирует и отвечает 200).
+- П54: `git revert d433b59` (вместе с ним уходит и замок reupload).
+- П41-замки: `git revert 291907f` (+ `app/services/sheet_locks.py`).
+- П40/П41-to_thread: WIP-коммит `8c53dcb` (revert вернёт полнокадровую маску и
+  синхронный код). Новых файлов этапов (артефактов на диске) поток не заводит —
+  таблица `_ARTIFACT_FILES` не менялась.
+
+## Что осталось
+- Замер на реальном A0 (в облаке листов и весов нет): время `update_nodes`
+  до/после, время 304 против полной отдачи — в MEASUREMENTS.
+- Перезагрузка оригинала со статуса далеко за рамкой оставляет артефакты
+  последующих этапов (было и до пункта; статус сбрасывается в `uploaded`) —
+  кандидат в отдельный пункт: снимать их через `purge_artifacts` +
+  `unlink_artifact_files`.
+- `unlink_artifact_files` в откате остаётся синхронным в `async def` (в пункт не
+  входил; перенос в поток открывает окно «коммит → чужой запрос → наш unlink
+  сносит свежий файл» — нужен тот же замок листа).
+- `/frame/save` пишет `image.png` на месте (`save_file`): параллельное скачивание
+  может получить смесь байтов (было и до пункта; ETag такой ответ не помечает).
 
 ---
 
-<!-- road/sw-det @ 3f6433d: SWARM_REPORT.md в ветке нет -->
+<!-- road/sw-det @ 6c16300 -->
+
+# SWARM_REPORT — поток det (детекция), второй заход 06.12
+
+Ветка работы: `road/sw-det` → запушено в `claude/amazing-newton-ojxiar` (ветка
+сессии; `road/sw-det` не тронута). Пункты плана работ: 1, 3, 4 (п. 2 был готов:
+5d1c486, db530ae).
+
+## Что сделано
+
+| П. | Что | Где |
+|----|-----|-----|
+| WIP | Непроверенный WIP 3f6433d **доведён, не откачен**. Найдены и починены дефекты WIP: у слитого сырья не было `bbox`; сырьё делило списки `bbox` с боевой веткой (мелкая копия); воркер флаг не читал и ничего не писал; ссылка «gate1 §61.1: 41/41» в докстринге — на чужой раздел MEASUREMENTS (заменена разбором `nms.py`). Файлы `detector.py`/`test_class_names_reindex.py` из описания WIP в коммите не менялись. | `modules/yolo_detector/ensemble.py` |
+| 1 | Сырьё детекции → `detection/yolo_raw.json`: голоса трёх голов при пороге 0.05 (в нумерации модели), слитый прогон при 0.05 (в нумерации выхода), уверенность каждой детекции, sha256 файла весов каждой головы, финальный выход строка в строку с `yolo_predicted.txt` + уверенность, `yolo_predicted_sha256` (по байтам файла) для сверки пары. bbox — `[x1, y1, x2, y2]` в пикселях (`bbox_format: xyxy_px`). Включается ключом проекта `raw_confidence: 0.05`; нет ключа — путь прежний, файла нет. | `modules/yolo_detector/raw.py` (новый), `ensemble.py`, `worker/tasks/detection.py`, `app/services/project_loader.py` |
+| 1 | `yolo_predicted.txt` и разметка CVAT — побайтно прежние: головы гоняются ОДИН раз при 0.05, боевой выход головы восстанавливается фильтром `> порога головы` (ultralytics режет `> conf_thres`, SAHI поверх не фильтрует, NMS обоих жадный по уверенности → слабый бокс не гасит сильный). Новой строки `Artifact` нет, `detection_count`/статус/результат задачи те же. | `ensemble.py` |
+| 4 | Флаг `filter_after_merge` (по умолчанию `false`): головы при сыром пороге, все голоса в WBF, порог 0.5 — по слитым боксам. Одно слияние: боевой выход = слитое сырьё с порогом. Выкл — прежний путь побайтно. | `ensemble.py`, `project_loader.py` |
+| 3 | «Плотный лист»: в метрики этапа (только при включённом сырье) — `low_conf_count` (детекций слитого сырья с уверенностью `[raw_confidence, confidence)`), `low_conf_band`, `dense_sheet` (`>= dense_sheet_threshold`; порог не задан → `null`). Те же поля — в `yolo_raw.json["dense"]`. | `raw.py`, `detection.py` |
+| — | Таблица отката: `yolo_raw.json` уходит вместе с `yolo_predicted.txt` (`_ARTIFACT_FILES[YOLO_PREDICTED]`). Флаги выкл после прогона с флагом — устаревший `yolo_raw.json` снимается (иначе рядом с новым выходом лежало бы чужое поколение). | `app/api/rollback.py`, `detection.py` |
+| — | `except Exception: pass` в баннере воркера → предупреждение с путём листа (правило «Ревью»). Флаг проекта — строгий YAML-bool (`"false"` строкой — ошибка загрузки, а не молчаливое «вкл»). | `detection.py`, `project_loader.py` |
+| — | Документация: `CONFIG_REFERENCE` (3 ключа), `WORKER_TASKS`, `CVAT`; закомментированные ключи в `thermohydraulics.yaml` (поведение конфига не меняется). | `docs/`, `configs/` |
+
+## Как проверено
+
+- `tests/test_detection_raw.py` — 32 теста, головы — фейк с таблицей голосов и порогом `>` как у ultralytics; воркер гоняется целиком (`task_detect_yolo.apply`) с фейковыми БД/CVAT/весами.
+  - **Флаг выкл = старое:** эталон `yolo_predicted.txt` и `obj_train_data/image.txt` CVAT снят на коде ДО пункта (worktree `db530ae`, без WIP) тем же стендом и вписан литералом; тот же тест зелёный и на `db530ae`, и на новой ветке. Метрики — ровно `{detection_count, model}`, `yolo_raw.json` нет, головы при 0.5.
+  - **Сырьё вкл:** `yolo_predicted.txt`, zip CVAT (по содержимому файлов), результат задачи, строки артефактов — равны выкл-прогону; для `wbf`/`nms`/`soft_nms` и адаптивного WBF.
+  - **Red-team (сначала красные на WIP — 15 падений, затем починка):** пустые предсказания; неизвестный класс (`class_77`); голос ровно 0.50 (отсекается в обоих путях); ось bbox на НЕквадратном листе 400×200 (бокс у правого края с x > H — при [y, x] вылетел бы за лист); изоляция сырья от мутаций боевой ветки; устаревший `yolo_raw.json` после выключения; `raw_confidence` вне (0, 1) → `ConfigError`; `"false"` строкой; читатели `detection/` не ходят по маске каталога; таблица отката.
+- Соседние наборы: `test_rollback_stage_files`, `observability/test_detection_errors`, `test_class_names_reindex`, `tests/test_worker`, `test_detection_v2_migration`, cvat/rollback — 224 passed.
+- `tools/lint_gate.py --check` — OK (долг не вырос, mypy 0).
+- `tools/suite_baseline.py --check --fast` — см. ниже.
+
+### Гейт `suite_baseline --check --fast`
+
+`exit 1` — и **ровно тот же** вердикт на исходной ветке до моих правок (прогон на 3f6433d в этом же облаке; блоки «усох»/«новые красные»/«позеленело» сравнены `diff` — совпадают построчно). Счёт: до правок `failed 26 · passed 5410 · skipped 15 · errors 9`, после — `failed 26 · passed 5442 · skipped 15 · errors 9` (+32 — новые тесты пункта, все зелёные). Новых красных от этого потока нет; причина расхождений с базой — окружение облака (раздел ниже). База не переснималась: она снята на win32, переснимать её из Linux-облака нельзя.
+
+## Окружение облака (что не так, как у Максима)
+
+- `download.pytorch.org` закрыт сетью облака → torch поставлен из PyPI (`2.15.0+cu132`, CPU-ветка работает). `ensemble-boxes` нет в `requirements/*.txt` (ставится в `Dockerfile.worker` отдельным слоем) — поставлен руками. `matplotlib` из `worker.txt` с numpy<2 на Python 3.13 не собирается (нет доступа к savannah.gnu.org) — поставлена колёсная версия. numpy возвращён на 1.26.4.
+- Qt: `libegl1` и др. доставлены `apt-get` (без них 84 UI-файла не собирались).
+- Расхождения с базой (база снята на win32 · CPython 3.11) — **те же на исходной ветке до моих правок** (прогон на 3f6433d): `vendor/adaptagrams` содержит только Windows-сборку libavoid → `test_avoid_router`, `test_edit_avoid`, `ui/test_drag_avoid` пропускаются (усыхание 42), отсюда красные `test_collection_clean::test_suite_does_not_shrink`, `test_layout_smoke::test_invariants_not_worse_than_base`, `ui/test_smooth_redteam::test_button_keeps_nodes_on_the_sheet[слева/справа]`; позеленел `test_canvas_pipeline_golden::test_t10_corpus_chain[c78e1f02]`. К детекции отношения не имеют.
+
+## Риск
+
+- **Главный (п. 1, не проверяемо в облаке без весов):** равенство «прогон при 0.05 + фильтр `> 0.5`» и «прогон при 0.5» держится на жадности NMS. Две оговорки ultralytics: `max_det=300` на тайл (оставляет старшие — безопасно, пока на тайле ≤300 боксов выше 0.5) и **`time_limit` NMS** (2 с + …): при тысячах кандидатов на CPU NMS может оборваться, и выход станет другим. Поэтому сырьё в проекте **не включено** — ключи в YAML закомментированы.
+- Время: при сыром пороге больше кандидатов в SAHI/NMS и второе слияние WBF (на сырьё) — этап дольше; на реальном листе не мерено. Лимит задачи 89 мин.
+- П. 4 при включении меняет выход намеренно (слабые голоса тянут координаты и уверенность WBF: в тесте 0.607 → 0.740); порог и смысл калибровать на размеченных листах.
+- П. 3: порог `dense_sheet_threshold` не выбран (данных нет) — флаг `null`, пока не задан.
+
+## Как откатить
+
+- Выключить без отката кода: убрать из YAML проекта `raw_confidence` / `filter_after_merge` / `dense_sheet_threshold` (по умолчанию их нет) — прежнее поведение побайтно; устаревший `yolo_raw.json` снимется следующим прогоном детекции.
+- Код: `git revert` коммитов этого потока (`git log --oneline db530ae..`): WIP 3f6433d, 902322b (код), docs-коммит, коммит отчёта. Миграций БД нет, новых типов артефактов нет.
+
+## Как включить на реальном листе (Максиму)
+
+1. На одном листе прогнать детекцию без флагов, сохранить `detection/yolo_predicted.txt`.
+2. Добавить в модель `raw_confidence: 0.05`, откатить лист к рамке, прогнать снова.
+3. `cmp` двух `yolo_predicted.txt` — побайтно равны (иначе — сработал `time_limit`/`max_det`, см. Риск; в лог ultralytics пишет «NMS time limit exceeded»). Сверить `yolo_raw.json["yolo_predicted_sha256"]` с файлом и время этапа.
+
+## Что осталось
+
+- Сверка п. 1 на реальных весах (шаги выше) и замер времени этапа с сырьём.
+- Калибровка `dense_sheet_threshold` (п. 3) и решения по п. 4 на размеченных листах (сравнение с `yolo_validated.txt`: `tools/pair_bench.py`).
+- Потребители сырья (следующие этапы) — пока только писатель; формат `schema: 1` описан в `modules/yolo_detector/raw.py` и `docs/CONFIG_REFERENCE.md`.
 
 ---
 
@@ -772,356 +1058,3 @@ Ctrl+Z (п. 49) не трогался.
 5. Red-team (исключение посреди свёртки, неверный FOLD, пустой граф, 1 узел, таймаут) — не сделан.
 6. `tools/suite_baseline.py --check --fast` — не гонялся.
 7. Сверка на корпусе из 108 листов — только на локальном стенде (в облаке корпуса нет).
-
-
----
-
-# SWARM_REPORT — road/sw-small (облачная проверка 06.12)
-
-## Что сделано
-- п. 7: умолчания загрузчика сегментации `use_tta`/`binarize` = False (`app/services/project_loader.py`).
-- п. 33: shapely в `requirements/ui.txt` и в обе спеки PyInstaller.
-- п. 53: один `opencv-contrib-python-headless==4.11.0.86` в `requirements/worker.lock.txt`; `Dockerfile.worker` снимает лишние opencv и ставит contrib заново с проверкой `cv2.ximgproc`.
-- WIP b777fc5 разобран и ПРИНЯТ: чинит реальный баг — в RUN-строке Dockerfile стояли буквальные `\n` вместо переносов (sh дал бы `pip install ... n` — сборка падает); тест-страж в `tests/test_requirements_pins.py` ловит буквальный `\n` и проверяет перенос «\».
-
-## Как проверено
-- Чтение диффа; тесты веток — см. раздел «Результаты» ниже (дописано по факту прогона).
-- `cv2.ximgproc` при установке по lock: см. «Результаты».
-
-## Риск
-- Низкий: умолчания и упаковка. Если кто-то полагался на неявный `use_tta=True` — поведение меняется (это и есть цель п. 7).
-
-## Как откатить
-- `git revert` нужного коммита (4518b3a п.7, f869d78 п.33, 89e1ea4 п.53, b777fc5 исправление Dockerfile).
-
-## Что осталось
-- Реальная сборка образа `docker build -f Dockerfile.worker` в облаке не выполнялась (нет docker) — проверить на машине с docker.
-- ~~`tools/suite_baseline.py --check --fast` не прогнан~~ — прогнан во втором заходе (ниже).
-
-## Результаты (облако, 06.12 ~21:45 UTC)
-- `pytest tests/test_requirements_pins.py tests/test_project_loader_defaults.py tests/test_client_spec.py`: 11 passed, 2 skipped (нет `vendor/adaptagrams/linux` — платформенный пропуск).
-- Установка по lock (`opencv-contrib-python-headless==4.11.0.86`, `numpy==1.26.4`) в чистое окружение: `cv2.__version__ == 4.11.0`, `cv2.ximgproc.thinning` доступен.
-- WIP-коммит b777fc5 проверен и оставлен (не WIP по сути: тест-страж зелёный).
-
-## Второй заход (облако, 06.12, полное окружение)
-Окружение набора: CPython 3.11 venv, torch 2.6.0 (PyPI, исполнение на CPU), `worker.txt -c worker.lock.txt`
-+ api/ui/dev с `-c constraints-ci.txt` (PySide6 6.11.2, numpy 1.26.4), `QT_QPA_PLATFORM=offscreen`;
-из venv удалён чужой `site-packages/tests` (ultralytics/pybboxes перекрывали `tests/` проекта).
-libavoid для Linux собран штатным `vendor/adaptagrams/build/build_linux.sh` (swig 4.2) и положен в
-`vendor/adaptagrams/linux/` (в .gitignore, в git не идёт) — без него гейт «усыхал» на 42 теста.
-
-### cv2.ximgproc при установке по lock — проверено имитацией слоёв Dockerfile.worker
-Чистый venv python3.11, слои по порядку: torch 2.6.0 → `sam2 --no-build-isolation` →
-`pip install -r worker.txt -c worker.lock.txt` (lock ветки) → слой OpenCV ветки → ensemble → lxml → flower.
-- После слоя worker.txt стоят ВСЕ ТРИ пакета (`opencv-python`, `-headless`, `-contrib-headless`, все
-  4.11.0.86 — их тянут ultralytics/albumentations/sahi, lock их больше не пинит, резолвер всё равно
-  берёт 4.11.0.86 из-за numpy 1.26.4). Слой OpenCV снимает три и ставит один contrib →
-  `4.11.0 ximgproc ok`; в финале один `opencv-contrib-python-headless`, `cv2.ximgproc.thinning` есть.
-  `pip check` ругается, что ultralytics/albumentations/albucore/sahi «требуют» opencv-python(-headless) —
-  ожидаемо, модуль `cv2` у них тот же.
-- **Пробой (найден имитацией):** слой `pip install ensemble-boxes==1.0.9 numba==0.60.0 llvmlite==0.43.0`
-  отдельным вызовом не видит ни lock, ни `numpy<2.0.0` из worker.txt; ensemble-boxes тянет pandas без пина,
-  свежий pandas 3.1.2 требует numpy>=2 — и образ тихо уезжал на **numpy 2.0.2** (мимо `numpy==1.26.4` lock и
-  комментария «numba/llvmlite запинены под numpy<2.0»). Было и до ветки (слой не менялся), но это тот же
-  класс дефекта, что п. 53: состав образа решает порядок/дата сборки, а не lock. Решил чинить здесь.
-- Починка: слои ensemble-boxes и flower идут с `-c requirements/worker.lock.txt` (lock лежит в /app к этому
-  моменту, стадия flower наследует его). Повторная имитация: numpy 1.26.4, pandas 3.0.6 (последний под
-  numpy 1.26), numba 0.60.0, celery 5.6.3/kombu 5.6.2 как в lock, один contrib, ximgproc есть; импорт
-  cv2/numpy/pandas/numba/ensemble_boxes/torch/ultralytics/albumentations/sahi — без ошибок.
-  Остаток: pandas по-прежнему без пина (подберётся под numpy 1.26). Реальный `docker build` не делался.
-
-### Red-team «сборка без contrib» (добавлено в `tests/test_requirements_pins.py`)
-- Код проверки `python -c "..."` вынимается из RUN-слоя Dockerfile и исполняется против заглушки `cv2`
-  БЕЗ `ximgproc` → обязан упасть (AttributeError про ximgproc), с ним → `ximgproc ok`. Мутация проверки
-  на `getattr(cv2, 'ximgproc', None)` (сборка прошла бы молча) — тест красный.
-- То же вживую в имитации: venv только с `opencv-python-headless` → команда из Dockerfile падает.
-- Без contrib рантайм не падает, а молча уходит на запасной путь: `_fast_skeletonize`
-  (морфологический скелет вместо Zhang-Suen — другой результат), `dataset.py`, junction —
-  skimage. Поэтому падение именно СБОРКИ — единственная защита; оно проверено.
-- Переустановка contrib в Dockerfile — с тем же пином, что lock, и с `--no-deps`.
-- Слой OpenCV — после `-r requirements/worker.txt`, поздние RUN не ставят opencv заново.
-- `test_redteam_later_layers_keep_lock_numpy`: каждый поздний `pip install` — с `-c worker.lock.txt` или
-  `--no-deps` (lxml без зависимостей — исключение). До починки красный (ensemble и flower), после — зелёный.
-
-### П. 7 и п. 33 — сверено
-- Единственный YAML проекта с секцией segmentation (`thermohydraulics.yaml`) задаёт `use_tta`/`binarize`
-  явно false — боевое поведение не меняется; других потребителей умолчаний загрузчика нет.
-- shapely в ui.txt == worker.txt == dev.txt (2.1.2); спеки PyInstaller — `tests/test_client_spec.py`
-  (с Linux-биндингом libavoid теперь не пропускается) — зелёный.
-
-### Прогоны
-- Все тесты, касающиеся изменённых файлов (project_loader, требования, спеки; 30 файлов) — красные только
-  из базы (22, все в 32 известных).
-- `python -X utf8 tools/suite_baseline.py --check --fast` → **exit 0, «новых красных нет»**
-  (собрано 5498; «позеленел» `test_t10_corpus_chain[c78e1f02]` — нет корпуса вне git). Гейт базы 06e1e74 в
-  том же окружении — тоже exit 0.
-
-
----
-
-# SWARM_REPORT — п. 49 (отмена хранит кусок, а не лист)
-
-Ветка `road/sw-p49`, база `06e1e74`. Диф против базы — только `ui/editors/{frame_editor,polyline_mask_editor,square_mask_editor,region_undo}.py`, `tests/ui/test_undo_region{,_redteam}.py`, этот отчёт (нет `app/`, `alembic/`, `worker/`).
-
-## Что сделано
-- `ui/editors/region_undo.py` — стек отмены кусками (RectPatch / TilePatch / DiffPatch), редакторы рамки, полилинейной и квадратной масок переведены на него (заход 1).
-- **Red-team (заход 2, облако)** — `tests/ui/test_undo_region_redteam.py`, 16 тестов; 7 покраснели на коде захода 1 (коммит `8e437f6`), починка — `c87bbff`.
-
-### Найденные пробои и починка
-Отмена кусками верна только при инварианте «текущая картинка == картинка сразу после верхней записи стека». Полная копия листа этого не требовала — она затирала всё. Нарушителей нашлось четыре:
-
-1. **Сохранение (ручное и автосейв) впекало квадраты-кисти / полилинии в маску НА МЕСТЕ** (`save_masks`, `save_mask`). Сценарий: заливка → квадрат → сохранение → Ctrl+Z ×2 — квадрат оставался в маске и уходил на сервер следующим сохранением. С полной копией вторая отмена его затирала; с куском — нет.
-   Починка: сохранение рисует в КОПИЮ маски (`_with_squares`, `_paint_polylines(out)`); маска редактора не меняется, файл побайтно тот же (те же примитивы тем же пером поверх той же маски — тест `test_square_save_does_not_touch_masks` + все тесты сохранения вкладок).
-   Попутно ушли два старых бага того же корня: после сохранения Ctrl+ПКМ по квадрату убирал объект, а впечённые пиксели оставались; «изменить размер» после сохранения оставлял впечённый квадрат старого размера рядом с новым.
-2. **Ластик впекал полилинии мимо стека** (`_bake_polylines_to_mask` выкидывал их записи). Отмена мазка кусками вырезала впечённые линии плитками ластика (дыры по 256 px).
-   Починка: впёк — запись стека `("bake", TilePatch, линии)`: коридор плиток 64×64 вдоль каждого отрезка (`TilePatch.grab_segment`, не bbox: диагональ листа ≠ лист). Отмена возвращает маску до впёка, линии — объектами со своими записями, и сразу снимает последнюю линию, чтобы Ctrl+Z был виден (сам возврат линий картинку не меняет).
-3. **Ctrl+Z с зажатой кнопкой ластика**: продолжение мазка писало в уже снятый кусок и не имело записи (а следующий Ctrl+Z съедал чужую). Починка: `undo()` заканчивает мазок; продолжение — новое действие.
-4. **Кусок мог лечь в лист другой геометрии** молча (новый лист больше) или частично (TilePatch/DiffPatch). Сейчас так не бывает — загрузка чистит стек, — но защиты не было. Починка: куски помнят (ширина, высота, Б/px) листа и `restore` отказывает `ValueError` ДО любой записи; у квадратов обе маски проверяются до записи в первую. Редакторы ловят ТОЛЬКО этот `ValueError`, пишут `logger.error` с размерами и числом записей, сбрасывают стек и говорят оператору «история отмены сброшена». Без `except Exception`.
-
-### Что проверено и не пробилось
-- смена листа (другого размера) при непустом стеке — во всех трёх редакторах стек пуст, Ctrl+Z ничего не трогает;
-- перекрывающиеся действия: прямоугольники внахлёст, тянутые «назад», мазки по границе плиток 512, угол листа, за край листа — каждый шаг отмены побайтно;
-- «изменить размер» → заливка того же пятна → удаление пятна → «изменить размер» обратно → отмена ×4: маски, центры (`_points`) и применённый размер — побайтно на каждом шаге;
-- длинная серия: 120 действий ластика — в стеке ровно 50, память стека < 3 листов (было бы 50), отмена всех 50 — побайтно; рамка — 45 боксов, в стеке 30, < 1 листа;
-- отмена после сохранения у рамки (обрезка + бокс + полигон с сохранениями между ними).
-
-## Как проверено (Linux, offscreen, синтетика)
-- `QT_QPA_PLATFORM=offscreen python -X utf8 -m pytest tests/ui/test_undo_region.py tests/ui/test_undo_region_redteam.py -q` — **30 passed** (длинные серии держат хеши шагов, не листы — ~37 с на весь файл).
-- Полный UI-набор редакторов и вкладок масок/рамки (всё, что трогает `frame_editor` / `polyline_mask_editor` / `square_mask_editor` / `save_mask*` / `undo_stack`: 25 файлов) — **460 passed** (201 + 259).
-- `tools/suite_baseline.py --check --fast` — см. ниже.
-
-## Гейт
-`python -X utf8 tools/suite_baseline.py --check --fast` (Linux, CPython 3.13, PySide6 6.12.1, torch 2.15 с PyPI — CPU-индекс download.pytorch.org закрыт прокси облака): **exit 1**, но вердикт **тот же, что на чистой базе `06e1e74`** в этом же окружении (прогнан отдельно, worktree):
-- сейчас: собрано 5474, `failed 26 / passed 5426 / skipped 15 / errors 9`; база 06e1e74 здесь же: 5444, `failed 26 / passed 5396 / skipped 15 / errors 9` (+30 — новые тесты ветки, все зелёные);
-- «усохло» 42 теста — `test_avoid_router.py`, `test_edit_avoid.py`, `ui/test_drag_avoid.py` (15+15+12 → 0): adaptagrams есть только как `vendor/adaptagrams/win/_adaptagrams.pyd`, на Linux пропуск;
-- «новые красные» 4 — `test_collection_clean::test_suite_does_not_shrink` (то же усыхание), `test_layout_smoke::test_invariants_not_worse_than_base`, `ui/test_smooth_redteam::test_button_keeps_nodes_on_the_sheet[слева|справа]` — все четыре красные и на базе 06e1e74 (раскладка/числа платформенные; база снята на win32);
-- «позеленел» `test_canvas_pipeline_golden::test_t10_corpus_chain[c78e1f02]` — и на базе тоже.
-Множество красных ветки = множество красных базы (сверено скриптом по двум логам). Новых красных от п. 49 нет. Окончательный гейт — на Windows-машине Максима.
-
-## Риск
-Высокий по-прежнему (данные оператора). Поведение сохранения изменилось по форме (маска в памяти больше не содержит квадраты/линии после сохранения), но не по содержанию файла. Где-то вне редакторов могли читать `editor.mask1_image`/`mask_image` после сохранения, рассчитывая на впечённые квадраты: grep по `ui/` таких мест не нашёл (`export_points` берёт `_points`, а не маску).
-
-## Конфликт с п. 48
-`road/sw-p48` переписывает загрузку тех же двух редакторов (`load_prepared`, `mask_prep`). Диф п. 49 их загрузку не трогает, но файлы общие — при слиянии будет текстовый конфликт в `polyline_mask_editor.py` / `square_mask_editor.py` (импорты, `_qimage_to_numpy`). Разрешение механическое; после слияния гонять оба набора тестов.
-
-## Найдено, но не чинилось (вне п. 49)
-- `PipeTab`/`JunctionTab.has_unsaved_changes()` = `len(undo_stack) > baseline`: (а) после сохранения и Ctrl+Z изменения есть, а вкладка говорит «нет»; (б) при полном стеке (50) новое действие длину не меняет; (в) `_saved` после первого успешного сохранения назад не сбрасывается. Это флаг «сохранено» — тема п. 48 (там же «флаг сохранено только после успеха»); здесь не трогал, чтобы не плодить конфликт.
-
-## Как откатить
-`git revert` коммитов ветки после `06e1e74` (или просто не мержить ветку). Только red-team: `git revert c87bbff 8e437f6`.
-
-## Что осталось
-- Ревью Максима; ручной прогон на реальном листе A0 (замер памяти стека на 30–50 шагах).
-
-
----
-
-# SWARM_REPORT — поток `api` (п. 40, 41, 50, 54 плана работ), второй заход
-
-База: `road/sw-api` @ `8c53dcb` (WIP прошлого захода, не проверенный) поверх `06e1e74`.
-Коммиты этого захода запушены в ветку сессии `claude/upbeat-dirac-iz3e42`
-(fast-forward от `road/sw-api`; системные правила облачной сессии разрешают push
-только в неё). `road/sw-api` не тронута — влить `claude/upbeat-dirac-iz3e42` в неё
-или сразу по маршруту доски.
-
-## Что сделано
-
-### П40 — маска аппаратов в окне аннотации
-- `worker/tasks/segmentation.py::generate_node_mask` и
-  `app/api/validation.py::_generate_node_mask_from_coco` — WIP прошлого захода
-  проверен и оставлен: рисование PIL на ОДНОМ полноразмерном черновом холсте в
-  абсолютных координатах, чтение/обнуление только окна (крайние координаты ±2 px),
-  «пустой рисунок → bbox» по каждой аннотации, редкие ветки (RLE, битые/NaN/огромные
-  координаты, мусор в сегментации) — прежним расчётом во весь лист. Копии cv2/PIL
-  НЕ сведены; `bg_mask` в `worker/tasks/skeleton.py` не тронут.
-- API: размеры листа без `cv2.imread` оригинала — из `images` COCO, иначе из
-  заголовка PIL (`_image_size_hw`); при EXIF-повороте или сбое заголовка — прежний
-  `cv2.imread` (у него свои правила поворота).
-
-### П41 — синхронное из `async def` — в `asyncio.to_thread`
-- `update_nodes` (расчёт маски, размеры по заголовку), `upload`/`reupload`
-  (декод и PNG-кодирование, рендер PDF — общая `_to_canonical_png`),
-  `build_prtx` (чтение артефактов, base64 скана; ответ сервиса декодируется в
-  потоке), `storage.delete_diagram_folder` (`rmtree`).
-- `rollback.py`: `copy2`+`unlink` → `os.replace` — **инлайн**, без `await` между
-  коммитом и восстановлением (иначе `/frame/save` того же листа вклинивается и
-  затирается сырым). Сбой — `logger.error` с uid и прежний 500.
-- `build_prtx`: между проверкой `_PRTX_JOBS` и записью «building» `await` нет;
-  `to_thread` стоит ДО проверки. `--workers` не тронут.
-- **Red-team нашёл гонку, починено:** с расчётом маски в потоке два `update_nodes`
-  одного листа перемешивались (COCO одной правки, `node_mask.png` другой).
-  Новый `app/services/sheet_locks.py` — per-(операция, uid) `asyncio.Lock`
-  (WeakValueDictionary); под замком — `SELECT … FOR UPDATE` строки листа, чтобы
-  ждали и запросы других воркеров uvicorn.
-
-### П54 — `reupload_original` как `upload`
-- Канонический `original/image.png` (PDF — страница `page` @ `PDF_RENDER_DPI`,
-  исходник `source.pdf`), размеры, строка ORIGINAL_IMAGE обновляется/создаётся
-  (раньше не обновлялась вовсе — `file_size` оставался от прежнего листа).
-- Решено самостоятельно (спорное): перезагрузка снимает следы ПРЕЖНЕГО листа —
-  `image_raw.png` (бэкап очистки рамки), `source.pdf` (если новый лист не PDF) и
-  маркер `ORIGINAL_CLEANED`. Без этого: `/frame/save` нового листа не делал своего
-  бэкапа («уже есть»), а откат за рамку возвращал в `image.png` СТАРЫЙ лист;
-  `/frame/complete` пропускал новый лист без очистки. Заперто сквозным тестом.
-- **Red-team нашёл гонку, починено:** две перезагрузки разом давали файл от одной
-  и размеры от другой — запись под `sheet_lock("original", uid)` + FOR UPDATE.
-- Не тронуто (правило «статус листа не менять инлайном»): прежняя строка
-  `diagram.status = UPLOADED` в reupload осталась как была — пункт её не касается.
-
-### П50 — ETag и сессионный кэш оригинала
-- Сервер `download_artifact`: `ETag` = sha256 СОДЕРЖИМОГО (в потоке; кэш тега по
-  stat-ключу inode/размер/mtime_ns/ctime_ns, LRU 512), `If-None-Match` (список,
-  `W/`, `*`) → `304` без тела. Файл, изменившийся во время подсчёта, отдаётся без
-  тега. Почему не mtime+размер (как штатный тег Starlette): откат рамки возвращает
-  бэкап со СТАРЫМ mtime, `/frame/save` пишет на месте — тег по stat полагался бы на
-  зернистость часов ФС; тест с подделанным mtime того же размера это запирает.
-- Клиент `APIClient.download_artifact`: для `original_image` — кэш
-  (uid, тип) → (ETag, копия в своём temp-каталоге), запрос всегда идёт с
-  `If-None-Match`; 304 → копия в `dest`. Пропавшая копия → полная перекачка; ответ
-  без тега → запись забыта; каталог снимается в `close()`. Остальные типы — как раньше.
-
-## Как проверено
-- Тесты пункта (все зелёные):
-  `tests/test_node_mask_crop.py` (41: старый == новый побайтно на случайных и
-  краевых COCO, 3 000 дробных полигонов в абсолютных координатах, доказательство
-  неинвариантности PIL к сдвигу, листы 1×1/1×7/5×1, края/углы, пустой полигон,
-  инвариант «всё нарисованное — в окне»);
-  `tests/test_api_offload.py` (6: не в главном потоке, цикл не стоит,
-  `node_mask.png` == прежний код + тот же `imencode`, гонка `update_nodes`,
-  `os.replace` == `copy2`+`unlink` по байтам/mtime/правам);
-  `tests/test_reupload_original.py` (13: PNG == прежний код `upload` на 7 режимах,
-  JPEG/PDF, строка артефакта, 400 без записи, сквозная цепочка
-  очистка→перезагрузка→очистка→откат, гонка двух перезагрузок);
-  `tests/test_download_etag.py` (13: приёмка «два скачивания → второе 304; после
-  `/frame/save` → 200» на настоящем HTTP клиент↔сервер, ETag после отката рамки,
-  тот же размер+mtime, запись посреди хэша, параллельные скачивания одного листа);
-  `tests/test_prtx_build_endpoint.py` (+2: два `build_prtx` разом → одно задание,
-  скан читается/кодируется вне цикла).
-- Мутации: «`await` между проверкой и записью `_PRTX_JOBS`» → красный; «запас окна
-  0» → 21 красный; «без 304» → 7 красных; «копия кэша не та» → 3 красных; оба
-  red-team теста гонок были красными до починки.
-- `python -X utf8 tools/lint_gate.py --check` → долг не вырос (mypy 0).
-- Гейт `python -X utf8 tools/suite_baseline.py --check --fast`: см. ниже.
-
-## Гейт и окружение облака
-`python -X utf8 tools/suite_baseline.py --check --fast` на итоговом коде →
-**rc=0, «[OK] новых красных нет»**, усыхания нет (база — 32 известных красных).
-Позеленел 1 тест вне потока — `tests/test_canvas_pipeline_golden.py::test_t10_corpus_chain[c78e1f02]`
-(корпусный, зависит от окружения); базу не переснимал — по Д6 это отдельный
-коммит на машине владельца. Правка лога в `rollback.py` и `docs/API.md` легли после
-старта гейта — их файлы прогнаны отдельно (`test_rollback_endpoint`,
-`test_api_offload`, `test_download_etag`: 82 passed).
-
-Окружение облака: Python 3.11 venv (системный 3.13 не держит `numpy<2`),
-torch — с PyPI (индекс download.pytorch.org закрыт прокси), Qt-библиотеки apt.
-**libavoid** собран штатным `vendor/adaptagrams/build/build_linux.sh` в
-`vendor/adaptagrams/linux/` (в .gitignore): без него гейт давал 4 «новых
-красных» (`test_collection_clean::test_suite_does_not_shrink`,
-`test_layout_smoke::test_invariants_not_worse_than_base`, два
-`test_smooth_redteam::test_button_keeps_nodes_on_the_sheet`) и «усыхание» на
-42 теста (`test_avoid_router`, `test_edit_avoid`, `ui/test_drag_avoid` → skip) —
-это окружение, не код: с биндингом все 61 зелёные.
-
-## Риск
-- П40: низкий — побайтность заперта эталоном (прежний код дословно в тесте) и
-  инвариантом окна; редкие ветки идут прежним путём.
-- П41: замки листа — новое поведение под нагрузкой: вторая правка того же листа
-  теперь ЖДЁТ первую (раньше шла вперемешку). FOR UPDATE держится до коммита
-  (после расчёта маски — секунды; до П40 — десятки). `os.replace` на Windows
-  падает при открытом `image.png` — api в Linux-контейнере, на Windows-dev — риск.
-- П50: первая отдача файла после изменения читает его дважды (хэш + отправка);
-  для A0 это доли секунды из page cache против секунд сети. Кэш клиента — копия
-  оригинала на диске на каждый открытый лист до закрытия клиента.
-- П54: перезагрузка теперь снимает бэкап рамки и маркер очистки прежнего листа —
-  после неё рамку нового листа надо чистить заново (это и есть правильное
-  поведение; раньше этап молча считался пройденным).
-
-## Как откатить
-Пофайлово, все изменения в `app/`, `ui/services/api_client.py`, `worker/tasks/segmentation.py`:
-- П50: `git revert` коммита «ETag по содержимому…» (`490cdeb`) — сервер снова без
-  304, клиент без кэша; совместимо в любую сторону (клиент без кэша просто не
-  шлёт `If-None-Match`, старый сервер его игнорирует и отвечает 200).
-- П54: `git revert d433b59` (вместе с ним уходит и замок reupload).
-- П41-замки: `git revert 291907f` (+ `app/services/sheet_locks.py`).
-- П40/П41-to_thread: WIP-коммит `8c53dcb` (revert вернёт полнокадровую маску и
-  синхронный код). Новых файлов этапов (артефактов на диске) поток не заводит —
-  таблица `_ARTIFACT_FILES` не менялась.
-
-## Что осталось
-- Замер на реальном A0 (в облаке листов и весов нет): время `update_nodes`
-  до/после, время 304 против полной отдачи — в MEASUREMENTS.
-- Перезагрузка оригинала со статуса далеко за рамкой оставляет артефакты
-  последующих этапов (было и до пункта; статус сбрасывается в `uploaded`) —
-  кандидат в отдельный пункт: снимать их через `purge_artifacts` +
-  `unlink_artifact_files`.
-- `unlink_artifact_files` в откате остаётся синхронным в `async def` (в пункт не
-  входил; перенос в поток открывает окно «коммит → чужой запрос → наш unlink
-  сносит свежий файл» — нужен тот же замок листа).
-- `/frame/save` пишет `image.png` на месте (`save_file`): параллельное скачивание
-  может получить смесь байтов (было и до пункта; ETag такой ответ не помечает).
-
-
----
-
-# SWARM_REPORT — поток det (детекция), второй заход 06.12
-
-Ветка работы: `road/sw-det` → запушено в `claude/amazing-newton-ojxiar` (ветка
-сессии; `road/sw-det` не тронута). Пункты плана работ: 1, 3, 4 (п. 2 был готов:
-5d1c486, db530ae).
-
-## Что сделано
-
-| П. | Что | Где |
-|----|-----|-----|
-| WIP | Непроверенный WIP 3f6433d **доведён, не откачен**. Найдены и починены дефекты WIP: у слитого сырья не было `bbox`; сырьё делило списки `bbox` с боевой веткой (мелкая копия); воркер флаг не читал и ничего не писал; ссылка «gate1 §61.1: 41/41» в докстринге — на чужой раздел MEASUREMENTS (заменена разбором `nms.py`). Файлы `detector.py`/`test_class_names_reindex.py` из описания WIP в коммите не менялись. | `modules/yolo_detector/ensemble.py` |
-| 1 | Сырьё детекции → `detection/yolo_raw.json`: голоса трёх голов при пороге 0.05 (в нумерации модели), слитый прогон при 0.05 (в нумерации выхода), уверенность каждой детекции, sha256 файла весов каждой головы, финальный выход строка в строку с `yolo_predicted.txt` + уверенность, `yolo_predicted_sha256` (по байтам файла) для сверки пары. bbox — `[x1, y1, x2, y2]` в пикселях (`bbox_format: xyxy_px`). Включается ключом проекта `raw_confidence: 0.05`; нет ключа — путь прежний, файла нет. | `modules/yolo_detector/raw.py` (новый), `ensemble.py`, `worker/tasks/detection.py`, `app/services/project_loader.py` |
-| 1 | `yolo_predicted.txt` и разметка CVAT — побайтно прежние: головы гоняются ОДИН раз при 0.05, боевой выход головы восстанавливается фильтром `> порога головы` (ultralytics режет `> conf_thres`, SAHI поверх не фильтрует, NMS обоих жадный по уверенности → слабый бокс не гасит сильный). Новой строки `Artifact` нет, `detection_count`/статус/результат задачи те же. | `ensemble.py` |
-| 4 | Флаг `filter_after_merge` (по умолчанию `false`): головы при сыром пороге, все голоса в WBF, порог 0.5 — по слитым боксам. Одно слияние: боевой выход = слитое сырьё с порогом. Выкл — прежний путь побайтно. | `ensemble.py`, `project_loader.py` |
-| 3 | «Плотный лист»: в метрики этапа (только при включённом сырье) — `low_conf_count` (детекций слитого сырья с уверенностью `[raw_confidence, confidence)`), `low_conf_band`, `dense_sheet` (`>= dense_sheet_threshold`; порог не задан → `null`). Те же поля — в `yolo_raw.json["dense"]`. | `raw.py`, `detection.py` |
-| — | Таблица отката: `yolo_raw.json` уходит вместе с `yolo_predicted.txt` (`_ARTIFACT_FILES[YOLO_PREDICTED]`). Флаги выкл после прогона с флагом — устаревший `yolo_raw.json` снимается (иначе рядом с новым выходом лежало бы чужое поколение). | `app/api/rollback.py`, `detection.py` |
-| — | `except Exception: pass` в баннере воркера → предупреждение с путём листа (правило «Ревью»). Флаг проекта — строгий YAML-bool (`"false"` строкой — ошибка загрузки, а не молчаливое «вкл»). | `detection.py`, `project_loader.py` |
-| — | Документация: `CONFIG_REFERENCE` (3 ключа), `WORKER_TASKS`, `CVAT`; закомментированные ключи в `thermohydraulics.yaml` (поведение конфига не меняется). | `docs/`, `configs/` |
-
-## Как проверено
-
-- `tests/test_detection_raw.py` — 32 теста, головы — фейк с таблицей голосов и порогом `>` как у ultralytics; воркер гоняется целиком (`task_detect_yolo.apply`) с фейковыми БД/CVAT/весами.
-  - **Флаг выкл = старое:** эталон `yolo_predicted.txt` и `obj_train_data/image.txt` CVAT снят на коде ДО пункта (worktree `db530ae`, без WIP) тем же стендом и вписан литералом; тот же тест зелёный и на `db530ae`, и на новой ветке. Метрики — ровно `{detection_count, model}`, `yolo_raw.json` нет, головы при 0.5.
-  - **Сырьё вкл:** `yolo_predicted.txt`, zip CVAT (по содержимому файлов), результат задачи, строки артефактов — равны выкл-прогону; для `wbf`/`nms`/`soft_nms` и адаптивного WBF.
-  - **Red-team (сначала красные на WIP — 15 падений, затем починка):** пустые предсказания; неизвестный класс (`class_77`); голос ровно 0.50 (отсекается в обоих путях); ось bbox на НЕквадратном листе 400×200 (бокс у правого края с x > H — при [y, x] вылетел бы за лист); изоляция сырья от мутаций боевой ветки; устаревший `yolo_raw.json` после выключения; `raw_confidence` вне (0, 1) → `ConfigError`; `"false"` строкой; читатели `detection/` не ходят по маске каталога; таблица отката.
-- Соседние наборы: `test_rollback_stage_files`, `observability/test_detection_errors`, `test_class_names_reindex`, `tests/test_worker`, `test_detection_v2_migration`, cvat/rollback — 224 passed.
-- `tools/lint_gate.py --check` — OK (долг не вырос, mypy 0).
-- `tools/suite_baseline.py --check --fast` — см. ниже.
-
-### Гейт `suite_baseline --check --fast`
-
-`exit 1` — и **ровно тот же** вердикт на исходной ветке до моих правок (прогон на 3f6433d в этом же облаке; блоки «усох»/«новые красные»/«позеленело» сравнены `diff` — совпадают построчно). Счёт: до правок `failed 26 · passed 5410 · skipped 15 · errors 9`, после — `failed 26 · passed 5442 · skipped 15 · errors 9` (+32 — новые тесты пункта, все зелёные). Новых красных от этого потока нет; причина расхождений с базой — окружение облака (раздел ниже). База не переснималась: она снята на win32, переснимать её из Linux-облака нельзя.
-
-## Окружение облака (что не так, как у Максима)
-
-- `download.pytorch.org` закрыт сетью облака → torch поставлен из PyPI (`2.15.0+cu132`, CPU-ветка работает). `ensemble-boxes` нет в `requirements/*.txt` (ставится в `Dockerfile.worker` отдельным слоем) — поставлен руками. `matplotlib` из `worker.txt` с numpy<2 на Python 3.13 не собирается (нет доступа к savannah.gnu.org) — поставлена колёсная версия. numpy возвращён на 1.26.4.
-- Qt: `libegl1` и др. доставлены `apt-get` (без них 84 UI-файла не собирались).
-- Расхождения с базой (база снята на win32 · CPython 3.11) — **те же на исходной ветке до моих правок** (прогон на 3f6433d): `vendor/adaptagrams` содержит только Windows-сборку libavoid → `test_avoid_router`, `test_edit_avoid`, `ui/test_drag_avoid` пропускаются (усыхание 42), отсюда красные `test_collection_clean::test_suite_does_not_shrink`, `test_layout_smoke::test_invariants_not_worse_than_base`, `ui/test_smooth_redteam::test_button_keeps_nodes_on_the_sheet[слева/справа]`; позеленел `test_canvas_pipeline_golden::test_t10_corpus_chain[c78e1f02]`. К детекции отношения не имеют.
-
-## Риск
-
-- **Главный (п. 1, не проверяемо в облаке без весов):** равенство «прогон при 0.05 + фильтр `> 0.5`» и «прогон при 0.5» держится на жадности NMS. Две оговорки ultralytics: `max_det=300` на тайл (оставляет старшие — безопасно, пока на тайле ≤300 боксов выше 0.5) и **`time_limit` NMS** (2 с + …): при тысячах кандидатов на CPU NMS может оборваться, и выход станет другим. Поэтому сырьё в проекте **не включено** — ключи в YAML закомментированы.
-- Время: при сыром пороге больше кандидатов в SAHI/NMS и второе слияние WBF (на сырьё) — этап дольше; на реальном листе не мерено. Лимит задачи 89 мин.
-- П. 4 при включении меняет выход намеренно (слабые голоса тянут координаты и уверенность WBF: в тесте 0.607 → 0.740); порог и смысл калибровать на размеченных листах.
-- П. 3: порог `dense_sheet_threshold` не выбран (данных нет) — флаг `null`, пока не задан.
-
-## Как откатить
-
-- Выключить без отката кода: убрать из YAML проекта `raw_confidence` / `filter_after_merge` / `dense_sheet_threshold` (по умолчанию их нет) — прежнее поведение побайтно; устаревший `yolo_raw.json` снимется следующим прогоном детекции.
-- Код: `git revert` коммитов этого потока (`git log --oneline db530ae..`): WIP 3f6433d, 902322b (код), docs-коммит, коммит отчёта. Миграций БД нет, новых типов артефактов нет.
-
-## Как включить на реальном листе (Максиму)
-
-1. На одном листе прогнать детекцию без флагов, сохранить `detection/yolo_predicted.txt`.
-2. Добавить в модель `raw_confidence: 0.05`, откатить лист к рамке, прогнать снова.
-3. `cmp` двух `yolo_predicted.txt` — побайтно равны (иначе — сработал `time_limit`/`max_det`, см. Риск; в лог ultralytics пишет «NMS time limit exceeded»). Сверить `yolo_raw.json["yolo_predicted_sha256"]` с файлом и время этапа.
-
-## Что осталось
-
-- Сверка п. 1 на реальных весах (шаги выше) и замер времени этапа с сырьём.
-- Калибровка `dense_sheet_threshold` (п. 3) и решения по п. 4 на размеченных листах (сравнение с `yolo_validated.txt`: `tools/pair_bench.py`).
-- Потребители сырья (следующие этапы) — пока только писатель; формат `schema: 1` описан в `modules/yolo_detector/raw.py` и `docs/CONFIG_REFERENCE.md`.
