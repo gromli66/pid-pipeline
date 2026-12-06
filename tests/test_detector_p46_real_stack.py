@@ -17,7 +17,8 @@
 4. dtype/каналы: серый 2D, BGRA, float32 — как старый путь (float — та же
    InferenceError, а не сырое TypeError из сборки общего PIL-образа).
 
-Пропускается, если нет sahi/ultralytics/torch (локальная .venv без ML-стека).
+Пропускается, если нет sahi/ultralytics/torch (локальная .venv без ML-стека);
+тесты ансамбля — ещё и без ensemble_boxes (слияние).
 """
 
 import hashlib
@@ -150,6 +151,14 @@ def _ref_per_model(det, frame, order=_TILES):
     return out
 
 
+@pytest.fixture
+def wbf():
+    """Слияние ансамбля (любая стратегия, в т.ч. nms) идёт через ensemble_boxes;
+    его нет в requirements/worker*.txt (ставится слоем Dockerfile.worker) —
+    без него skip только тестов ансамбля, одиночный NodeDetector проверяется."""
+    pytest.importorskip("ensemble_boxes")
+
+
 def _run_ensemble(ens, frame, order=_TILES, **kw):
     # пороги слияния — в ноль: у случайной сети уверенности ~1e-4
     e = ens.EnsembleDetector(models=_models(order), merge_strategy="wbf", device="cpu",
@@ -158,7 +167,7 @@ def _run_ensemble(ens, frame, order=_TILES, **kw):
 
 
 @pytest.mark.parametrize("grayscale", [False, True])
-def test_ensemble_bytes_equal_old_path_real_sahi(stack, grayscale):
+def test_ensemble_bytes_equal_old_path_real_sahi(stack, wbf, grayscale):
     det, ens, rec, _ = stack
     frame = _frame()
     before = _sha(frame)
@@ -198,7 +207,7 @@ def test_node_detector_ndarray_real_sahi_frame_safe(stack):
     assert got == d.detect(frame.copy())
 
 
-def test_mutating_model_cannot_corrupt_frame_or_next_head(stack):
+def test_mutating_model_cannot_corrupt_frame_or_next_head(stack, wbf):
     """Модель пишет во вход: кадр цел, а итог — как у старого пути.
 
     Старый путь (ndarray-копия + PIL внутри sahi 0.11): запись в срез
@@ -238,7 +247,7 @@ def test_mutating_model_cannot_corrupt_frame_or_next_head(stack):
     assert single[0] != "ok" or ref[0] == "ok"
 
 
-def test_head_order_does_not_change_each_head(stack):
+def test_head_order_does_not_change_each_head(stack, wbf):
     """Общий PIL-образ: порядок голов не влияет на детекции каждой головы."""
     _, ens, _, _ = stack
     frame = _frame()
@@ -248,7 +257,7 @@ def test_head_order_does_not_change_each_head(stack):
 
 
 @pytest.mark.parametrize("kind", ["gray2d", "bgra", "float32"])
-def test_dtype_channels_match_old_path(stack, kind):
+def test_dtype_channels_match_old_path(stack, wbf, kind):
     """Нестандартный кадр: исход (детекции или тип исходной ошибки) — как у старого пути.
 
     Серый 2D и BGRA на sahi 0.11 + ultralytics падают в самой модели, float32 —
