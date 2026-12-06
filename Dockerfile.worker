@@ -66,7 +66,9 @@ RUN pip install --no-cache-dir -r requirements/worker.txt -c requirements/worker
 # cv2.ximgproc (быстрый путь _fast_skeletonize), решал порядок установки.
 # Снимаем лишние, переставляем contrib начисто и проверяем ximgproc — сборка
 # падает, если его нет.
-RUN pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python-headless \n    && pip install --no-cache-dir --no-deps opencv-contrib-python-headless==4.11.0.86 \n    && python -c "import cv2; cv2.ximgproc; print(cv2.__version__, 'ximgproc ok')"
+RUN pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python-headless \
+    && pip install --no-cache-dir --no-deps opencv-contrib-python-headless==4.11.0.86 \
+    && python -c "import cv2; cv2.ximgproc; print(cv2.__version__, 'ximgproc ok')"
 
 # ensemble-boxes отдельным слоем: добавление в worker.txt раздувает
 # граф зависимостей pip до ошибки resolution-too-deep.

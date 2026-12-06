@@ -83,3 +83,15 @@ def test_single_opencv_package():
         "Dockerfile.worker не снимает opencv-python/-headless, притянутые ultralytics/albumentations"
     )
     assert "cv2.ximgproc" in docker, "Dockerfile.worker не проверяет cv2.ximgproc при сборке"
+    # Ревью 06.12: буквальное «\n» внутри строки — не перенос; sh превращает его
+    # в «n», и pip пытается поставить несуществующий пакет `n` — сборка падает.
+    # Перенос строки в Dockerfile — только «\» в самом конце физической строки.
+    lines = docker.splitlines()
+    bad = [(no, ln) for no, ln in enumerate(lines, 1)
+           if "\\n" in ln and not ln.lstrip().startswith("#")]
+    assert not bad, f"Dockerfile.worker: буквальное \\n вместо переноса строки: {bad}"
+    run_idx = next(i for i, ln in enumerate(lines) if "pip uninstall -y opencv-python" in ln)
+    assert lines[run_idx].rstrip().endswith("\\"), "RUN снятия opencv не продолжен переносом «\\»"
+    assert lines[run_idx + 1].lstrip().startswith(
+        "&& pip install --no-cache-dir --no-deps opencv-contrib-python-headless=="
+    ), "после снятия opencv нет отдельной строки установки contrib-headless"
