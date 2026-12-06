@@ -30,6 +30,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import Qt, QRectF, QPointF
 
+from ui.editors.region_undo import RectPatch, TilePatch
+
 MAX_UNDO_STEPS = 50
 MASK_TILE_SIZE = 512
 
@@ -215,6 +217,8 @@ class PolylineMaskEditor(QGraphicsView):
         # Eraser
         self.eraser_cursor: QGraphicsEllipseItem | None = None
         self._erasing = False
+        # Плитки маски, снятые текущим мазком ластика (отмена кусками, п. 49)
+        self._erase_patch: TilePatch | None = None
 
         # Rectangle erase (Shift+LMB drag)
         self._rect_erasing = False
@@ -711,8 +715,15 @@ class PolylineMaskEditor(QGraphicsView):
         if not self._erasing:
             if self.polylines:
                 self._bake_polylines_to_mask()
-            self.undo_stack.append(("erase", self.mask_image.copy()))
+            # Отмена — только задетые мазком плитки, не копия листа (п. 49)
+            self._erase_patch = TilePatch()
+            self.undo_stack.append(("erase_patch", self._erase_patch))
             self._erasing = True
+
+        # Снять плитки под мазком ДО стирания (запас 2 px на растеризацию круга)
+        self._erase_patch.grab(
+            self.mask_image, x - radius - 2, y - radius - 2, x + radius + 3, y + radius + 3,
+        )
 
         # Стираем на QImage (данные)
         painter = QPainter(self.mask_image)
@@ -733,6 +744,7 @@ class PolylineMaskEditor(QGraphicsView):
 
     def _stop_erasing(self):
         self._erasing = False
+        self._erase_patch = None
         if self._erase_bbox is not None:
             self._ep_refresh(self._erase_bbox)
         self._erase_bbox = None
@@ -781,8 +793,9 @@ class PolylineMaskEditor(QGraphicsView):
         if self.polylines:
             self._bake_polylines_to_mask()
 
-        # Save undo
-        self.undo_stack.append(("erase", self.mask_image.copy()))
+        # Save undo — только стираемый прямоугольник (+1 px запаса), не копия листа (п. 49)
+        patch = RectPatch.grab(self.mask_image, x1 - 1, y1 - 1, x2 + 1, y2 + 1)
+        self.undo_stack.append(("erase_patch", patch))
 
         # Erase rectangle area
         painter = QPainter(self.mask_image)
@@ -973,8 +986,18 @@ class PolylineMaskEditor(QGraphicsView):
             self._update_status("Undo: полилиния удалена")
 
         elif action[0] == "erase":
+            # Полный снимок маски (старый формат записи)
             self.mask_image = action[1]
             self.update_mask_display()
+            self._update_status("Undo: ластик отменён")
+
+        elif action[0] == "erase_patch":
+            patch = action[1]
+            bbox = patch.bbox() if patch is not None else None
+            if bbox is not None:
+                patch.restore(self.mask_image)
+                x1, y1, x2, y2 = bbox
+                self._update_mask_rect(x1, y1, x2 - 1, y2 - 1)
             self._update_status("Undo: ластик отменён")
 
         elif action[0] == "add_node":
