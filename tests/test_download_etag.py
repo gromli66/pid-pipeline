@@ -16,6 +16,7 @@ Red-team: ETag после отката рамки (бэкап возвращае
 скачивания одного листа.
 """
 import asyncio
+import hashlib
 import threading
 import uuid
 from pathlib import Path
@@ -351,3 +352,42 @@ def test_client_parallel_downloads_of_one_sheet(api, tmp_path):
 def _write(path, data):
     path.write_bytes(data)
     return path
+
+
+def test_red_team_write_between_hash_and_send_not_cached(api, sheet, tmp_path, monkeypatch):
+    """Ревью R1: `/frame/save` лёг между хэшем и отдачей — тело C пришло с ETag(RAW).
+
+    Клиент не должен класть такую пару в кэш: после отката рамки (на сервере
+    снова RAW) If-None-Match: ETag(RAW) дал бы 304 и клиент показал бы C.
+    """
+    db, orig = sheet
+    real = diagrams_api._file_etag
+    hit = {"on": True}
+
+    def etag_then_frame_save(path):
+        tag = real(path)                                   # тег по RAW
+        if hit["on"]:
+            (orig / "image.png").write_bytes(CLEANED)      # запись после хэша, до отдачи
+        return tag
+
+    monkeypatch.setattr(diagrams_api, "_file_etag", etag_then_frame_save)
+    dest = tmp_path / "out.png"
+    api.download_artifact(str(UID), "original_image", dest)
+    hit["on"] = False
+    assert dest.read_bytes() == CLEANED                    # тело отдано как есть
+    assert (str(UID), "original_image") not in api._artifact_cache
+
+    (orig / "image.png").write_bytes(RAW)                  # откат рамки
+    api.download_artifact(str(UID), "original_image", dest)
+    assert api.seen == [200, 200]
+    assert dest.read_bytes() == RAW
+
+
+def test_client_caches_only_sha256_strong_etag():
+    content = b"PNG-BYTES"
+    good = '"' + hashlib.sha256(content).hexdigest() + '"'
+    assert api_mod._etag_is_digest_of(good, content)
+    assert not api_mod._etag_is_digest_of(good, content + b"x")
+    assert not api_mod._etag_is_digest_of("W/" + good, content)
+    assert not api_mod._etag_is_digest_of(good.strip('"'), content)
+    assert not api_mod._etag_is_digest_of('"abc"', content)
