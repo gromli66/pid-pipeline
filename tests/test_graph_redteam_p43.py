@@ -18,8 +18,8 @@ pytest.importorskip("matplotlib")
 
 
 def _build(d, dilation=0):
-    from modules.graph.core.builder import GraphBuilder
-    b = GraphBuilder(node_dilation=dilation, verbose=False, debug=False)
+    import importlib
+    b = importlib.import_module("modules.graph.core.builder").GraphBuilder(node_dilation=dilation, verbose=False, debug=False)
     return b.build(equipment_mask_path=str(d / gs.MASK_FILES["equipment"]),
                    connection_mask_path=str(d / gs.MASK_FILES["connection"]),
                    bridge_mask_path=str(d / gs.MASK_FILES["bridge"]),

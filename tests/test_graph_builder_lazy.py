@@ -30,9 +30,16 @@ def _sheet(tmp_path, h=300, w=400, seed=0, **kw):
     return gs.write_inputs(tmp_path / "sheet", masks, anns, orig)
 
 
+def _bm():
+    """Модуль сборщика ровно тот, что в sys.modules: другие тесты
+    (observability/test_graph_errors.py) перезагружают его, и атрибут пакета
+    `modules.graph.core.builder` может указывать на прежний экземпляр."""
+    import importlib
+    return importlib.import_module("modules.graph.core.builder")
+
+
 def _build(d, builder=None, original=True):
-    from modules.graph.core.builder import GraphBuilder
-    b = builder or GraphBuilder(node_dilation=0, verbose=False, debug=False)
+    b = builder or _bm().GraphBuilder(node_dilation=0, verbose=False, debug=False)
     return b.build(equipment_mask_path=str(d / gs.MASK_FILES["equipment"]),
                    connection_mask_path=str(d / gs.MASK_FILES["connection"]),
                    bridge_mask_path=str(d / gs.MASK_FILES["bridge"]),
@@ -44,7 +51,7 @@ def _build(d, builder=None, original=True):
 def test_labeled_nodes_lazy_equals_eager(tmp_path, monkeypatch):
     """labeled_nodes не считается в build(); при обращении — ровно то, что
     раньше считал build() до трассировки (трассировка метки не портит)."""
-    from modules.graph.core import builder as B
+    B = _bm()
     seen = {}
     real = B.prepare_tracing_data
 
@@ -67,7 +74,7 @@ def test_labeled_nodes_lazy_equals_eager(tmp_path, monkeypatch):
 
 def test_original_image_lazy(tmp_path, monkeypatch):
     from PIL import Image
-    from modules.graph.core import builder as B
+    B = _bm()
     d = _sheet(tmp_path, seed=4)
     calls = []
     real = B._decode_original
@@ -91,9 +98,8 @@ def test_lazy_result_missing_key_still_keyerror(tmp_path):
 
 
 def test_raw_dump_flag(tmp_path, monkeypatch):
-    from modules.graph.core.builder import GraphBuilder
     d = _sheet(tmp_path, seed=6)
-    b = GraphBuilder(node_dilation=0, verbose=False, debug=False)
+    b = _bm().GraphBuilder(node_dilation=0, verbose=False, debug=False)
     raw = d / "graph" / "graph_raw_preprocess.json"
 
     monkeypatch.delenv("PID_GRAPH_SKIP_RAW_DUMP", raising=False)
@@ -117,7 +123,7 @@ def test_raw_dump_flag(tmp_path, monkeypatch):
 def test_raw_dump_failure_logged_with_path(tmp_path, monkeypatch, caplog):
     """Сбой записи дампа сборку не роняет, но и не молчит: warning с каталогом."""
     import logging
-    from modules.graph.core import builder as B
+    B = _bm()
     d = _sheet(tmp_path, seed=7)
     (d / "graph").write_text("файл на месте каталога")     # mkdir упадёт
     monkeypatch.delenv("PID_GRAPH_SKIP_RAW_DUMP", raising=False)
@@ -129,7 +135,7 @@ def test_raw_dump_failure_logged_with_path(tmp_path, monkeypatch, caplog):
 
 
 def test_px_counts_like_np_sum():
-    from modules.graph.core.builder import _px
+    _px = _bm()._px
     rng = np.random.default_rng(0)
     m = rng.random((37, 53)) > 0.6
     assert _px(m) == np.sum(m) and f"{_px(m)}" == f"{np.sum(m)}"
@@ -144,7 +150,24 @@ def test_px_counts_like_np_sum():
 # Сняты стендом второго захода роя (SWARM_REPORT.md: «как проверено»):
 # обе рабочие копии, отдельные процессы, параметры worker/tasks/graph.py.
 # --------------------------------------------------------------------------- #
-GOLDEN = {}   # заполняется ниже
+GOLDEN = {
+    'synth:120:90:0:0': {"graph.json": '7f0fefe644b1374337d92e3d1cea0603',
+        "graph_raw_preprocess.json": 'e515528c30fb478b1fd61e0ab9027338'},
+    'synth:777:1003:1:0': {"graph.json": 'dcf172a2bc6bae5622bddad4f1eb34f4',
+        "graph_raw_preprocess.json": '8a8d7373213640782b16d84097f847dd'},
+    'synth:1500:2000:0:0': {"graph.json": 'a300d7aeb09b14afd5af87a537380a5d',
+        "graph_raw_preprocess.json": 'b3e8ca4234e2808e97d05d55cc7614fa'},
+    'synth:300:400:5:2': {"graph.json": 'ae5fe0cae3d9ed02f63aee7dd1a41a4d',
+        "graph_raw_preprocess.json": '3de91e72bf70c210fd78b3f4e077e4bd'},
+    'empty:equipment+connection': {"graph.json": 'c9886eb21af8b6dee4e648dec35ecb40',
+        "graph_raw_preprocess.json": '9bd6743225f993708106d24d1e4785bb'},
+    'empty:equipment+connection+bridge+skeleton': {"graph.json": 'ba1adeaa8740ee2949ef313ec8fac889',
+        "graph_raw_preprocess.json": '3bf4ee99583798382783b922fc5a65d1'},
+    'fixture:d74eb9f1:0': {"graph.json": '010b74897b581cfcfeb7c55840998ee3',
+        "graph_raw_preprocess.json": '656492293843c9fbbcfa0f3bcdff7afd'},
+    'fixture:089feca2:1': {"graph.json": 'da27e88afc1100fb7484bc55b4a5668c',
+        "graph_raw_preprocess.json": '2c2ec0ea3e93a0d03778933a0dc7fa50'},
+}
 
 
 def _case_inputs(name, tmp_path):
