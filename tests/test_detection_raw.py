@@ -345,6 +345,33 @@ def test_project_config_defaults_are_off():
     assert m.dense_sheet_threshold is None
 
 
+def _yaml_with(tmp_path, extra: str):
+    src = (_CONFIGS / "thermohydraulics" / "thermohydraulics.yaml").read_text(encoding="utf-8")
+    anchor = "      per_class_weights: {}\n"
+    assert src.count(anchor) == 1
+    d = tmp_path / "thermohydraulics"
+    d.mkdir()
+    (d / "thermohydraulics.yaml").write_text(src.replace(anchor, anchor + extra),
+                                             encoding="utf-8")
+    from app.services.project_loader import ProjectLoader
+    return ProjectLoader(tmp_path)
+
+
+def test_project_config_flags_parsed(tmp_path):
+    loader = _yaml_with(tmp_path, "      raw_confidence: 0.05\n"
+                                  "      filter_after_merge: true\n"
+                                  "      dense_sheet_threshold: 40\n")
+    m = loader.load("thermohydraulics").detection.get_model(None)
+    assert (m.raw_confidence, m.filter_after_merge, m.dense_sheet_threshold) == (0.05, True, 40)
+
+
+def test_project_config_string_false_is_rejected(tmp_path):
+    """Red-team: `"false"` строкой под bool() включил бы флаг — отказ загрузки."""
+    loader = _yaml_with(tmp_path, '      filter_after_merge: "false"\n')
+    with pytest.raises(ValueError, match="filter_after_merge"):
+        loader.load("thermohydraulics")
+
+
 # ── воркер целиком: yolo_predicted.txt, CVAT, yolo_raw.json, метрики ─────────
 
 UID = "5d0b5d0b-0000-4000-8000-00000000d001"

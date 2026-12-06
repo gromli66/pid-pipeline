@@ -246,7 +246,7 @@ def task_Y(self, diagram_uid: str, project_code: str = "thermohydraulics"):
 7. `upsert_artifact(YOLO_PREDICTED)`
 
 **Input артефакты:** `original/image.png`
-**Output артефакты:** `detection/yolo_predicted.txt` (YOLO_PREDICTED)
+**Output артефакты:** `detection/yolo_predicted.txt` (YOLO_PREDICTED); при `raw_confidence`/`filter_after_merge` (флаги проекта, по умолчанию выкл) — ещё `detection/yolo_raw.json` без строки Artifact (сырьё: голоса голов, слитый прогон при низком пороге, sha весов, финал с уверенностью; bbox `[x1, y1, x2, y2]` в пикселях) и ключи `low_conf_count`/`low_conf_band`/`dense_sheet` в метриках этапа. Флаги выкл — устаревший `yolo_raw.json` прошлого прогона снимается. Откат уносит файл вместе с `yolo_predicted.txt`
 **Auto-chain:** нет (DETECTED — manual stop для CVAT валидации)
 
 ### 4.2 task_segment_pipes
