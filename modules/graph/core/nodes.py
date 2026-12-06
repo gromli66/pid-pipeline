@@ -793,6 +793,15 @@ def prepare_tracing_data(skeleton: np.ndarray,
             continue
 
         # ===== БОКС NAPRAVLENIE: цепляем только осевые трубы =====
+        if _sl is None:
+            # Бокс целиком перекрыт другим боксом napravlenie (дубль разметки):
+            # своей метки на листе нет → контактов и осевых труб нет. Раньше здесь
+            # падал xs.min() на пустом массиве и ронял весь этап графа (red-team
+            # п. 43); на листах, где метка есть, путь не меняется.
+            if debug:
+                print(f"[prepare_tracing] napravlenie label {label_id}: "
+                      f"перекрыт другим боксом, пропуск")
+            continue
         _yx = label_coords(labeled_equipment, eq_slices, label_id)
         ys, xs = _yx[:, 0], _yx[:, 1]
         bx1, by1, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
