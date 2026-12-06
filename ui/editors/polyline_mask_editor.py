@@ -733,6 +733,11 @@ class PolylineMaskEditor(QGraphicsView):
                 self._bake_polylines_to_mask()
             self.undo_stack.append(("erase", self.mask_image.copy()))
             self._erasing = True
+        else:
+            # Мазок продолжается одной записью стека. Сохранение могло пройти
+            # посреди мазка (тик автосейва, пока ЛКМ зажата): остаток мазка —
+            # новая несохранённая правка (проверка починки 07.12).
+            self.undo_stack.touch()
 
         # Стираем на QImage (данные)
         painter = QPainter(self.mask_image)
