@@ -2,6 +2,7 @@
 Storage Service - работа с файловым хранилищем.
 """
 
+import logging
 import os
 import shutil
 import aiofiles
@@ -15,6 +16,8 @@ from PIL import Image
 import io
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class StorageService:
@@ -79,12 +82,19 @@ class StorageService:
             await f.write(content)
         
         # Получаем размеры изображения
+        # Лимит PIL на число пикселей снят глобально (modules.pil_limits, п. 51):
+        # лист > 179 Мп больше не теряет размеры. Не картинка (PIL не узнал
+        # формат / битый заголовок) — размеры None, но не молча: в лог с контекстом.
         dimensions = None
         try:
             img = Image.open(io.BytesIO(content))
             dimensions = img.size  # (width, height)
-        except Exception:
-            pass
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            logger.warning(
+                "storage.save_upload: размеры не прочитаны uid=%s stage=%s file=%s "
+                "bytes=%d: %s: %s",
+                uid, stage, filename, file_size, type(exc).__name__, exc,
+            )
         
         # Возвращаем относительный путь
         relative_path = str(file_path.relative_to(self.base_path))
