@@ -16,6 +16,7 @@
 Судим по тому, что уходит на сервер: по файлу сохранения (данные оператора),
 и по байтам картинки там, где сохранения нет в сценарии.
 """
+import hashlib
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -34,6 +35,13 @@ from tests.ui.test_undo_region import (              # noqa: E402
     _act_square_fill, _blob_mask, _entry_bytes, _frame, _noise, _pipe,
     _save_bgra, _snap, _square, qapp,                # noqa: F401  (фикстура)
 )
+
+
+def _h(img: QImage) -> tuple:
+    """Снимок как в `_snap`, но байты — хешем: длинной серии не держать
+    в памяти по листу на шаг."""
+    w, hh, fmt, dx, dy, raw = _snap(img)
+    return w, hh, fmt, dx, dy, hashlib.sha256(raw).hexdigest()
 
 
 # ── что уходит на сервер ─────────────────────────────────────────────
@@ -316,7 +324,7 @@ def test_square_resize_interleaved(qapp, tmp_path):
 def test_pipe_overlapping_chain(qapp, tmp_path):
     """Перекрывающиеся прямоугольники и мазки через границы плиток."""
     ed = _pipe(tmp_path)
-    states = [_snap(ed.mask_image)]
+    states = [_h(ed.mask_image)]
     ed.set_line_width(31)
     plan = [
         ("rect", (240, 240, 520, 520)),
@@ -336,10 +344,10 @@ def test_pipe_overlapping_chain(qapp, tmp_path):
             for x, y in arg:
                 ed._erase_at(QPointF(x, y))
             ed._stop_erasing()
-        states.append(_snap(ed.mask_image))
+        states.append(_h(ed.mask_image))
     for k in range(len(plan), 0, -1):
         ed.undo()
-        assert _snap(ed.mask_image) == states[k - 1], f"шаг {k}: {plan[k - 1][0]}"
+        assert _h(ed.mask_image) == states[k - 1], f"шаг {k}: {plan[k - 1][0]}"
 
 
 def test_pipe_long_series_bounded(qapp, tmp_path):
@@ -347,7 +355,7 @@ def test_pipe_long_series_bounded(qapp, tmp_path):
     кусков (не листов); отмена всех оставшихся → состояние на шаге 120-N."""
     from ui.editors.polyline_mask_editor import MAX_UNDO_STEPS
     ed = _pipe(tmp_path)
-    states = [_snap(ed.mask_image)]
+    states = [_h(ed.mask_image)]
     n = 120
     for k in range(n):
         if k % 2:
@@ -358,7 +366,7 @@ def test_pipe_long_series_bounded(qapp, tmp_path):
             for i in range(8):
                 ed._erase_at(QPointF((53 * k + 9 * i) % W, (29 * k + 5 * i) % H))
             ed._stop_erasing()
-        states.append(_snap(ed.mask_image))
+        states.append(_h(ed.mask_image))
     assert len(ed.undo_stack) == MAX_UNDO_STEPS
     total = sum(_entry_bytes(e[1]) for e in ed.undo_stack)
     # мазок: ≤ 4 плитки 256² × 4 Б; прямоугольник 62² × 4 Б
@@ -366,23 +374,23 @@ def test_pipe_long_series_bounded(qapp, tmp_path):
     assert total < 3 * SHEET, f"стек {total} Б ≈ {total / SHEET:.1f} листа"
     for k in range(MAX_UNDO_STEPS):
         ed.undo()
-        assert _snap(ed.mask_image) == states[n - k - 1], f"отмена {k + 1}"
+        assert _h(ed.mask_image) == states[n - k - 1], f"отмена {k + 1}"
     assert not ed.undo_stack
 
 
 def test_frame_long_series_bounded(qapp, tmp_path):
     from ui.editors.frame_editor import MAX_UNDO
     ed = _frame(tmp_path)
-    states = [_snap(ed.image)]
+    states = [_h(ed.image)]
     n = MAX_UNDO + 15
     for k in range(n):
         ed._box_start = (30 + (k * 41) % 900, 30 + (k * 29) % 700)
         ed._box_drawing = True
         ed._finish_box(QPointF(30 + (k * 41) % 900 + 60, 30 + (k * 29) % 700 + 50))
-        states.append(_snap(ed.image))
+        states.append(_h(ed.image))
     assert len(ed.undo_stack) == MAX_UNDO
     total = sum(_entry_bytes(e) for e in ed.undo_stack)
     assert total < SHEET, f"30 боксов 60×50 заняли {total} Б"
     for k in range(MAX_UNDO):
         ed.undo()
-        assert _snap(ed.image) == states[n - k - 1]
+        assert _h(ed.image) == states[n - k - 1]
