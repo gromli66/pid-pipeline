@@ -78,6 +78,7 @@ class EnsembleDetector:
         class_names: Optional[Dict[int, str]] = None,
         reverse_reindex: Optional[Dict[int, int]] = None,
         per_class_weights: Optional[Dict[int, Dict[str, float]]] = None,
+        raw_confidence: Optional[float] = None,
     ):
         """
         Args:
@@ -99,6 +100,14 @@ class EnsembleDetector:
                 class_id — в финальной нумерации модели (ДО reverse_reindex).
                 None/пусто → обычный WBF с равными весами (текущее поведение).
                 Активируется только при merge_strategy="wbf".
+            raw_confidence: Сырьё этапа (п. 1 плана работ): головы гоняются при
+                этом пороге (например 0.05), их голоса и слитый прогон при нём же
+                кладутся в ``self.last_raw``. Боевой выход считается из голосов,
+                отфильтрованных своим порогом головы (строго ``>``, как
+                ``conf_thres`` ultralytics) — NMS ultralytics и SAHI жадные по
+                уверенности, бокс ниже порога не гасит бокс выше, поэтому это тот
+                же прогон при боевом пороге (gate1 §61.1: 41/41). None или порог
+                не ниже боевого — прежний путь, ``last_raw`` = None.
         """
         self.models_config = []
         for m in models:
@@ -120,6 +129,11 @@ class EnsembleDetector:
             reverse_reindex if reverse_reindex is not None else REVERSE_REINDEX
         )
         self.per_class_weights = per_class_weights or {}
+        self.raw_confidence = (
+            float(raw_confidence) if raw_confidence is not None else None
+        )
+        # Сырьё последнего detect(): {"heads": [...], "merged": [...]} или None
+        self.last_raw: Optional[Dict] = None
         # Метки моделей для адаптивных весов: "tile640", "tile1280", ...
         self.model_labels = [f"tile{cfg['tile_size']}" for cfg in self.models_config]
 
@@ -135,7 +149,7 @@ class EnsembleDetector:
         for cfg in self.models_config:
             detector = NodeDetector(
                 weights=cfg["weights"],
-                confidence=cfg["confidence"],
+                confidence=self._inference_confidence(cfg),
                 iou_threshold=self.iou_threshold,
                 device=self.device,
                 use_sahi=True,
@@ -146,6 +160,13 @@ class EnsembleDetector:
                 reverse_reindex=self.reverse_reindex,
             )
             self._detectors.append((detector, cfg))
+
+    def _raw_active(self, cfg: Dict) -> bool:
+        """Гонять ли эту голову при сыром пороге (он задан и ниже боевого)."""
+        return self.raw_confidence is not None and self.raw_confidence < cfg["confidence"]
+
+    def _inference_confidence(self, cfg: Dict) -> float:
+        return self.raw_confidence if self._raw_active(cfg) else cfg["confidence"]
 
     # ------------------------------------------------------------------
     # Конвертация детекций <-> массивы для ensemble_boxes
@@ -199,11 +220,14 @@ class EnsembleDetector:
         boxes: np.ndarray,
         scores: np.ndarray,
         labels: np.ndarray,
+        thr: Optional[float] = None,
     ) -> List[Dict]:
-        """Конвертировать массивы обратно в список детекций."""
+        """Конвертировать массивы обратно в список детекций (порог — ``thr``,
+        по умолчанию боевой ``confidence_threshold``)."""
+        thr = self.confidence_threshold if thr is None else thr
         detections = []
         for i in range(len(boxes)):
-            if scores[i] < self.confidence_threshold:
+            if scores[i] < thr:
                 continue
 
             x1, y1, x2, y2 = boxes[i]
@@ -223,7 +247,7 @@ class EnsembleDetector:
     # Стратегии слияния
     # ------------------------------------------------------------------
 
-    def _merge_wbf(self, boxes_list, scores_list, labels_list, weights) -> List[Dict]:
+    def _merge_wbf(self, boxes_list, scores_list, labels_list, weights, thr=None) -> List[Dict]:
         """
         Weighted Boxes Fusion: усредняет координаты боксов с весами
         вместо выбора одного лучшего — точнее локализация.
@@ -242,9 +266,9 @@ class EnsembleDetector:
             skip_box_thr=self.skip_box_thr,
             conf_type="avg",
         )
-        return self._arrays_to_detections(fused_boxes, fused_scores, fused_labels)
+        return self._arrays_to_detections(fused_boxes, fused_scores, fused_labels, thr)
 
-    def _merge_wbf_adaptive(self, boxes_list, scores_list, labels_list, weights) -> List[Dict]:
+    def _merge_wbf_adaptive(self, boxes_list, scores_list, labels_list, weights, thr=None) -> List[Dict]:
         """
         Адаптивный WBF: для каждого класса своё слияние с per-class весами моделей.
 
@@ -309,9 +333,10 @@ class EnsembleDetector:
             np.concatenate(agg_boxes, axis=0),
             np.concatenate(agg_scores, axis=0),
             np.concatenate(agg_labels, axis=0),
+            thr,
         )
 
-    def _merge_nms(self, boxes_list, scores_list, labels_list, weights) -> List[Dict]:
+    def _merge_nms(self, boxes_list, scores_list, labels_list, weights, thr=None) -> List[Dict]:
         """NMS: из перекрывающихся боксов остаётся бокс с max confidence."""
         from ensemble_boxes import nms
 
@@ -322,9 +347,9 @@ class EnsembleDetector:
         merged_boxes, merged_scores, merged_labels = nms(
             boxes_list, weighted_scores, labels_list, iou_thr=self.iou_threshold
         )
-        return self._arrays_to_detections(merged_boxes, merged_scores, merged_labels)
+        return self._arrays_to_detections(merged_boxes, merged_scores, merged_labels, thr)
 
-    def _merge_soft_nms(self, boxes_list, scores_list, labels_list, weights) -> List[Dict]:
+    def _merge_soft_nms(self, boxes_list, scores_list, labels_list, weights, thr=None) -> List[Dict]:
         """Soft-NMS: вместо удаления перекрывающихся боксов снижает их confidence."""
         from ensemble_boxes import soft_nms
 
@@ -340,7 +365,7 @@ class EnsembleDetector:
             sigma=0.5,
             thresh=self.skip_box_thr,
         )
-        return self._arrays_to_detections(merged_boxes, merged_scores, merged_labels)
+        return self._arrays_to_detections(merged_boxes, merged_scores, merged_labels, thr)
 
     # ------------------------------------------------------------------
     # Детекция
@@ -404,6 +429,10 @@ class EnsembleDetector:
         # Собрать детекции от всех моделей
         all_model_detections = []
         per_model_results = []
+        raw_heads: List[List[Dict]] = []  # голоса при сыром пороге (п. 1)
+        raw_weights: List[float] = []
+        raw_on = any(self._raw_active(cfg) for _d, cfg in self._detectors)
+        self.last_raw = None
         for detector, cfg in self._detectors:
             # Под-под-шаг COMPUTE: инференс одной модели ансамбля (SAHI tiling+
             # inference внутри одного вызова get_sliced_prediction). Логируем
@@ -424,6 +453,14 @@ class EnsembleDetector:
                         f"inference failed (tile={cfg['tile_size']})",
                         step="inference", cause=exc,
                     ) from exc
+            if raw_on:
+                # Сырьё — копии: боевая ветка дальше мутирует словари (bbox, reindex)
+                raw_heads.append([dict(d) for d in dets])
+                raw_weights.append(cfg["weight"])
+                if self._raw_active(cfg):
+                    # Строго `>`: так режет conf_thres ultralytics (nms.py),
+                    # SAHI оставляет `>=` — вместе это `>`.
+                    dets = [d for d in dets if d.get("confidence", 1.0) > cfg["confidence"]]
             all_model_detections.append((dets, cfg["weight"]))
             per_model_results.append(dets)
 
@@ -457,6 +494,19 @@ class EnsembleDetector:
                     boxes_list, scores_list, labels_list, weights
                 )
 
+            raw_merged: List[Dict] = []
+            if raw_on:
+                # Слитый прогон при сыром пороге — той же стратегией, на сырьё
+                rb, rs, rl, rw = self._detections_to_arrays(
+                    list(zip(raw_heads, raw_weights))
+                )
+                if self.merge_strategy == "wbf" and self.per_class_weights:
+                    raw_merged = self._merge_wbf_adaptive(rb, rs, rl, rw, thr=self.raw_confidence)
+                else:
+                    raw_merged = merge_fn[self.merge_strategy](
+                        rb, rs, rl, rw, thr=self.raw_confidence
+                    )
+
         # Добавить bbox в абсолютных координатах
         # (его проставляет одиночный NodeDetector; нужен resolve_overlaps и др.)
         img_height, img_width = img.shape[:2]
@@ -473,6 +523,23 @@ class EnsembleDetector:
             per_model_results = [
                 self._apply_reverse_reindex(dets) for dets in per_model_results
             ]
+
+        if raw_on:
+            # Голоса — в нумерации модели (до переиндексации: на ней per_class_weights
+            # и реплей слияния); слитый прогон — в нумерации выхода, как yolo_predicted.
+            if apply_reverse_mapping:
+                raw_merged = self._apply_reverse_reindex(raw_merged)
+            self.last_raw = {
+                "confidence": self.raw_confidence,
+                "image_wh": [int(img_width), int(img_height)],
+                "heads": [
+                    {"label": f"tile{cfg['tile_size']}", "weight": cfg["weight"],
+                     "confidence": cfg["confidence"], "detections": h}
+                    for h, (_d, cfg) in zip(raw_heads, self._detectors)
+                ],
+                "merged": raw_merged,
+                "merged_reindexed": bool(apply_reverse_mapping),
+            }
 
         if return_per_model:
             return merged, per_model_results
