@@ -34,6 +34,7 @@ import os
 import sys
 import uuid
 from unittest.mock import MagicMock
+from types import SimpleNamespace
 
 import pytest
 
@@ -85,6 +86,13 @@ class FakeDB:
             return FakeQuery(self.diagram)
         # Прошлого результата OCR нет (задача идёт впервые); граф — есть.
         return FakeQuery(None, self.graph_artifact)
+
+    def execute(self, stmt):
+        # Сторож поколения (worker/utils/generation_guard.py) читает
+        # `select(Diagram.generation)` перед стартом задачи: лист есть,
+        # поколение — как у листа (NULL — ни разу не откатывали).
+        row = (getattr(self.diagram, "generation", None),)
+        return SimpleNamespace(first=lambda: row)
 
     def add(self, obj):
         self.added.append(obj)
