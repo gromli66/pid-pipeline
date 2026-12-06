@@ -123,7 +123,6 @@ def build_payload(
     merge_strategy: str,
     iou_threshold: float,
     skip_box_thr: float,
-    weights_by_label: Dict[str, str],
     yolo_predicted_bytes: bytes,
     dense: Dict,
 ) -> Dict:
@@ -131,11 +130,13 @@ def build_payload(
 
     ``yolo_predicted_sha256`` — по БАЙТАМ файла на диске (на Windows текстовый
     режим пишет ``\r\n``), чтобы читатель мог сверить пару «сырьё ↔ выход».
+    Путь весов — из самой головы (``h["weights"]``), не по метке ``tile{N}``:
+    у голов с одинаковым ``tile_size`` метка совпадает.
     """
     wh = raw["image_wh"]
     heads = []
     for h in raw["heads"]:
-        wpath = weights_by_label.get(h["label"])
+        wpath = h.get("weights")
         heads.append({
             "label": h["label"],
             "tile_size": int(h["tile_size"]),
