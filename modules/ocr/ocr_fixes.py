@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import logging
 
+from modules.ocr.box_orient import is_vertical_box   # тот же предикат, что у кропа
+
 logger = logging.getLogger(__name__)
 
 # --- 1) двойники -----------------------------------------------------------------
@@ -98,12 +100,36 @@ def _normalize_word(word: str) -> str:
     return word
 
 
-def _normalize_once(word: str) -> str:
-    if not any(_script(c) for c in word):
-        return word
-    tgt = _target(word)
-    out = []
+def _pieces(word: str) -> list[str]:
+    """Куски слова между разделителями (-, /, ., скобки ... — всё, что не буква и
+    не цифра). Разделители — отдельными элементами. Цифры НЕ режут: в KKS
+    «10LАB20АА001» буквы по обе стороны цифр — один код."""
+    out, cur = [], ""
     for c in word:
+        if c.isalnum():
+            cur += c
+        else:
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(c)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _locked(piece: str) -> bool:
+    """Кусок из ≥2 букв одного алфавита (лат. или кир.) без греческих: он сам по
+    себе написан связно — перевес других кусков строки его не переписывает
+    («НАСОС/PUMP», «РУ-10kV», ревью R1). Одиночная буква («T1-ПД») свидетельством
+    не считается и идёт за перевесом слова."""
+    scripts = [_script(c) for c in piece if _script(c)]
+    return len(scripts) >= 2 and len(set(scripts)) == 1 and scripts[0] != "grk"
+
+
+def _map_piece(piece: str, tgt: str | None) -> str:
+    out = []
+    for c in piece:
         s = _script(c)
         if s == "grk":
             # Слово без латиницы и кириллицы (одни греческие) — по умолчанию в
@@ -120,8 +146,27 @@ def _normalize_once(word: str) -> str:
     return "".join(out)
 
 
+def _normalize_once(word: str) -> str:
+    """Перевес — по кускам между разделителями: связный кусок одного алфавита не
+    трогаем; смешанный кусок решает свой перевес, а при ничьей (или если в нём
+    одни греческие/одиночная буква) — перевес всего слова."""
+    if not any(_script(c) for c in word):
+        return word
+    word_tgt = _target(word)
+    out = []
+    for piece in _pieces(word):
+        if not any(_script(c) for c in piece) or _locked(piece):
+            out.append(piece)
+            continue
+        scripts = {_script(c) for c in piece} - {None, "grk"}
+        tgt = _target(piece) if len(scripts) > 1 else None
+        out.append(_map_piece(piece, tgt or word_tgt))
+    return "".join(out)
+
+
 def normalize_homoglyphs(text: str) -> str:
-    """Двойники Α/A/А ... -> алфавит, преобладающий в слове (слово = до пробела).
+    """Двойники Α/A/А ... -> алфавит, преобладающий в слове (слово = до пробела;
+    внутри слова — по кускам между разделителями, см. _normalize_once).
 
     Цифры не трогаем (0/О, 3/З — слишком рискованно). Пробелы сохраняются как есть.
     """
@@ -137,7 +182,6 @@ MAX_TOKENS = 64
 
 # --- 3) второй проход по повёрнутому листу ----------------------------------------
 
-VERTICAL_RATIO = 1.4      # тот же порог, что в recognize_surya._crop_oriented
 ROTATED_IOA_DROP = 0.3    # рамка второго прохода, перекрытая первым на ≥30%, — дубль
 
 
@@ -168,8 +212,7 @@ def filter_rotated(rot_boxes, base_boxes, H: int):
     n_not_vertical = n_covered = 0
     for rb in rot_boxes:
         b = unrotate_box(rb, H)
-        w, h = b[2] - b[0], b[3] - b[1]
-        if w <= 0 or h <= VERTICAL_RATIO * w:
+        if int(b[2]) - int(b[0]) <= 0 or not is_vertical_box(b):
             n_not_vertical += 1       # горизонталь/квадрат — дело первого прохода
             continue
         if any(_ioa_small(b, a) >= ROTATED_IOA_DROP for a in base_boxes) or \

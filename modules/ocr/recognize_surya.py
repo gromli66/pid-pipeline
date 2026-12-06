@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from modules.ocr.box_orient import is_vertical_box
 from modules.ocr.text_clean import cleanup
 
 REC_KW = dict(math_mode=False, drop_repeated_text=True)
@@ -73,7 +74,7 @@ def _crop_oriented(bgr, box, expand_frac: float, whiten: bool):
         return None
     if whiten:
         crop = _whiten(crop)
-    if (by1 - by0) > 1.4 * (bx1 - bx0):     # вертикальный -> распрямляем вправо
+    if is_vertical_box(box):                # вертикальный -> распрямляем вправо
         crop = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
     return crop
 

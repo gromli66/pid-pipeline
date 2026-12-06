@@ -307,3 +307,56 @@ def test_battle_project_flag_off():
     from app.services.project_loader import ProjectLoader
     cfg = ProjectLoader(configs_dir=Path("configs/projects")).load("thermohydraulics")
     assert cfg is not None and cfg.ocr.code_fixes is False
+
+
+# --- ревью Fable R1: составная строка через -, / --------------------------------------
+
+@pytest.mark.parametrize("raw", [
+    "РУ-10kV", "НАСОС/PUMP", "СТО-NPP", "ВОДА/WATER", "ПАР-DN50",
+])
+def test_review_r1_cyrillic_piece_stays_cyrillic(raw):
+    """Верно распознанная кириллица в куске между разделителями не переписывается
+    латиницей из-за перевеса латинского куска той же строки."""
+    from modules.ocr.ocr_fixes import normalize_homoglyphs
+    assert normalize_homoglyphs(raw) == raw
+
+
+@pytest.mark.parametrize("raw, fixed", [
+    ("НАСОС/PUMР", "НАСОС/PUMP"),      # смешение внутри куска лечится по куску
+    ("ВОДA/WATER", "ВОДА/WATER"),
+])
+def test_review_r1_mixed_piece_still_fixed(raw, fixed):
+    from modules.ocr.ocr_fixes import normalize_homoglyphs
+    assert normalize_homoglyphs(raw) == fixed
+
+
+# --- ревью Fable R2: один предикат вертикальности ------------------------------------
+
+def test_review_r2_filter_rotated_agrees_with_crop_oriented():
+    """[871.5, 10, 900, 30] в повёрнутом листе (H=1000) -> [10, 100, 30, 128.5]:
+    по дробным h=28.5 > 1.4*20, но кроп (после int) [10,100,30,128] не повернётся.
+    Отсев второго прохода обязан решать так же, как _crop_oriented."""
+    from modules.ocr.ocr_fixes import filter_rotated
+    from modules.ocr.box_orient import is_vertical_box
+    kept, why = filter_rotated([[871.5, 10.0, 900.0, 30.0]], [], 1000)
+    assert kept == []
+    assert why["not_vertical"] == 1
+    assert is_vertical_box([10.0, 100.0, 30.0, 128.5]) is False
+    # явно вертикальная — по-прежнему берётся
+    kept, _ = filter_rotated([[860.0, 10.0, 900.0, 30.0]], [], 1000)
+    assert kept == [[10.0, 100.0, 30.0, 140.0]]
+    assert is_vertical_box(kept[0]) is True
+
+
+def test_review_r2_crop_oriented_uses_shared_predicate(monkeypatch):
+    """_crop_oriented поворачивает ровно тогда, когда is_vertical_box — истина."""
+    import modules.ocr.recognize_surya as rs
+    calls = []
+    monkeypatch.setattr(rs.cv2, "rotate", lambda img, code: calls.append(code) or img)
+    bgr = np.full((300, 300, 3), 255, np.uint8)
+    for box, vert in (([10.0, 100.0, 30.0, 128.5], False), ([10.0, 100.0, 30.0, 129.0], True),
+                      ([10, 10, 80, 30], False), ([10, 10, 30, 80], True)):
+        calls.clear()
+        assert rs._crop_oriented(bgr, box, 0.0, False) is not None
+        assert rs.is_vertical_box(box) is vert
+        assert bool(calls) is vert, box
