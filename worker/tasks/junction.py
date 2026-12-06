@@ -248,8 +248,9 @@ def task_detect_junctions(
             }
             # П. 11: ключ пишется только при включённом NMS — выкл = прежний файл бит в бит.
             from modules.junction_segmentation.nms import normalize_radius
-            if normalize_radius(jcfg.nms_radius) > 0:
-                points_doc["nms_radius"] = normalize_radius(jcfg.nms_radius)
+            _nms_r = normalize_radius(jcfg.nms_radius)
+            if _nms_r > 0:
+                points_doc["nms_radius"] = _nms_r
             with open(junction_dir / "points.json", "w") as f:
                 json.dump(points_doc, f, indent=2)
 
