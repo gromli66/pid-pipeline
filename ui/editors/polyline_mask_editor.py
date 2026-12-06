@@ -31,6 +31,11 @@ from PySide6.QtGui import (
 from PySide6.QtCore import Qt, QRectF, QPointF
 
 from ui.editors.region_undo import RectPatch, TilePatch
+from ui.editors.mask_prep import (
+    qimage_to_bgra, bgra_to_qimage, white_ge128, mask_to_rgba,
+    gray_f32, darken_gray8, gray8_to_qimage, gray8_to_bgra,
+    read_coco, render_bbox_frames,
+)
 
 MAX_UNDO_STEPS = 50
 MASK_TILE_SIZE = 512
@@ -42,37 +47,16 @@ class PolylineTool(Enum):
     ADD_NODE = auto()
 
 
-def _qimage_to_numpy(qimg: QImage) -> np.ndarray:
-    """QImage → numpy (H, W, 4) BGRA."""
-    qimg = qimg.convertToFormat(QImage.Format.Format_ARGB32)
-    w, h = qimg.width(), qimg.height()
-    ptr = qimg.bits()
-    return np.frombuffer(ptr, dtype=np.uint8).reshape((h, w, 4)).copy()
-
-
-def _numpy_to_qimage(arr: np.ndarray) -> QImage:
-    """numpy (H, W, 4) BGRA → QImage ARGB32."""
-    h, w = arr.shape[:2]
-    return QImage(arr.data, w, h, w * 4, QImage.Format.Format_ARGB32).copy()
+_qimage_to_numpy = qimage_to_bgra
+_numpy_to_qimage = bgra_to_qimage
 
 
 def _make_black_transparent_fast(mask_qimage: QImage) -> QImage:
     """
     Бинарная маска → ARGB: чёрный→прозрачный, белый→белый непрозрачный.
-    Numpy: <0.1 сек на 7000×4000.
+    Порог `mean>=128` считается как `B+G+R>=384` в uint16 (побайтно, п. 48).
     """
-    arr = _qimage_to_numpy(mask_qimage)
-    brightness = arr[:, :, :3].mean(axis=2)
-
-    result = np.zeros_like(arr)
-    white = brightness >= 128
-    result[white, 0] = 255  # B
-    result[white, 1] = 255  # G
-    result[white, 2] = 255  # R
-    result[white, 3] = 255  # A
-    # Чёрные пиксели: alpha=0 (прозрачный)
-
-    return _numpy_to_qimage(result)
+    return mask_to_rgba(mask_qimage, 255, 255, 255)
 
 
 def _save_binary_mask_fast(mask_qimage: QImage, path: str):
@@ -91,34 +75,84 @@ def _save_binary_mask_fast(mask_qimage: QImage, path: str):
 
 def _make_mask_colored(mask_qimage: QImage, color: QColor) -> QImage:
     """Бинарная маска → RGBA: белый→color, чёрный→прозрачный."""
-    arr = _qimage_to_numpy(mask_qimage)
-    brightness = arr[:, :, :3].mean(axis=2)
-    result = np.zeros_like(arr)
-    mask = brightness >= 128
-    result[mask, 0] = color.blue()
-    result[mask, 1] = color.green()
-    result[mask, 2] = color.red()
-    result[mask, 3] = 255
-    return _numpy_to_qimage(result)
+    return mask_to_rgba(mask_qimage, color.blue(), color.green(), color.red())
 
 
 def _make_grayscale_darkened(original: QImage, brightness: float = 0.4) -> QImage:
-    """Original → grayscale darkened. 28 MB vs 112 MB."""
-    arr = _qimage_to_numpy(original)
-    gray = (
-        0.114 * arr[:, :, 0].astype(np.float32)
-        + 0.587 * arr[:, :, 1].astype(np.float32)
-        + 0.299 * arr[:, :, 2].astype(np.float32)
-    )
-    gray = (gray * brightness).clip(0, 255).astype(np.uint8)
+    """Original → grayscale darkened, ARGB32 (g, g, g, 255).
 
-    result = np.zeros((arr.shape[0], arr.shape[1], 4), dtype=np.uint8)
-    result[:, :, 0] = gray
-    result[:, :, 1] = gray
-    result[:, :, 2] = gray
-    result[:, :, 3] = 255
+    Редактор сам этим больше не пользуется (подложка — `Format_Grayscale8`
+    из кэша серого, п. 48); функция оставлена для `tools/` и тестов.
+    """
+    return bgra_to_qimage(gray8_to_bgra(darken_gray8(gray_f32(original), brightness)))
 
-    return _numpy_to_qimage(result)
+
+def prepare_pipe_load(
+    original_path: str,
+    mask_path: str,
+    coco_path: str = "",
+    pipe_mask_path: str = "",
+    brightness: float = 0.4,
+) -> dict | None:
+    """Вся тяжёлая подготовка вкладки «Трубы» — без виджетов и `QPixmap`.
+
+    Можно звать из потока загрузчика (п. 48): здесь только `QImage`, `QPainter`
+    по `QImage` и numpy; все картинки — со своими буферами (`.copy()`).
+    None — оригинал или маска не читаются (прежний `load_images` → False).
+    """
+    original = QImage(original_path)
+    if original.isNull():
+        return None
+    w, h = original.width(), original.height()
+
+    data: dict = {"original_image": original, "img_width": w, "img_height": h}
+
+    # COCO: «файла нет» оставляет прежний `coco_full_data` (как раньше),
+    # «файл битый» — сбрасывает в None.
+    if coco_path and Path(coco_path).exists():
+        coco = read_coco(coco_path)
+        data["coco_loaded"] = True
+        data["coco_full_data"] = coco
+        data["coco_annotations"] = coco.get("annotations", []) if coco else []
+    else:
+        data["coco_loaded"] = False
+        data["coco_annotations"] = []
+
+    data["pipe_mask_image"] = None
+    data["median_thickness"] = None
+    if pipe_mask_path and Path(pipe_mask_path).exists():
+        pipe_raw = QImage(pipe_mask_path)
+        if not pipe_raw.isNull():
+            data["pipe_mask_image"] = _make_mask_colored(pipe_raw, QColor(0, 120, 255))
+            data["median_thickness"] = _estimate_median_thickness(pipe_raw)
+
+    if mask_path and Path(mask_path).exists():
+        mask_raw = QImage(mask_path)
+        if mask_raw.isNull():
+            return None
+        mask_image = _make_black_transparent_fast(mask_raw)
+    else:
+        mask_image = QImage(w, h, QImage.Format.Format_ARGB32)
+        mask_image.fill(QColor(0, 0, 0, 0))
+    data["mask_image"] = mask_image
+
+    gray = gray_f32(original)
+    data["gray"] = gray
+    data["bg_brightness"] = brightness
+    data["bg_image"] = gray8_to_qimage(darken_gray8(gray, brightness))
+
+    if data["coco_annotations"]:
+        data["bbox_frames"] = render_bbox_frames(w, h, data["coco_annotations"])
+
+    # Первый полный проход эндпоинтов: полилиний ещё нет, сцена не нужна.
+    from ui.editors.endpoint_overlay import EndpointOverlay, build_node_region
+    node_region = build_node_region(
+        data.get("coco_full_data") if data["coco_loaded"] else None, w, h)
+    data["node_region"] = node_region
+    probe = EndpointOverlay(None, w, h)
+    probe.set_node_region(node_region)
+    data["endpoint_zone"] = probe.compute_zone(mask_image, None, None)
+    return data
 
 
 def _estimate_median_thickness(mask_qimage: QImage) -> int | None:
@@ -130,7 +164,8 @@ def _estimate_median_thickness(mask_qimage: QImage) -> int | None:
     """
     try:
         arr = _qimage_to_numpy(mask_qimage)
-        binary = (arr[:, :, :3].mean(axis=2) >= 128).astype(np.uint8)
+        binary = white_ge128(arr).astype(np.uint8)
+        del arr
         if binary.sum() < 10:
             return None
 
@@ -180,6 +215,11 @@ class PolylineMaskEditor(QGraphicsView):
         # Images
         self.original_image: QImage | None = None
         self.mask_image: QImage | None = None
+        # Кэш серого float32 и текущая затемнённость подложки (п. 48):
+        # ползунок «Затемнение фона» больше не перегоняет лист целиком.
+        self._gray: np.ndarray | None = None
+        self._bg_brightness: float | None = None
+        self._prepared: dict | None = None
         self.img_width = 0
         self.img_height = 0
 
@@ -290,42 +330,32 @@ class PolylineMaskEditor(QGraphicsView):
             coco_path: coco_validated.json (для bbox рамок, опционально)
             pipe_mask_path: segmentation_mask.png (маска сегментации, опционально)
         """
-        self.original_image = QImage(original_path)
-        if self.original_image.isNull():
+        return self.load_prepared(prepare_pipe_load(
+            original_path, mask_path, coco_path, pipe_mask_path))
+
+    def load_prepared(self, data: dict | None) -> bool:
+        """Собрать сцену из `prepare_pipe_load` — только GUI-поток (п. 48).
+
+        Тяжёлое уже посчитано (в потоке загрузчика или прямо перед вызовом);
+        здесь `QPixmap.fromImage` и элементы сцены.
+        """
+        if data is None:
             return False
-
-        self.img_width = self.original_image.width()
-        self.img_height = self.original_image.height()
-
-        # COCO annotations
-        if coco_path and Path(coco_path).exists():
-            self._load_coco(coco_path)
-        else:
-            self.coco_annotations = []
-
-        # Pipe mask (segmentation) — полупрозрачный синий слой
-        self.pipe_mask_image = None
-        self.median_thickness = None
-        if pipe_mask_path and Path(pipe_mask_path).exists():
-            pipe_raw = QImage(pipe_mask_path)
-            if not pipe_raw.isNull():
-                self.pipe_mask_image = _make_mask_colored(pipe_raw, QColor(0, 120, 255))
-                # Медианная толщина труб для стартовой ширины линии
-                self.median_thickness = _estimate_median_thickness(pipe_raw)
-
-        # Mask
-        if mask_path and Path(mask_path).exists():
-            mask_raw = QImage(mask_path)
-            if mask_raw.isNull():
-                return False
-            self.mask_image = _make_black_transparent_fast(mask_raw)
-        else:
-            self.mask_image = QImage(
-                self.img_width, self.img_height, QImage.Format.Format_ARGB32
-            )
-            self.mask_image.fill(QColor(0, 0, 0, 0))
-
-        self._setup_scene()
+        self.original_image = data["original_image"]
+        self.img_width = data["img_width"]
+        self.img_height = data["img_height"]
+        if data["coco_loaded"]:
+            self.coco_full_data = data["coco_full_data"]
+        self.coco_annotations = data["coco_annotations"]
+        self.pipe_mask_image = data["pipe_mask_image"]
+        self.median_thickness = data["median_thickness"]
+        self.mask_image = data["mask_image"]
+        self._gray = data["gray"]
+        self._prepared = data
+        try:
+            self._setup_scene()
+        finally:
+            self._prepared = None
         return True
 
     def _load_coco(self, path: str) -> bool:
@@ -342,47 +372,7 @@ class PolylineMaskEditor(QGraphicsView):
 
     def _render_bbox_frames(self) -> QImage:
         """Render COCO bbox/polygon frames as red outlines."""
-        frames = QImage(
-            self.img_width, self.img_height, QImage.Format.Format_ARGB32
-        )
-        frames.fill(QColor(0, 0, 0, 0))
-
-        if not self.coco_annotations:
-            return frames
-
-        painter = QPainter(frames)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-
-        pen = QPen(QColor(255, 0, 0, 255))
-        pen.setWidth(2)
-        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        for ann in self.coco_annotations:
-            drawn = False
-
-            # Segmentation polygon (priority).
-            # Рисуем только список полигонов [[x,y,...]]; RLE-словарь и прочее -> bbox.
-            seg = ann.get("segmentation")
-            if isinstance(seg, list):
-                for poly_coords in seg:
-                    if isinstance(poly_coords, (list, tuple)) and len(poly_coords) >= 6:
-                        path = QPainterPath()
-                        path.moveTo(poly_coords[0], poly_coords[1])
-                        for i in range(2, len(poly_coords) - 1, 2):
-                            path.lineTo(poly_coords[i], poly_coords[i + 1])
-                        path.closeSubpath()
-                        painter.drawPath(path)
-                        drawn = True
-
-            # Bbox fallback
-            if not drawn and "bbox" in ann and ann["bbox"]:
-                x, y, w, h = ann["bbox"]
-                painter.drawRect(round(x), round(y), round(w), round(h))
-
-        painter.end()
-        return frames
+        return render_bbox_frames(self.img_width, self.img_height, self.coco_annotations)
 
     def _setup_scene(self):
         self.scene.clear()
@@ -392,15 +382,22 @@ class PolylineMaskEditor(QGraphicsView):
         self.preview_line_item = None
         self.undo_stack.clear()
 
-        # Z=0: Grayscale darkened
-        darkened = _make_grayscale_darkened(self.original_image, brightness=0.4)
-        self.original_item = QGraphicsPixmapItem(QPixmap.fromImage(darkened))
+        prep = self._prepared or {}
+
+        # Z=0: Grayscale darkened (Format_Grayscale8 — те же пиксели, п. 48)
+        if "bg_image" in prep:
+            bg = prep["bg_image"]
+            self._bg_brightness = prep["bg_brightness"]
+        else:
+            bg = self._gray8_image(0.4)
+        self.original_item = QGraphicsPixmapItem(QPixmap.fromImage(bg))
         self.original_item.setZValue(0)
         self.scene.addItem(self.original_item)
 
         # Z=0.5: COCO bbox frames
         if self.coco_annotations:
-            bbox_img = self._render_bbox_frames()
+            bbox_img = (prep["bbox_frames"] if "bbox_frames" in prep
+                        else self._render_bbox_frames())
             self.bbox_frames_item = QGraphicsPixmapItem(QPixmap.fromImage(bbox_img))
             self.bbox_frames_item.setZValue(0.5)
             self.scene.addItem(self.bbox_frames_item)
@@ -439,24 +436,43 @@ class PolylineMaskEditor(QGraphicsView):
 
         from ui.editors.endpoint_overlay import EndpointOverlay, build_node_region
         self.endpoint_overlay = EndpointOverlay(self.scene, self.img_width, self.img_height)
-        self.endpoint_overlay.set_node_region(
-            build_node_region(self.coco_full_data, self.img_width, self.img_height)
-        )
+        # Посчитанное в потоке годится, только если COCO то же, что у редактора:
+        # «файла нет» оставляет прежний `coco_full_data`, а поток его не видел.
+        fresh = "endpoint_zone" in prep and (
+            prep["coco_loaded"] or self.coco_full_data is None)
+        if fresh:
+            self.endpoint_overlay.set_node_region(prep["node_region"])
+        else:
+            self.endpoint_overlay.set_node_region(
+                build_node_region(self.coco_full_data, self.img_width, self.img_height)
+            )
         self.endpoint_overlay.set_visible(self._endpoints_visible)
-        self._ep_refresh()
+        if fresh and not self.polylines:
+            if prep["endpoint_zone"] is not None:
+                self.endpoint_overlay.apply_zone(*prep["endpoint_zone"])
+        else:
+            self._ep_refresh()
 
         self.setSceneRect(QRectF(0, 0, self.img_width, self.img_height))
         self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
     # ==================== APPEARANCE ====================
 
+    def _gray8_image(self, brightness: float) -> QImage:
+        """Затемнённая подложка `Format_Grayscale8` из кэша серого (считается раз)."""
+        if self._gray is None:
+            self._gray = gray_f32(self.original_image)
+        self._bg_brightness = brightness
+        return gray8_to_qimage(darken_gray8(self._gray, brightness))
+
     def set_background_darkness(self, darkness: float):
         """Затемнение фоновой подложки. darkness 0..1 (0 — оригинал, 1 — чёрный)."""
         if self.original_image is None or self.original_item is None:
             return
         brightness = max(0.05, min(1.0, 1.0 - float(darkness)))
-        darkened = _make_grayscale_darkened(self.original_image, brightness=brightness)
-        self.original_item.setPixmap(QPixmap.fromImage(darkened))
+        if brightness == self._bg_brightness:
+            return  # та же затемнённость — подложка уже такая (п. 48)
+        self.original_item.setPixmap(QPixmap.fromImage(self._gray8_image(brightness)))
 
     def _tile_pixmap(self, region: QImage) -> QPixmap:
         """Перекрасить регион маски (белый+alpha) в текущий цвет×яркость."""
