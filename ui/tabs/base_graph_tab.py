@@ -912,6 +912,11 @@ class BaseGraphTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
     # WYSIWYG: True → граф переводится в холст 1920x1080 (фикс-размеры).
     # False → вкладка работает в ОРИГИНАЛЬНЫХ координатах (Проверка схемы и др.).
     USE_CANVAS = False
+    #: Вкладка правит текстовый слой графа (`text_blocks`/`bindings`). Нет —
+    #: граф пишется с `keep_text_layer`: сервер берёт текст с диска и сверяет
+    #: ревизию структуры, и слияние OCR под открытой вкладкой не запирает её
+    #: сохранение 409-м (проверка починки 07.12). По умолчанию — строго.
+    OWNS_TEXT_LAYER = True
 
     confirmed = Signal()           # Пользователь подтвердил
     status_message = Signal(str)   # Сообщение для статусбара workspace
@@ -1204,8 +1209,10 @@ class BaseGraphTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             # `graph_validated` не несёт; граф, скачанный не по 404, неизвестен.
             model_graph = getattr(getattr(editor, "model", None),
                                   "graph_data", None)
+            revision_of = (graph_revision.revision_of if self.OWNS_TEXT_LAYER
+                           else graph_revision.struct_revision_of)
             self._graph_revision = (
-                graph_revision.revision_of(model_graph)
+                revision_of(model_graph)
                 if (not canvas_mode and isinstance(model_graph, dict)
                     and not artifacts.get("saved_graph_download_failed"))
                 else None)
@@ -1763,8 +1770,11 @@ class BaseGraphTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 # ⛔ С ревизией (починка ревью п. 23): модель редактора хранит
                 # ВСЕ ключи графа, и вкладка, открытая до слияния OCR, иначе
                 # вернула бы в граф старые `text_blocks` поверх нового прогона.
+                upload_kw = ({} if self.OWNS_TEXT_LAYER
+                             else {"keep_text_layer": True})
                 reply = self.api_client.upload_validated_graph(
-                    self.uid, graph_path, base_revision=self._graph_revision)
+                    self.uid, graph_path, base_revision=self._graph_revision,
+                    **upload_kw)
                 rev = reply.get("revision") if isinstance(reply, dict) else None
                 if rev is not None:
                     self._graph_revision = int(rev)

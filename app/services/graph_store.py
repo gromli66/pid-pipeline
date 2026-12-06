@@ -38,7 +38,10 @@ from pathlib import Path
 from typing import Callable, Optional, Union
 
 # Чтение ревизии — общее с клиентом (вкладка шлёт её в `If-Match`).
-from modules.graph.core.graph_revision import REVISION_KEY, revision_of  # noqa: F401
+from modules.graph.core.graph_revision import (  # noqa: F401
+    REVISION_KEY, STRUCT_REVISION_KEY, TEXT_LAYER_KEYS, revision_of,
+    struct_revision_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -213,8 +216,39 @@ def _current_revision(path: Path) -> int:
         return 0
 
 
+def _drop_bindings_to_missing(graph: dict) -> None:
+    """Привязки к узлам/рёбрам, которых нет в структуре графа, — долой.
+
+    Графовая вкладка, удалив узел или ребро, снимает и привязки к ним; при
+    `keep_text_layer` привязки берутся с диска, и без этой чистки остались бы
+    висеть на несуществующем узле (так же, как `GraphDataModel.remove_node`).
+    """
+    bindings = graph.get("bindings")
+    if not isinstance(bindings, list):
+        return
+    nodes = {str(n.get("id")) for n in graph.get("nodes") or []
+             if isinstance(n, dict)}
+    edges = set()
+    for e in graph.get("links") or graph.get("edges") or []:
+        if isinstance(e, dict) and "source" in e and "target" in e:
+            edges.add(frozenset((str(e["source"]), str(e["target"]))))
+
+    def _alive(b) -> bool:
+        if not isinstance(b, dict):
+            return True
+        if b.get("node_id"):
+            return str(b["node_id"]) in nodes
+        ek = b.get("edge_key")
+        if ek and "|" in str(ek):
+            return frozenset(str(ek).split("|", 1)) in edges
+        return True
+
+    graph["bindings"] = [b for b in bindings if _alive(b)]
+
+
 def write_graph(path: PathLike, graph: dict, *,
-                base_revision: Optional[int] = None) -> int:
+                base_revision: Optional[int] = None,
+                keep_text_layer: bool = False) -> int:
     """Записать граф целиком. -> новая ревизия.
 
     `base_revision` — ревизия, от которой писатель строил `graph`. Не совпала
@@ -225,17 +259,40 @@ def write_graph(path: PathLike, graph: dict, *,
     сборке, пишет и в него; такая вкладка не сохранилась бы никогда. Откат,
     удаливший граф, отсекает гейт статуса `/graph/save`, а ревизия после
     удаления не начинается заново — см. `_counter_path`.)
+
+    `keep_text_layer` — писатель текстовый слой не правит (графовые вкладки
+    «Контуры» и простой редактор): `base_revision` сверяется с ревизией
+    СТРУКТУРЫ, а `text_blocks`/`bindings`/заголовок привязки берутся с диска.
+    Слияние OCR под открытой вкладкой тогда не даёт 409 и не затирается.
     """
     if not isinstance(graph, dict):
         raise ValueError("граф — не JSON-объект")
     path = Path(path)
     with graph_lock(path):
         exists = path.exists()
+        on_disk = None
+        if exists and keep_text_layer:
+            on_disk = read_graph(path)     # битый файл — наружу: слой не взять
         current = _current_revision(path) if exists else 0
-        if exists and base_revision is not None and base_revision != current:
+        if on_disk is not None:
+            struct = struct_revision_of(on_disk)
+            if base_revision is not None and base_revision != struct:
+                raise RevisionConflict(struct, base_revision)
+            for key in TEXT_LAYER_KEYS:
+                if key in on_disk:
+                    graph[key] = on_disk[key]
+                else:
+                    graph.pop(key, None)
+            _drop_bindings_to_missing(graph)
+        elif exists and base_revision is not None and base_revision != current:
             raise RevisionConflict(current, base_revision)
-        new_rev = _next_revision(path, current)
+        # Выше базы писателя: вкладка, открытая на `graph.json` (свой счётчик:
+        # в него вливается OCR, пока `graph_validated` нет), иначе получила бы
+        # ту же ревизию, что и вторая такая вкладка, и та молча затёрла бы
+        # первую (red-team F1 проверки 07.12).
+        new_rev = _next_revision(path, max(current, base_revision or 0))
         graph[REVISION_KEY] = new_rev
+        graph[STRUCT_REVISION_KEY] = new_rev
         _atomic_dump(path, graph)
     return new_rev
 
@@ -255,8 +312,12 @@ def update_graph(path: PathLike,
         if graph is None:
             return None
         current = revision_of(graph)
+        # Правка текстового слоя структуру не меняет: её номер остаётся тем,
+        # что был до записи (у старого файла без поля — его ревизия).
+        struct = struct_revision_of(graph)
         if not mutate(graph):
             return None
+        graph[STRUCT_REVISION_KEY] = struct
         new_rev = _next_revision(path, current)
         graph[REVISION_KEY] = new_rev
         _atomic_dump(path, graph)

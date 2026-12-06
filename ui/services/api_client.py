@@ -629,6 +629,7 @@ class APIClient:
 
     def upload_validated_graph(self, uid: str, file_path: Path,
                                base_revision: Optional[int] = None,
+                               keep_text_layer: bool = False,
                                ) -> Dict[str, Any]:
         """
         Загрузить валидированный граф.
@@ -640,6 +641,9 @@ class APIClient:
                 строилась правка. Уходит заголовком `If-Match`: граф на
                 сервере успел измениться -> `APIError` с кодом 409, файл на
                 сервере не тронут. None — безусловная запись.
+            keep_text_layer: вкладка текстовый слой не правит — сервер берёт
+                его с диска, а `base_revision` сверяет с ревизией структуры
+                (`graph_struct_revision`).
 
         Returns:
             ответ сервера; `revision` — ревизия записанного графа.
@@ -648,6 +652,8 @@ class APIClient:
         kwargs: Dict[str, Any] = {}
         if base_revision is not None:
             kwargs["headers"] = {"If-Match": f'"{int(base_revision)}"'}
+        if keep_text_layer:
+            kwargs["params"] = {"keep_text_layer": "true"}
         with open(file_path, "rb") as f:
             files = {"file": (file_path.name, f, "application/json")}
             return self._request(

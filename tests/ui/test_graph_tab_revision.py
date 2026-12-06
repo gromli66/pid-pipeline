@@ -30,7 +30,8 @@ class RevAPI(FakeAPI):
         self.rev = rev
         self.bases = []
 
-    def upload_validated_graph(self, uid, path, base_revision=None):
+    def upload_validated_graph(self, uid, path, base_revision=None,
+                               keep_text_layer=False):
         self.bases.append(base_revision)
         if base_revision is not None and base_revision != self.rev:
             raise APIError("Граф на сервере изменён", 409)

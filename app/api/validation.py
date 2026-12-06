@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, UploadFile, File, Form
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1020,6 +1020,7 @@ async def save_validated_graph(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_async_db),
     if_match: Annotated[Optional[str], Header(alias="If-Match")] = None,
+    keep_text_layer: Annotated[bool, Query()] = False,
 ):
     """
     Сохранить валидированный граф.
@@ -1099,7 +1100,7 @@ async def save_validated_graph(
     try:
         revision = await asyncio.to_thread(
             graph_store.write_graph, graph_path, graph,
-            base_revision=base_revision)
+            base_revision=base_revision, keep_text_layer=keep_text_layer)
     except graph_store.RevisionConflict as exc:
         raise HTTPException(status_code=409, detail=(
             "Граф на сервере изменён после того, как вкладка его открыла "

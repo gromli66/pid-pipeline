@@ -39,6 +39,8 @@ class AdvancedGraphTab(SimpleGraphTab):
 
     # Ручная правка — единственная вкладка в холсте 1920x1080 (WYSIWYG).
     USE_CANVAS = True
+    #: OCR-слой (`OcrLayerMixin`): текст и привязки правятся здесь.
+    OWNS_TEXT_LAYER = True
 
     def __init__(
         self,

@@ -296,7 +296,7 @@ curl -X POST "http://localhost:8000/api/detection/{uid}/detect?model_id=yolov8m_
 | Метод | Путь | Описание |
 |-------|------|----------|
 | POST | `/{uid}/graph/start` | `built → validating_graph` |
-| POST | `/{uid}/graph/save` | Загрузить `graph_validated.json`. Заголовок `If-Match: "<graph_revision>"` — ревизия, от которой строилась правка: граф на сервере изменился → **409**, файл не тронут; без заголовка — безусловная запись. Ответ: `revision`. Замок занят дольше 30 с → 503 |
+| POST | `/{uid}/graph/save` | Загрузить `graph_validated.json`. Заголовок `If-Match: "<graph_revision>"` — ревизия, от которой строилась правка: граф на сервере изменился → **409**, файл не тронут; без заголовка — безусловная запись. `?keep_text_layer=true` — вкладка текстовый слой не правит («Контуры», простой редактор): `If-Match` сверяется с `graph_struct_revision`, а `text_blocks`/`bindings`/`text_binding` сервер берёт с диска (привязки к удалённым узлам и рёбрам снимаются). Ответ: `revision`. Замок занят дольше 30 с → 503 |
 | POST | `/{uid}/graph/complete-simple` | Завершить simple-валидацию → `validated_graph`, auto-dispatch OCR |
 | POST | `/{uid}/graph/complete` | Завершить полную валидацию → auto-dispatch FXML |
 

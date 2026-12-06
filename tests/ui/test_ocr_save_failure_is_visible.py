@@ -79,7 +79,8 @@ class FakeAPI:
     def save_ocr_binding(self, uid, path):
         return self._step("binding", path)
 
-    def upload_validated_graph(self, uid, path, base_revision=None):
+    def upload_validated_graph(self, uid, path, base_revision=None,
+                               keep_text_layer=False):
         return self._step("graph", path)
 
     def save_ocr_validation(self, uid, path):
