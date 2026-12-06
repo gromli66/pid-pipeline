@@ -11,6 +11,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from modules.junction_segmentation.nms import suppress_within_radius
@@ -145,3 +146,84 @@ def test_redteam_string_radius_from_yaml():
     """Red-team: radius строкой ("15" в YAML) — не падение сравнения str<=int."""
     pts = [_p(0, 0, 0.9), _p(5, 0, 0.8)]
     assert suppress_within_radius(pts, "15") == [pts[0]]
+
+
+# ------------------------------------------------- red-team (второй заход) ----
+
+@pytest.mark.parametrize("val", [True, "true", "yes", [15], {"r": 15}])
+def test_redteam_bool_and_containers_are_off(val):
+    """`nms_radius: true` / `yes` в YAML (булево вместо числа): float(True) == 1.0 —
+    без защиты тихо включился бы NMS радиусом 1 px. Не число → выкл (с предупреждением)."""
+    from modules.junction_segmentation.nms import normalize_radius
+    pts = [_p(0, 0, 0.9), _p(1, 0, 0.8)]
+    assert normalize_radius(val) == 0.0
+    assert suppress_within_radius(pts, val) is pts
+
+
+def test_redteam_negative_and_zero_strings_off():
+    from modules.junction_segmentation.nms import normalize_radius
+    for v in (-15, "-15", "0", 0.0, "  ", ""):
+        assert normalize_radius(v) == 0.0
+
+
+def _stub_model_and_sheet(torch):
+    """Модель-заглушка: логиты головы 0 — из канала маски, головы 1 — из канала скелета.
+    Лист 176x176, тайлы 64/16: пики в разных тайлах и на швах."""
+    import cv2
+
+    class _Stub(torch.nn.Module):
+        def forward(self, x):
+            return torch.stack([12.0 * (x[:, 3] - 0.5), 12.0 * (x[:, 4] - 0.5)], 1), None
+
+    h = w = 176
+    mask = np.zeros((h, w), np.float32)
+    skel = np.zeros((h, w), np.float32)
+
+    def blob(a, x, y, peak):
+        g = np.zeros_like(a)
+        g[y, x] = 1.0
+        g = cv2.GaussianBlur(g, (0, 0), 2.0)
+        a[:] = np.maximum(a, g / g.max() * peak)
+
+    # перекрёстки: пара в 10 px (сольётся при R=15), пара в 16 px по y (нет), одиночка на шве тайлов
+    blob(mask, 30, 30, 0.97); blob(mask, 40, 30, 0.95)
+    blob(mask, 120, 40, 0.96); blob(mask, 120, 56, 0.94)
+    blob(mask, 48, 112, 0.93)
+    # мост ровно на месте слабого перекрёстка — другая голова, не гасится им
+    blob(skel, 40, 30, 0.92); blob(skel, 150, 150, 0.91); blob(skel, 158, 150, 0.90)
+    img = np.full((h, w, 3), 255, np.uint8)
+    return _Stub(), img, (mask * 255).astype(np.uint8), (skel * 255).astype(np.uint8)
+
+
+def _run_real(ji, torch, radius):
+    model, img, mask, skel = _stub_model_and_sheet(torch)
+    return ji.run_inference(model, img, mask, skel, torch.device("cpu"), tile_size=64,
+                            overlap=16, batch_size=3, junction_threshold=0.55,
+                            bridge_threshold=0.6, use_amp=False, nms_radius=radius)
+
+
+def test_real_torch_run_inference_off_and_on():
+    """С настоящим torch (CPU): выкл — точки те же, что до NMS; R=15 — пара в 10 px
+    слилась в сильную, пара в 16 px и одиночки живы, головы независимы, тепловые карты те же."""
+    torch = pytest.importorskip("torch")
+    ji = pytest.importorskip("modules.junction_segmentation.inference")
+    off = _run_real(ji, torch, 0)
+    j_xy = [(p["x"], p["y"]) for p in off["junction_points"]]
+    b_xy = [(p["x"], p["y"]) for p in off["bridge_points"]]
+    assert {(30, 30), (40, 30), (120, 40), (120, 56), (48, 112)} <= set(j_xy), j_xy
+    assert {(40, 30), (150, 150), (158, 150)} <= set(b_xy), b_xy
+    for r in (None, float("nan"), "0", True):
+        other = _run_real(ji, torch, r)
+        assert other["junction_points"] == off["junction_points"]
+        assert other["bridge_points"] == off["bridge_points"]
+        assert set(other) == set(off)
+    on = _run_real(ji, torch, 15)
+    assert np.array_equal(on["heatmaps"], off["heatmaps"])
+    j_on = [(p["x"], p["y"]) for p in on["junction_points"]]
+    b_on = [(p["x"], p["y"]) for p in on["bridge_points"]]
+    assert (30, 30) in j_on and (40, 30) not in j_on
+    assert (120, 40) in j_on and (120, 56) in j_on and (48, 112) in j_on
+    assert (40, 30) in b_on, "мост погашен перекрёстком из другой головы"
+    assert (150, 150) in b_on and (158, 150) not in b_on
+    conf = [p["confidence"] for p in on["junction_points"]]
+    assert conf == sorted(conf, reverse=True)
