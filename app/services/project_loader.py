@@ -255,6 +255,21 @@ class OcrConfig:
     tile2_overlap: int = 256
     tile3_size: int = 2560
     tile3_overlap: int = 384
+    # П. 20 плана работ: лечение OCR кодом в pipeline_clean (двойники до junk_reason,
+    # max_tokens Surya, второй проход по повёрнутому листу). Выкл = прежний выход.
+    code_fixes: bool = False
+
+
+def _strict_bool(section: str, key: str, value, default: bool) -> bool:
+    """Флаг из YAML — только настоящий bool. Строка "false" в кавычках иначе
+    молча превратилась бы в True."""
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{section}.{key}: ожидается true/false без кавычек, получено {value!r}"
+        )
+    return value
 
 
 @dataclass
@@ -494,6 +509,8 @@ class ProjectLoader:
             tile2_overlap=ocr_data.get("tile2_overlap", 256),
             tile3_size=ocr_data.get("tile3_size", 2560),
             tile3_overlap=ocr_data.get("tile3_overlap", 384),
+            code_fixes=_strict_bool("ocr", "code_fixes",
+                                    ocr_data.get("code_fixes"), False),
         )
 
         ce_data = data.get("contour_extraction", {})
