@@ -1349,7 +1349,8 @@ def export_dataset(storage: Path, out: Path, db_meta: dict | None = None,
 
     Пишется во временный каталог рядом и подменяет `out` целиком: прошлая
     выгрузка не оставит в новой листов и слоёв, которых больше нет. Чужой
-    непустой каталог не трогается — `FileExistsError`.
+    непустой каталог не трогается — `FileExistsError`. Если не осталось ни
+    одного листа, непустой `out` не трогается (вернётся index с `sheets: []`).
     """
     out_abs, storage_abs = out.resolve(), storage.resolve()
     if (out_abs == storage_abs or storage_abs in out_abs.parents
@@ -1396,8 +1397,17 @@ def export_dataset(storage: Path, out: Path, db_meta: dict | None = None,
             dropped[twin["uid"]] = {"reason": "duplicate", "of": keeper["uid"]}
             twins_of.setdefault(keeper["uid"], []).append(twin["uid"])
     kept = [s for s in sheets if s["uid"] not in dropped]
+    index = {"kind": EXPORT_KIND, "version": EXPORT_VERSION,
+             "code": code, "db": db_meta is not None,
+             "sheets": [s["uid"] for s in kept], "dropped": dropped}
+    if not kept and out.exists() and any(out.iterdir()):
+        # Опечатка в --storage или все листы отсеяны: пустой результат не
+        # затирает прошлую выгрузку (ревью Fable R1).
+        log.error("ни одного листа из %s — прошлая выгрузка %s не тронута",
+                  storage, out)
+        return index
 
-    tmp = out.parent / f".{out.name}.tmp-{os.getpid()}"
+    tmp =out.parent / f".{out.name}.tmp-{os.getpid()}"
     if tmp.exists():
         shutil.rmtree(tmp)
     try:
@@ -1413,9 +1423,6 @@ def export_dataset(storage: Path, out: Path, db_meta: dict | None = None,
             meta = sheet_meta(sheet, db.get(sheet["uid"]), code,
                               twins_of.get(sheet["uid"], []))
             (base / "meta.json").write_bytes(_dump(meta))
-        index = {"kind": EXPORT_KIND, "version": EXPORT_VERSION,
-                 "code": code, "db": db_meta is not None,
-                 "sheets": [s["uid"] for s in kept], "dropped": dropped}
         tmp.mkdir(parents=True, exist_ok=True)
         (tmp / "index.json").write_bytes(_dump(index))
         if out.exists():

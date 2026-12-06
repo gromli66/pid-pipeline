@@ -611,3 +611,33 @@ def test_masks_in_other_png_modes_are_not_read_as_empty(tmp_path, mode):
     Image.fromarray(arr).convert(mode).save(path)
 
     assert pair_bench.mask_points(pair_bench._binary_mask(path)) == [(12.0, 12.0)]
+
+
+# --------------------------------------------------------------------------
+# Ревью Fable (R1–R4): случаи из probe.py ревьюера
+# --------------------------------------------------------------------------
+
+def test_typo_in_storage_does_not_wipe_the_previous_export(storage, tmp_path):
+    """R1: `--storage <опечатка>` → ни одного листа; прошлая выгрузка цела."""
+    out = tmp_path / "out"
+    assert pair_bench.main(["--storage", str(storage), "--export", str(out)]) == 0
+    before = _tree(out)
+
+    assert pair_bench.main(["--storage", str(tmp_path / "nope"),
+                            "--export", str(out)]) == 2
+
+    assert _tree(out) == before
+
+
+def test_all_sheets_dropped_does_not_wipe_the_previous_export(storage, tmp_path):
+    """R1: все листы отсеяны (удалены в БД) → прошлая выгрузка цела."""
+    out = tmp_path / "out"
+    pair_bench.export_dataset(storage, out, code="c0ffee")
+    before = _tree(out)
+
+    index = pair_bench.export_dataset(
+        storage, out, db_meta={UID_A: {"is_deleted": True}}, code="c0ffee")
+
+    assert index["sheets"] == []
+    assert _tree(out) == before
+
