@@ -217,6 +217,7 @@ def task_detect_junctions(
                 bridge_threshold=jcfg.bridge_threshold,
                 nms_kernel=jcfg.nms_kernel,
                 use_amp=True,
+                nms_radius=jcfg.nms_radius,
             )
 
         junctions = result["junction_points"]
@@ -234,15 +235,19 @@ def task_detect_junctions(
             cv2.imwrite(str(junction_dir / "bridge_mask.png"), b_mask)
 
             import json
+            points_doc = {
+                "junctions": junctions,
+                "bridges": bridges,
+                "junction_threshold": jcfg.junction_threshold,
+                "bridge_threshold": jcfg.bridge_threshold,
+                "n_tiles": result["n_tiles"],
+                "time_sec": round(result["time_sec"], 2),
+            }
+            # П. 11: ключ пишется только при включённом NMS — выкл = прежний файл бит в бит.
+            if jcfg.nms_radius and jcfg.nms_radius > 0:
+                points_doc["nms_radius"] = jcfg.nms_radius
             with open(junction_dir / "points.json", "w") as f:
-                json.dump({
-                    "junctions": junctions,
-                    "bridges": bridges,
-                    "junction_threshold": jcfg.junction_threshold,
-                    "bridge_threshold": jcfg.bridge_threshold,
-                    "n_tiles": result["n_tiles"],
-                    "time_sec": round(result["time_sec"], 2),
-                }, f, indent=2)
+                json.dump(points_doc, f, indent=2)
 
         if project_config.save_visualizations:
             vis = create_visualization(img_rgb, skeleton, junctions, bridges, jcfg.square_size)

@@ -203,6 +203,9 @@ class JunctionSegConfig:
     bridge_threshold: float = 0.60
     nms_kernel: int = 3
     square_size: int = 15
+    # П. 11 (J-S1): жадный NMS по радиусу (px) внутри головы; 0 = выкл (выход прежний).
+    # Включать только после перемера на новой модели перекрёстков (31а.4).
+    nms_radius: float = 0
 
 
 @dataclass
@@ -471,6 +474,7 @@ class ProjectLoader:
             bridge_threshold=jseg_data.get("bridge_threshold", 0.60),
             nms_kernel=jseg_data.get("nms_kernel", 3),
             square_size=jseg_data.get("square_size", 15),
+            nms_radius=jseg_data.get("nms_radius", 0),
         )
 
         ocr_data = data.get("ocr", {})
