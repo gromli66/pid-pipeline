@@ -1126,6 +1126,8 @@ def spread(graph, orig, floor=FLOOR, target=TARGET, passes=PASSES,
             H = v["_axis"] == "H"
             along = []
             for k, _e2 in adj.get(vid, ()):
+                if k not in byid:
+                    continue             # висячее ребро (второго узла нет, pid/app): соседа нет
                 ox, oy = node_cxy(byid[k])
                 da, dc = (ox - cx, oy - cy) if H else (oy - cy, ox - cx)
                 if abs(da) >= abs(dc):

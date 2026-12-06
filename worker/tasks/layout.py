@@ -246,6 +246,8 @@ def task_run_layout(self, diagram_uid: str, stage_id: int = None,
             "defects_after": stats["defects_after"],
             "nodes": len(graph.get("nodes", [])),
             "source_sha": source_sha,
+            "fold": stats.get("fold"),
+            "fold_failed": stats.get("fold_failed"),
         })
         db.commit()
         logger.info("[%s] холст записан (%d байт)", diagram_uid, size)
