@@ -514,6 +514,11 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                         self.uid[:8])
             if not self._save_interactive:
                 self._refuse_save("💾 Сохранение уже идёт — автосохранение пропущено")
+            else:
+                # Жест оператора (например «Сохранить» в вопросе при закрытии
+                # окна, пока идёт сохранение): отказ не молча.
+                self.status_label.setText(
+                    "💾 Сохранение уже идёт — дождитесь его конца")
             return False
 
         # Артефакт, чью серверную копию прочитать не удалось, пишется только
