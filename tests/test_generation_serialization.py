@@ -181,7 +181,7 @@ def test_guard_reads_generation_locked_on_every_task_commit(world):
         if state.is_select and "GENERATION" in _pg(state.statement):
             seen.append(_pg(state.statement))
 
-    guard.bind(str(uid), None)
+    guard.bind(str(uid), None, task_id="task-1")
     st = ProcessingStage(diagram_uid=uid, stage_type=StageType.GRAPH_BUILDING,
                          status=StageStatus.PENDING, attempt=1, celery_task_id="task-1")
     st.start()
@@ -190,3 +190,92 @@ def test_guard_reads_generation_locked_on_every_task_commit(world):
     db.close()
     assert seen, "сторож не читал номер листа"
     assert all(" FOR " in q for q in seen), seen
+
+
+# ───────────────────────── R2 С2: autoflush не превращает закрытие в «уже закрыто» ─────────────────────────
+
+def test_stage_close_on_autoflush_session_is_not_rejected(world):
+    """autoflush=True: чтение номера сбрасывало FAILED раньше проверки «уже закрыто»,
+    и закрытие своей RUNNING-стадии отклонялось всегда — RUNNING навсегда."""
+    engine, uid = world
+    sid = _stage(engine, uid, "task-old")
+    _bump(engine, uid)
+
+    guard.bind(str(uid), None, task_id="task-old")
+    db = sessionmaker(bind=engine, autoflush=True)()
+    fail_stage(db.get(ProcessingStage, sid), "boom")
+    db.commit()                     # без явного flush
+    db.close()
+    guard.release()
+    assert _status(engine, sid) is StageStatus.FAILED
+
+
+def test_stage_close_after_rollback_on_autoflush_session_is_not_rejected(world):
+    """Путь задач (`persist_failed_attempt`, ветка except): rollback → fail_stage →
+    commit. После rollback строка истекла; `stage.fail` дочитывает её, autoflush
+    отправляет уже выставленный FAILED в БД, и проверка «уже закрыто» видела
+    СВОЮ запись — закрытие отклонялось, RUNNING навсегда."""
+    engine, uid = world
+    sid = _stage(engine, uid, "task-old")
+    guard.bind(str(uid), None, task_id="task-old")
+    db = sessionmaker(bind=engine, autoflush=True)()
+    stage = db.get(ProcessingStage, sid)
+    guard.release()
+    _bump(engine, uid)
+
+    guard.bind(str(uid), None, task_id="task-old")
+    db.rollback()
+    fail_stage(stage, "boom")
+    db.commit()
+    db.close()
+    guard.release()
+    assert _status(engine, sid) is StageStatus.FAILED
+
+
+# ───────────────────────── R2 С4: своя стадия — стадия ЭТОЙ задачи ─────────────────────────
+
+def test_stale_task_cannot_close_other_task_stage(world):
+    """Устаревшая задача закрывает FAILED стадию другой задачи листа (новое поколение) —
+    коммит отклонён, строка остаётся PENDING/RUNNING."""
+    engine, uid = world
+    _bump(engine, uid)
+    other = _stage(engine, uid, "task-new")          # задача нового поколения
+
+    guard.bind(str(uid), None, task_id="task-old")   # старая задача, поколение NULL
+    db = sessionmaker(bind=engine, autoflush=False)()
+    fail_stage(db.get(ProcessingStage, other), "written by the stale task")
+    with pytest.raises(guard.StaleGenerationError):
+        db.commit()
+    db.rollback()
+    db.close()
+    guard.release()
+    assert _status(engine, other) is StageStatus.RUNNING
+
+
+def test_stale_task_still_closes_its_own_stage(world):
+    engine, uid = world
+    own = _stage(engine, uid, "task-old")
+    _bump(engine, uid)
+
+    guard.bind(str(uid), None, task_id="task-old")
+    db = sessionmaker(bind=engine, autoflush=False)()
+    fail_stage(db.get(ProcessingStage, own), "boom")
+    db.commit()
+    db.close()
+    guard.release()
+    assert _status(engine, own) is StageStatus.FAILED
+
+
+def test_capture_binds_task_id(world):
+    engine, uid = world
+
+    class _Req:
+        id = "celery-42"
+        headers = {}
+
+    tok = guard.capture_for_task(_Req(), (str(uid),), {}, sessionmaker(bind=engine))
+    try:
+        assert guard.current_task_id() == "celery-42"
+    finally:
+        guard.release(tok)
+    assert guard.current_task_id() is None

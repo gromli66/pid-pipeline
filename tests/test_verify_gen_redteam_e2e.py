@@ -29,11 +29,12 @@ def _prep(world, tmp_path, monkeypatch, during):
         calls["n"] += 1
         if calls["n"] == 1:
             bound = guard.current()      # API — другой процесс: без привязки задачи
+            task_id = guard.current_task_id()
             guard.release()
             try:
                 during()
             finally:
-                guard.bind(*bound)
+                guard.bind(*bound, task_id=task_id)
         return graph, {"defects_before": 1, "defects_after": 0}
 
     monkeypatch.setattr(layout_mod, "layout", _layout)
@@ -53,7 +54,7 @@ def _run(world, sid, task_id='task-old'):
     db = world["worker"]()
     _, gen = guard.read_generation(db, str(world["uid"]))
     db.close()
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id=task_id)
     layout_task.task_run_layout.push_request(id=task_id, retries=0)
     try:
         return layout_task.task_run_layout.run(world["uid"], sid, SHA)

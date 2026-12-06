@@ -103,7 +103,7 @@ def env(tmp_path, monkeypatch):
     guard.install()
     task_db = factory()
     found, gen = guard.read_generation(task_db, str(uid))
-    guard.bind(str(uid), gen)
+    guard.bind(str(uid), gen, task_id="old-task")
     old = ProcessingStage(diagram_uid=uid, stage_type=StageType.LAYOUT,
                           status=StageStatus.PENDING, attempt=1,
                           celery_task_id="old-task",

@@ -109,7 +109,7 @@ def world(tmp_path, monkeypatch):
     task_db = factory()
     found, gen = generation_guard.read_generation(task_db, str(uid))
     assert found
-    generation_guard.bind(str(uid), gen)
+    generation_guard.bind(str(uid), gen, task_id="task-old")
     stage = ProcessingStage(diagram_uid=uid, stage_type=StageType.LAYOUT,
                             status=StageStatus.PENDING, attempt=1,
                             celery_task_id="task-old",
@@ -160,7 +160,7 @@ def test_rollback_during_layout_redispatches(world):
     # строку откат уже закрыл SKIPPED: FAILED поверх показал бы лист упавшим —
     # запись отклонена, строка остаётся SKIPPED с причиной отката.
     guard = world["guard"]
-    guard.bind(str(world["uid"]), world["gen"])
+    guard.bind(str(world["uid"]), world["gen"], task_id="task-old")
     task_db = world["task_db"]
     old = task_db.get(ProcessingStage, world["stage_id"])
     task_db.add(Artifact(diagram_uid=world["uid"], artifact_type="graph_canvas",
