@@ -60,8 +60,6 @@ numpy==1.26.4
 oauthlib==3.2.0
 omegaconf==2.3.0
 opencv-contrib-python-headless==4.11.0.86
-opencv-python==4.11.0.86
-opencv-python-headless==4.11.0.86
 packaging==26.0
 pillow==12.1.1
 polars==1.39.3

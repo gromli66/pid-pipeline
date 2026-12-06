@@ -54,6 +54,13 @@ for _fn in sorted(os.listdir(_AVOID)) if os.path.isdir(_AVOID) else []:
 _pyside = collect_all('PySide6')
 datas += _pyside[0]; binaries += _pyside[1]; hiddenimports += _pyside[2]
 
+# shapely — пакет раскладки («Выровнять») импортирует его лениво (п. 33 плана
+# работ). Без него в окружении сборка должна упасть, а не выпустить клиент,
+# где кнопка роняет ImportError.
+import shapely  # noqa: F401  (requirements/ui.txt)
+_shapely = collect_all('shapely')
+datas += _shapely[0]; binaries += _shapely[1]; hiddenimports += _shapely[2]
+
 a = Analysis(
     [os.path.join(ROOT, 'client_main.py')],
     pathex=[ROOT],

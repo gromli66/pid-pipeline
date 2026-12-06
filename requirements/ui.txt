@@ -38,3 +38,8 @@ scikit-image>=0.22.0
 # (modules.kks_binding.config, modules.text_binding.config).
 # Без него эти функции молча отключаются (try/except в редакторе).
 PyYAML>=6.0
+
+# Пакет раскладки (modules.graph.core.layout, кнопка «Выровнять») — без него
+# «Выровнять» падает ImportError в собранном клиенте (п. 33 плана работ).
+# Пин точно как у воркера и набора (requirements/worker.txt, dev.txt).
+shapely==2.1.2

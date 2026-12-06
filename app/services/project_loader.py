@@ -115,8 +115,10 @@ class SegmentationConfig:
     overlap: int = 128
     batch_size: int = 4
     threshold: float = 0.5
-    use_tta: bool = True              # Включён по умолчанию (было False)
-    binarize: bool = True
+    # П. 7 плана работ: закрытые варианты не включаются тихо, если ключ выпал
+    # из YAML (TTA — x4 времени на CPU; A_600 обучена на сыром RGB).
+    use_tta: bool = False
+    binarize: bool = False
     binarize_method: str = "adaptive"
 
     # ─── Постобработка ────────────────────────────────────
@@ -420,8 +422,8 @@ class ProjectLoader:
             overlap=seg_data.get("overlap", 128),
             batch_size=seg_data.get("batch_size", 4),
             threshold=seg_data.get("threshold", 0.5),
-            use_tta=seg_data.get("use_tta", True),
-            binarize=seg_data.get("binarize", True),
+            use_tta=seg_data.get("use_tta", False),
+            binarize=seg_data.get("binarize", False),
             binarize_method=seg_data.get("binarize_method", "adaptive"),
             postprocess=seg_data.get("postprocess", True),
             postprocess_config=seg_data.get("postprocess_config", {}),

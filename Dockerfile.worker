@@ -61,6 +61,15 @@ COPY requirements/worker.txt requirements/worker.txt
 COPY requirements/worker.lock.txt requirements/worker.lock.txt
 RUN pip install --no-cache-dir -r requirements/worker.txt -c requirements/worker.lock.txt
 
+# Один OpenCV (п. 53 плана работ): ultralytics тянет opencv-python, albumentations —
+# opencv-python-headless; все три пакета пишут в одну папку cv2, и есть ли
+# cv2.ximgproc (быстрый путь _fast_skeletonize), решал порядок установки.
+# Снимаем лишние, переставляем contrib начисто и проверяем ximgproc — сборка
+# падает, если его нет.
+RUN pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python-headless \
+    && pip install --no-cache-dir --no-deps opencv-contrib-python-headless==4.11.0.86 \
+    && python -c "import cv2; cv2.ximgproc; print(cv2.__version__, 'ximgproc ok')"
+
 # ensemble-boxes отдельным слоем: добавление в worker.txt раздувает
 # граф зависимостей pip до ошибки resolution-too-deep.
 # numba/llvmlite запинены под numpy<2.0 / python3.11.
