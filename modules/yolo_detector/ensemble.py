@@ -38,6 +38,7 @@ import cv2
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
+from modules.pil_limits import apply_pil_pixel_limit
 from modules.yolo_detector.detector import NodeDetector
 from modules.yolo_detector.preprocessing import binarize_for_yolo
 from modules.yolo_detector.config import CLASS_NAMES, REVERSE_REINDEX
@@ -477,6 +478,10 @@ class EnsembleDetector:
                 getattr(img, "shape", None), getattr(img, "dtype", None), exc,
             )
             return img
+        finally:
+            # SAHI ставит PIL `MAX_IMAGE_PIXELS = None` на весь процесс —
+            # потолок п. 51 (modules/pil_limits.py) вернуть.
+            apply_pil_pixel_limit()
         if tuple(frame.size) != (img_width, img_height):
             logger.warning(
                 "ensemble: PIL-образ %s не совпал с кадром %dx%d — кадр уходит в "

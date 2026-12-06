@@ -14,6 +14,7 @@ import numpy as np
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Union
 
+from modules.pil_limits import apply_pil_pixel_limit
 from modules.yolo_detector.config import CLASS_NAMES, REVERSE_REINDEX
 
 
@@ -292,20 +293,25 @@ class NodeDetector:
         slice_size = self.sahi_slice_size
         overlap = self.sahi_overlap_ratio
 
-        result = get_sliced_prediction(
-            image=img,
-            detection_model=self._sahi_model,
-            slice_height=slice_size,
-            slice_width=slice_size,
-            overlap_height_ratio=overlap,
-            overlap_width_ratio=overlap,
-            perform_standard_pred=False,
-            postprocess_type="NMS",
-            postprocess_match_metric="IOU",
-            postprocess_match_threshold=self.iou_threshold,
-            postprocess_class_agnostic=self.class_agnostic_nms,
-            verbose=0,
-        )
+        try:
+            result = get_sliced_prediction(
+                image=img,
+                detection_model=self._sahi_model,
+                slice_height=slice_size,
+                slice_width=slice_size,
+                overlap_height_ratio=overlap,
+                overlap_width_ratio=overlap,
+                perform_standard_pred=False,
+                postprocess_type="NMS",
+                postprocess_match_metric="IOU",
+                postprocess_match_threshold=self.iou_threshold,
+                postprocess_class_agnostic=self.class_agnostic_nms,
+                verbose=0,
+            )
+        finally:
+            # SAHI (read_image_as_pil) ставит PIL `MAX_IMAGE_PIXELS = None` на
+            # весь процесс — потолок п. 51 (modules/pil_limits.py) вернуть.
+            apply_pil_pixel_limit()
 
         detections = []
 

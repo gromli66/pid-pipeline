@@ -115,3 +115,24 @@ def test_raw_capture_on_shared_pil_frame_keeps_combat_output(yd):
         1 for h in raw["heads"] for d in h["detections"] if d["confidence"] > h["confidence"]
     )
     assert n_raw > n_combat, "сырьё должно нести голоса ниже боевого порога"
+
+
+def test_sahi_does_not_lift_pil_pixel_ceiling(yd):
+    """Стык sw-p43 (потолок PIL 16000², modules/pil_limits.py) ↔ детекция SAHI.
+
+    `sahi.utils.cv.read_image_as_pil` ставит `Image.MAX_IMAGE_PIXELS = None` на
+    весь процесс: после первой детекции воркер (граф, маски — тот же процесс)
+    молча оставался без потолка п. 51. Детектор возвращает потолок после SAHI.
+    """
+    from modules.pil_limits import PIL_MAX_IMAGE_PIXELS
+
+    Image.MAX_IMAGE_PIXELS = PIL_MAX_IMAGE_PIXELS
+    frame = _frame()
+    _ens(yd, 0.02).detect(frame, apply_grayscale=False, apply_reverse_mapping=True)
+    assert Image.MAX_IMAGE_PIXELS == PIL_MAX_IMAGE_PIXELS
+
+    # одиночный NodeDetector (SAHI-путь без ансамбля)
+    d = yd.det.NodeDetector(weights="x.pt", confidence=0.06, device="cpu", use_sahi=True,
+                            sahi_slice_size=128, apply_preprocessing=False)
+    d.detect(frame, return_absolute=False, apply_reverse_mapping=False)
+    assert Image.MAX_IMAGE_PIXELS == PIL_MAX_IMAGE_PIXELS
