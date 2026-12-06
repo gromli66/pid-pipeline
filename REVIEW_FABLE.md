@@ -11,7 +11,7 @@
 
 **R1 [🟡, исправлено `37eec82`]** `ui/services/status_provider.py:94` (сброс на `:184`). Повторный `watch()` уже отслеживаемого uid менял эпоху, ответы остальных uid того же опроса отбрасывались: при ≥2 листах «в обработке» обновления получал только один.
 Сценарий: листы A, B, C в DETECTING под watch → результат первого uid → `status_updated` → `DiagramList.load_diagrams` → `_update_table` → `watch(uid)` для каждого processing-листа → эпохи новые → результаты A и B отброшены, цикл на каждом тике; переход A в ERROR оператор не видит. В базе (синхронный опрос) сигналы получали все. Скрипт: ветка `{'C': 61, 'A': 0, 'B': 0}`, база `{'C': 63, 'B': 63, 'A': 63}`.
-Правка: `ui/widgets/diagram_list.py:382-383` — `watch` только для ещё не отслеживаемых uid. Тест `tests/ui/...::test_list_reload_does_not_starve_other_uids` на настоящем `DiagramListWidget`: до правки `{A:54,B:0,C:0}`, после — сигналы и ERROR по всем трём.
+Правка: `ui/widgets/diagram_list.py:382-383` — `watch` только для ещё не отслеживаемых uid. Тест `tests/ui/test_status_provider_thread.py::test_list_reload_does_not_starve_other_uids` на настоящем `DiagramListWidget`: до правки `{A:54,B:0,C:0}`, после — сигналы и ERROR по всем трём.
 
 ## Осталось / на заметку
 - `StatusProvider.watch` по-прежнему меняет эпоху у уже отслеживаемого uid (так задумано: «перезапуск слежения», `test_unwatch_stops_updates`). Прямой цикл `watch()` по всем uid из обработчика вернул бы голодание — такого кода сейчас нет (все вызовы в `ui/` — для своего uid по действию оператора).
