@@ -12,9 +12,28 @@
 y — строка; расстояние симметрично по осям, порядок осей на результат не влияет.
 """
 
+import logging
+import math
 from typing import List, Optional, Sequence
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+def normalize_radius(radius) -> float:
+    """Радиус из YAML → float > 0 либо 0.0 (выкл). NaN/inf/мусор → выкл с предупреждением."""
+    if radius is None or radius is False:
+        return 0.0
+    try:
+        r = float(radius)
+    except (TypeError, ValueError):
+        logger.warning("junction_seg.nms_radius=%r не число — NMS по радиусу выключен", radius)
+        return 0.0
+    if not math.isfinite(r):
+        logger.warning("junction_seg.nms_radius=%r не конечно — NMS по радиусу выключен", radius)
+        return 0.0
+    return r if r > 0 else 0.0
 
 
 def suppress_within_radius(points: Sequence[dict], radius: Optional[float]):
@@ -23,7 +42,8 @@ def suppress_within_radius(points: Sequence[dict], radius: Optional[float]):
     Порядок выхода — порядок входа среди выживших; при равной уверенности раньше
     в списке — сильнее (устойчивая сортировка, как у судьи).
     """
-    if not radius or radius <= 0:
+    r = normalize_radius(radius)
+    if r <= 0:
         return points
     n = len(points)
     if n < 2:
@@ -31,7 +51,7 @@ def suppress_within_radius(points: Sequence[dict], radius: Optional[float]):
 
     order = sorted(range(n), key=lambda i: -points[i]["confidence"])
     xy = np.array([[points[i]["x"], points[i]["y"]] for i in order], dtype=np.float64)
-    r2 = float(radius) * float(radius)
+    r2 = r * r
     alive = np.ones(n, dtype=bool)
     for k in range(n):
         if not alive[k]:

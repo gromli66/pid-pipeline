@@ -31,7 +31,7 @@ from .config import Config
 from .dataset import TiledInferenceDataset
 from .metrics import extract_local_maxima
 from .model import JunctionSegModel
-from .nms import suppress_within_radius
+from .nms import normalize_radius, suppress_within_radius
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
@@ -136,7 +136,8 @@ def apply_radius_nms(junction_points, bridge_points, nms_radius):
     после округления уверенности до 4 знаков — так же, как судья стенда считал по
     `points.json`.
     """
-    if not nms_radius or nms_radius <= 0:
+    nms_radius = normalize_radius(nms_radius)
+    if nms_radius <= 0:
         return junction_points, bridge_points
     j_out = suppress_within_radius(junction_points, nms_radius)
     b_out = suppress_within_radius(bridge_points, nms_radius)
