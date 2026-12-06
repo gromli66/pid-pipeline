@@ -2,6 +2,7 @@
 Основной класс для построения графа P&ID схемы.
 """
 
+import os
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -32,6 +33,66 @@ except Exception:  # standalone graph: app не на PYTHONPATH
     @contextmanager
     def _obs_step(_name, _logger, **_fields):
         yield
+
+
+# --------------------------------------------------------------------------- #
+# Ленивые поля результата (п. 43 плана работ). `original_image` (декод листа) и
+# `labeled_nodes` (int32 H×W) нужны только визуализации и отладочным картинкам
+# `save()`; конвейер их не читает (worker сохраняет без визуализации). Ключи
+# остаются в результате: значение считается при первом обращении `result[k]` /
+# `result.get(k)` и кладётся в словарь — то же значение, что раньше считал build().
+# --------------------------------------------------------------------------- #
+class _LazyResult(dict):
+    """dict, у которого часть значений считается при первом обращении."""
+
+    def __init__(self, data, lazy):
+        super().__init__(data)
+        self._lazy = dict(lazy)
+
+    def __missing__(self, key):
+        factory = self._lazy.pop(key, None)
+        if factory is None:
+            raise KeyError(key)
+        value = factory()
+        self[key] = value
+        return value
+
+    def get(self, key, default=None):
+        if key in self or key in self._lazy:
+            return self[key]
+        return default
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or key in self._lazy
+
+
+def _decode_original(path: str):
+    """Оригинал листа в оттенках серого (как раньше в build)."""
+    img = Image.open(path).convert('L')
+    return np.array(img)
+
+
+def _unified_labels(labeled_equipment: np.ndarray, labeled_connectors: np.ndarray,
+                    connector_offset: int) -> np.ndarray:
+    """labeled_nodes для визуализации: connectors со сдвигом connector_offset."""
+    labeled_nodes = labeled_equipment.copy()
+    labeled_nodes[labeled_connectors > 0] = labeled_connectors[labeled_connectors > 0] + connector_offset
+    return labeled_nodes
+
+
+def _px(mask: np.ndarray):
+    """Число «включённых» пикселей для verbose: у bool — count_nonzero (то же
+    число, что np.sum, без прохода суммой); иное — np.sum, как раньше."""
+    if mask.dtype == bool:
+        return int(np.count_nonzero(mask))
+    return np.sum(mask)
+
+
+def _raw_dump_skipped() -> bool:
+    """Флаг PID_GRAPH_SKIP_RAW_DUMP=1 — не писать отладочный дамп
+    `graph/graph_raw_preprocess.json`. Не задан / иное значение — дамп пишется,
+    как раньше (флаг выкл = старое поведение)."""
+    return os.environ.get("PID_GRAPH_SKIP_RAW_DUMP", "0") == "1"
 
 
 class GraphBuilder:
@@ -156,18 +217,17 @@ class GraphBuilder:
         
         if self.verbose:
             print(f"  Размер изображения: {skeleton.shape}")
-            print(f"  Пикселей скелета: {np.sum(skeleton)}")
-            print(f"  Пикселей оборудования: {np.sum(equipment_mask)}")
-            print(f"  Пикселей connections: {np.sum(connection_mask)}")
-            print(f"  Пикселей bridges: {np.sum(bridge_mask)}")
+            print(f"  Пикселей скелета: {_px(skeleton)}")
+            print(f"  Пикселей оборудования: {_px(equipment_mask)}")
+            print(f"  Пикселей connections: {_px(connection_mask)}")
+            print(f"  Пикселей bridges: {_px(bridge_mask)}")
         
         # Загрузка оригинального изображения
-        original_image = None
-        if original_image_path and Path(original_image_path).exists():
-            img = Image.open(original_image_path).convert('L')
-            original_image = np.array(img)
-            if self.verbose:
-                print(f"  Оригинальное изображение загружено")
+        # Декод — лениво, при первом обращении к result['original_image']
+        # (только визуализация); наличие файла — здесь, как раньше.
+        original_image_found = bool(original_image_path and Path(original_image_path).exists())
+        if original_image_found and self.verbose:
+            print(f"  Оригинальное изображение загружено")
         
         # ===== ЭТАП 0: BRIDGE PREPROCESSING =====
         if self.verbose:
@@ -193,11 +253,11 @@ class GraphBuilder:
         
         if self.verbose:
             print(f"\n  Итоговая маска узлов:")
-            print(f"    Equipment: {np.sum(equipment_mask)}")
-            print(f"    Connections (updated): {np.sum(updated_connections_mask)}")
-            print(f"    Unified nodes: {np.sum(unified_nodes_mask)}")
-            print(f"    Valid bridges: {np.sum(valid_bridges_mask)}")
-            print(f"    Invalid bridges: {np.sum(invalid_bridges_mask)}")
+            print(f"    Equipment: {_px(equipment_mask)}")
+            print(f"    Connections (updated): {_px(updated_connections_mask)}")
+            print(f"    Unified nodes: {_px(unified_nodes_mask)}")
+            print(f"    Valid bridges: {_px(valid_bridges_mask)}")
+            print(f"    Invalid bridges: {_px(invalid_bridges_mask)}")
         
         # ===== ЗАГРУЗКА COCO АННОТАЦИЙ =====
         annotations = []
@@ -286,9 +346,8 @@ class GraphBuilder:
         # Для обратной совместимости создаём unified labeled_nodes
         # (используется в визуализации и некоторых функциях)
         # Connectors получают сдвинутые label_id: num_equipment + 1, num_equipment + 2, ...
-        labeled_nodes = labeled_equipment.copy()
+        # (лениво: считается при обращении к result['labeled_nodes'], п. 43)
         connector_offset = num_equipment
-        labeled_nodes[labeled_connectors > 0] = labeled_connectors[labeled_connectors > 0] + connector_offset
         num_components = num_equipment + num_connectors
         
         if self.verbose:
@@ -363,24 +422,14 @@ class GraphBuilder:
         # ===== DEBUG: дамп СЫРОГО графа ДО пост-процесса napravlenie =====
         # Чтобы можно было отлаживать stitch/drop/absorb/cap/collapse офлайн на
         # реальных данных. Пишется рядом с graph.json: graph/graph_raw_preprocess.json.
-        try:
-            import json as _json
-            from pathlib import Path as _Path
-            _gdir = _Path(equipment_mask_path).resolve().parent.parent / "graph"
-            _gdir.mkdir(parents=True, exist_ok=True)
-            def _np_default(o):
-                if hasattr(o, "item"):
-                    return o.item()      # numpy scalar
-                if hasattr(o, "tolist"):
-                    return o.tolist()    # numpy array
-                return str(o)
-            with open(_gdir / "graph_raw_preprocess.json", "w", encoding="utf-8") as _f:
-                _json.dump({"nodes": nodes, "edges": edges}, _f,
-                           ensure_ascii=False, default=_np_default)
+        # Флаг PID_GRAPH_SKIP_RAW_DUMP=1 — дамп не пишется (п. 43); по умолчанию
+        # пишется, как раньше.
+        if _raw_dump_skipped():
             if self.verbose:
-                print(f"  [debug] сырой граф до пост-процесса: {_gdir / 'graph_raw_preprocess.json'}")
-        except Exception:
-            logger.warning("graph: raw preprocess dump failed", exc_info=True)
+                print("  [debug] сырой граф до пост-процесса: не пишется "
+                      "(PID_GRAPH_SKIP_RAW_DUMP=1)")
+        else:
+            self._dump_raw_graph(equipment_mask_path, nodes, edges)
 
         # ===== ЭТАП 5: NAPRAVLENIE =====
         # Ось/перпендикуляр боксов разрулены на этапе ТРАССИРОВКИ
@@ -481,19 +530,23 @@ class GraphBuilder:
         elapsed = time.time() - start_time
         
         # ===== РЕЗУЛЬТАТ =====
-        result = {
+        lazy = {
+            'labeled_nodes': (lambda: _unified_labels(
+                labeled_equipment, labeled_connectors, connector_offset)),
+            'original_image': ((lambda: _decode_original(original_image_path))
+                               if original_image_found else (lambda: None)),
+        }
+        result = _LazyResult({
             'nodes': nodes,
             'edges': edges,
             'skeleton': skeleton,
             'skeleton_cleaned': skeleton_cleaned,
-            'labeled_nodes': labeled_nodes,
             'equipment_mask': equipment_mask,
             'connection_mask': connection_mask,
             'valid_bridges_mask': valid_bridges_mask,
             'invalid_bridges_mask': invalid_bridges_mask,
             'bridge_routing': bridge_routing,
             'bridge_info': bridge_info,
-            'original_image': original_image,
             'elapsed_time': elapsed,
             'metadata': {
                 'source': 'P&ID Graph Builder',
@@ -505,13 +558,38 @@ class GraphBuilder:
                 'num_invalid_bridges': len([n for n in nodes if n['type'] == 'invalid_bridge']),
                 'num_isolated_nodes': sum(1 for n in nodes if n['degree'] == 0)
             }
-        }
+        }, lazy)
         
         if self.verbose:
             self._print_summary(result)
         
         return result
     
+    def _dump_raw_graph(self, equipment_mask_path: str, nodes, edges) -> None:
+        """Сырой граф до пост-процесса → `<лист>/graph/graph_raw_preprocess.json`.
+
+        Сбой записи сборку не роняет (как раньше): предупреждение в лог с путём.
+        """
+        _gdir = None
+        try:
+            import json as _json
+            from pathlib import Path as _Path
+            _gdir = _Path(equipment_mask_path).resolve().parent.parent / "graph"
+            _gdir.mkdir(parents=True, exist_ok=True)
+            def _np_default(o):
+                if hasattr(o, "item"):
+                    return o.item()      # numpy scalar
+                if hasattr(o, "tolist"):
+                    return o.tolist()    # numpy array
+                return str(o)
+            with open(_gdir / "graph_raw_preprocess.json", "w", encoding="utf-8") as _f:
+                _json.dump({"nodes": nodes, "edges": edges}, _f,
+                           ensure_ascii=False, default=_np_default)
+            if self.verbose:
+                print(f"  [debug] сырой граф до пост-процесса: {_gdir / 'graph_raw_preprocess.json'}")
+        except Exception:
+            logger.warning("graph: raw preprocess dump failed dir=%s", _gdir, exc_info=True)
+
     def save(
         self,
         result: Dict,
@@ -602,8 +680,8 @@ class GraphBuilder:
         print("РЕЗУЛЬТАТЫ:")
         print("=" * 60)
         
-        num_equipment = np.sum(result['equipment_mask'] > 0)
-        num_connections = np.sum(result['connection_mask'] > 0)
+        num_equipment = _px(result['equipment_mask'] > 0)
+        num_connections = _px(result['connection_mask'] > 0)
         num_invalid_bridges = metadata['num_invalid_bridges']
         num_isolated = metadata['num_isolated_nodes']
         

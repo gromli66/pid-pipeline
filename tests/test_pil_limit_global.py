@@ -7,6 +7,7 @@
 import asyncio
 import io
 import logging
+import os
 import struct
 import subprocess
 import sys
@@ -81,3 +82,139 @@ def test_storage_non_image_logged_not_swallowed(tmp_path, caplog):
     assert dims is None
     msgs = [r.getMessage() for r in caplog.records if r.name == "app.services.storage"]
     assert any(str(uid) in m and "UnidentifiedImageError" in m for m in msgs), msgs
+
+
+# --------------------------------------------------------------------------- #
+# Red-team п. 51 (второй заход роя)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("pkg", ["app.api.diagrams", "app.services.storage",
+                                 "modules.graph.core.builder", "worker.tasks.graph"])
+def test_limit_lifted_for_upload_storage_graph(pkg):
+    """Модули загрузки, storage и сборщика графа — каждый сам по себе в чистом
+    процессе: лимит снят импортом пакета, а не порядком импортов в тестах."""
+    code = (f"import sys; sys.path.insert(0, {str(REPO)!r}); import {pkg}; "
+            "from PIL import Image; print(Image.MAX_IMAGE_PIXELS)")
+    # conftest ставит DATABASE_URL=sqlite (синхронный) — асинхронный движок
+    # app.db на нём не импортируется; подпроцессу — asyncpg-URL (движок создаётся
+    # без соединения, сеть не нужна)
+    env = dict(os.environ, DATABASE_URL="postgresql+asyncpg://u:p@127.0.0.1:1/x")
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         timeout=180, cwd=str(REPO), env=env)
+    if res.returncode != 0 and "ModuleNotFoundError" in res.stderr and pkg.startswith("worker"):
+        pytest.skip(f"{pkg}: нет зависимостей воркера в окружении: {res.stderr[-300:]}")
+    assert res.returncode == 0, res.stderr[-2000:]
+    assert res.stdout.strip().splitlines()[-1] == "None"
+
+
+def test_limit_lifted_in_standalone_graph_cli():
+    """Автономный CLI графа (`cd modules && python -m graph ...`): пакет `graph`
+    верхнего уровня, `modules/__init__.py` НЕ исполняется — лимит обязан сниматься
+    и здесь, иначе `load_binary_mask` падает на листе > 179 Мп."""
+    mods = REPO / "modules"
+    code = ("import sys; sys.path[:] = [p for p in sys.path if p not in ('', %r)]; "
+            "sys.path.insert(0, %r); import graph.core.utils; "
+            "assert 'modules' not in sys.modules, 'пакет modules импортирован — тест не про автономный CLI'; "
+            "from PIL import Image; print(Image.MAX_IMAGE_PIXELS)") % (str(REPO), str(mods))
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         timeout=120, cwd=str(mods))
+    assert res.returncode == 0, res.stderr[-2000:]
+    assert res.stdout.strip().splitlines()[-1] == "None"
+
+
+class _UploadFile:
+    """Минимум UploadFile для эндпоинта: чанковое чтение, seek, filename."""
+
+    def __init__(self, content: bytes, filename: str):
+        self._buf, self.filename = io.BytesIO(content), filename
+
+    async def read(self, n: int = -1):
+        return self._buf.read(n)
+
+    async def seek(self, pos: int):
+        self._buf.seek(pos)
+
+
+class _Result:
+    def __init__(self, value=None):
+        self._v = value
+
+    def scalar_one_or_none(self):
+        return self._v
+
+    def scalar(self):
+        return self._v
+
+    def scalars(self):
+        return self
+
+    def first(self):
+        return self._v
+
+
+class _Db:
+    """AsyncSession-заглушка: проект есть, дубликатов нет, max(number)=None."""
+
+    def __init__(self):
+        self.added = []
+
+    async def execute(self, stmt):
+        return _Result(object() if "project" in str(stmt).lower() and "FROM projects" in str(stmt) else None)
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    async def flush(self):
+        for o in self.added:
+            if getattr(o, "uid", None) is None and hasattr(o, "uid"):
+                o.uid = uuid.uuid4()
+
+    async def commit(self):
+        pass
+
+    async def refresh(self, obj):
+        pass
+
+
+def test_upload_over_179mp_not_invalid_image(monkeypatch, tmp_path):
+    """Эндпоинт загрузки: лист 15000×12000 (180 Мп) не отклоняется как
+    «Invalid image» (DecompressionBombError на Image.open), размеры пишутся в
+    Diagram. Данных пикселей нет и память не выделяется: PNG — только заголовок,
+    перекодирование `im.save` подменено записью заглушки (оно грузило бы растр)."""
+    from fastapi import HTTPException
+    from app.api import diagrams as D
+    from app.models import Diagram, DiagramStatus
+
+    saved = {}
+
+    class _Storage:
+        async def save_file(self, uid, stage, filename, content):
+            saved[(stage, filename)] = content
+            return f"{uid}/{stage}/{filename}", len(content)
+
+    def _save_stub(self, fp, format=None, **kw):     # без im.load(): растра нет
+        saved["encoded_size"] = self.size
+        fp.write(b"\x89PNG-stub")
+
+    class _Loader:
+        def load(self, code):
+            from types import SimpleNamespace
+            return SimpleNamespace(code=code, name=code, cvat_project_name=code, config_path="x")
+
+    monkeypatch.setattr(D, "StorageService", _Storage)
+    monkeypatch.setattr(Image.Image, "save", _save_stub)
+    # PNG 8 бит серый (mode L — без convert): заголовок 180 Мп
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 15000, 12000, 8, 0, 0, 0, 0))
+           + chunk(b"IEND", b""))
+    db = _Db()
+    try:
+        resp = asyncio.run(D.upload_diagram(file=_UploadFile(png, "big.png"), project_code="P",
+                                            page=1, db=db, loader=_Loader()))
+    except HTTPException as exc:      # «Invalid image: ... exceeds limit ...» — регрессия п. 51
+        pytest.fail(f"лист 180 Мп отклонён: {exc.status_code} {exc.detail}")
+    diag = next(o for o in db.added if isinstance(o, Diagram))
+    assert (diag.image_width, diag.image_height) == (15000, 12000)
+    assert saved["encoded_size"] == (15000, 12000)
+    assert ("original", "image.png") in saved
+    assert resp.status == DiagramStatus.UPLOADED
