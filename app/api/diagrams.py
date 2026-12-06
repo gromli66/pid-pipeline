@@ -25,6 +25,7 @@ from app.schemas.diagram import (
 )
 from app.services.storage import StorageService
 from app.services.project_loader import get_project_loader, ProjectLoader
+from app.services.sheet_generation import bump_generation
 from app.config import settings
 from app.core import obs
 from app.core.errors import InvalidUploadError, PipelineError
@@ -628,6 +629,10 @@ async def reupload_original(
     diagram.status = DiagramStatus.UPLOADED
     diagram.error_message = None
     diagram.error_stage = None
+    # Новый лист под тем же uid — новое поколение (В4, как откат): задача,
+    # начатая на прежнем image.png, свои записи уже не закоммитит.
+    # В той же транзакции, что и сброс статуса.
+    bump_generation(diagram)
 
     await db.commit()
 

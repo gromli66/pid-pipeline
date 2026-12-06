@@ -367,3 +367,67 @@ def test_every_worker_task_is_guarded():
     ours = [t for name, t in celery_app.tasks.items() if name.startswith("worker.tasks.")]
     assert ours, "задачи не зарегистрированы"
     assert all(isinstance(t, GenerationGuardedTask) for t in ours)
+
+
+def test_generation_bumps_on_reupload_original(tmp_path, monkeypatch):
+    """Стык sw-gen ↔ sw-api: перезагрузка оригинала — новый лист под тем же uid.
+
+    sw-api (п. 54) сделал `reupload_original` полноценной заменой
+    `original/image.png`; без нового поколения задача, начатая на прежнем
+    листе, после перезагрузки коммитила бы свои строки и статус поверх неё.
+    """
+    import io
+
+    from PIL import Image
+
+    import app.api.diagrams as diagrams_api
+    import app.services.storage as storage_mod
+    from tests.test_rollback_endpoint import UID, _diagram
+
+    monkeypatch.setattr(storage_mod.settings, "STORAGE_PATH", str(tmp_path))
+    diagram = _diagram("built")
+    diagram.generation = 2
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 6), "white").save(buf, format="PNG")
+    payload = buf.getvalue()
+
+    class _File:
+        filename = "sheet.png"
+        content_type = "image/png"
+
+        def __init__(self):
+            self._buf = io.BytesIO(payload)
+
+        async def read(self, n=-1):
+            return self._buf.read(n)
+
+        async def seek(self, pos):
+            self._buf.seek(pos)
+
+    class _Result:
+        def __init__(self, value):
+            self._value = value
+
+        def scalar_one_or_none(self):
+            return self._value
+
+    class _DB:
+        commits = 0
+        calls = 0
+
+        def add(self, obj):
+            pass
+
+        async def execute(self, stmt):
+            _DB.calls += 1
+            return _Result(diagram if _DB.calls == 1 else None)
+
+        async def commit(self):
+            _DB.commits += 1
+
+    asyncio.run(diagrams_api.reupload_original(UID, file=_File(), page=1, db=_DB()))
+    assert _DB.commits == 1
+    assert diagram.status == DiagramStatus.UPLOADED
+    assert (diagram.image_width, diagram.image_height) == (8, 6)
+    assert diagram.generation == 3
