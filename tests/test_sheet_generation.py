@@ -194,11 +194,21 @@ def test_generation_bumps_on_frame_save(tmp_path, monkeypatch):
     async def _none(uid, db):
         return None
 
+    class _NoStages:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
     class _DB:
         commits = 0
 
         def add(self, obj):
             pass
+
+        async def execute(self, stmt):      # запрос незавершённых стадий листа
+            return _NoStages()
 
         async def commit(self):
             _DB.commits += 1

@@ -40,7 +40,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.storage import StorageService
-from app.services.sheet_generation import bump_generation
+from app.services.sheet_generation import (
+    bump_generation, close_stale_stages, revoke_stale_tasks,
+)
 from app.core import obs
 from app.core.errors import PipelineError
 from app.core.logging import get_logger
@@ -196,8 +198,12 @@ async def save_cleaned_image(
                 mime_type="image/png",
             ))
             # Новое поколение листа (В4): всё, что считалось по прежней картинке, — прошлое.
+            # Стадии задач прежнего поколения закрываем тут же: их `fail_stage`
+            # сторож не пропустит, и строка осталась бы RUNNING навсегда.
             bump_generation(diagram)
+            stale_tasks = await close_stale_stages(db, uid, "stopped: frame cleaning saved")
             await db.commit()
+        await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
     except PipelineError as exc:
         # Стадия НЕ падает — /save повторяем, оператор ещё работает во вкладке
         # (в отличие от /skip, это не терминальная операция стадии).

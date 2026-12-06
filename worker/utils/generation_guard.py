@@ -186,6 +186,24 @@ def reset_write_marks(session, transaction) -> None:
         session.info.pop(_STAGE_CLOSED, None)
 
 
+def _already_closed(session, stage_ids) -> bool:
+    """Хоть одна из закрываемых строк в БД уже не PENDING/RUNNING.
+
+    Без autoflush: незаписанное закрытие самой задачи не должно попасть в ответ.
+    """
+    if not stage_ids:
+        return False
+    from sqlalchemy import select
+
+    from app.models.stage import ProcessingStage, StageStatus
+
+    with session.no_autoflush:
+        statuses = session.execute(
+            select(ProcessingStage.status).where(ProcessingStage.id.in_(stage_ids))
+        ).scalars().all()
+    return any(s not in (StageStatus.PENDING, StageStatus.RUNNING) for s in statuses)
+
+
 def check_before_commit(session) -> None:
     """Слушатель `before_commit`: запись из прошлого поколения не коммитится."""
     bound = _current.get()
@@ -198,9 +216,16 @@ def check_before_commit(session) -> None:
     # замок, который держит первая сессия этой же задачи.
     # до чтения номера: оно делает autoflush, и незаписанное уйдёт из session.dirty
     closes_stage_only = _commit_only_closes_own_stage(session, uid)
+    closing_ids = [obj.id for obj in session.dirty if _closes_own_stage(obj, uid)]
     found, actual = read_generation(session, uid, lock=_session_touches_diagram(session))
     if not found:
         return  # лист удалён — это решает check_deleted, не сторож поколения
+    if actual != expected and closes_stage_only and _already_closed(session, closing_ids):
+        # Строку уже закрыло событие нового поколения (`close_stale_stages`:
+        # откат, сохранение рамки) — SKIPPED с причиной. Её FAILED поверх был бы
+        # ложью: прогресс клиента берёт последнюю строку этапа и показал бы лист
+        # упавшим (ревью 07.12, red-team R1). Закрывать нечего — запись отклоняем.
+        closes_stage_only = False
     if actual != expected and closes_stage_only:
         # Ревью R1: задача прошлого поколения закрывает СВОЮ стадию (ветка
         # except/skip: rollback → fail_stage → commit). Без этого стадия

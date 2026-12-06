@@ -33,6 +33,7 @@ from fastapi import HTTPException
 
 import app.api.frame as frame_api
 from app.models import Artifact, ArtifactType, Diagram, DiagramStatus
+from app.models.stage import ProcessingStage
 
 UID = uuid.UUID("d74eb9f1-1111-2222-3333-444455556666")
 
@@ -90,6 +91,12 @@ class _FakeResult:
     def scalar_one_or_none(self):
         return self._obj
 
+    def scalars(self):
+        return self
+
+    def all(self):
+        return [] if self._obj is None else [self._obj]
+
 
 class FakeDB:
     """Поверхность `AsyncSession`, которой пользуются четыре эндпоинта."""
@@ -103,6 +110,10 @@ class FakeDB:
 
     async def execute(self, stmt):
         entity = stmt.column_descriptions[0]["entity"]
+        if entity is ProcessingStage:
+            # незавершённые стадии задач воркера: у листа на рамке их нет
+            # (операторская строка `/start` — без celery-задачи, её сохранение не трогает)
+            return _FakeResult(None)
         return _FakeResult(self.diagram if entity is Diagram else self.cleaned)
 
     async def commit(self):
