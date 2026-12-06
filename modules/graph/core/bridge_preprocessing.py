@@ -69,20 +69,33 @@ def preprocess_bridges(bridge_mask: np.ndarray,
     valid_count = 0
     invalid_count = 0
 
+    # Каждый мост — в окне своего bbox с полем dilation+2 (п. 43): дилатация и
+    # контур целиком внутри окна, у края листа окно обрезано тем же краем →
+    # точки и int() центра масс те же, что в полном кадре.
+    height, width = bridge_mask.shape
+    bridge_slices = ndimage.find_objects(labeled_bridges)
+    margin = int(dilation) + 2
+
     # Обработать каждый мост
     for bridge_id in range(1, num_bridges + 1):
-        bridge_mask_single = (labeled_bridges == bridge_id)
+        sl = bridge_slices[bridge_id - 1]
+        y0 = max(0, sl[0].start - margin); y1 = min(height, sl[0].stop + margin)
+        x0 = max(0, sl[1].start - margin); x1 = min(width, sl[1].stop + margin)
+        window = (slice(y0, y1), slice(x0, x1))
+        bridge_mask_single = (labeled_bridges[window] == bridge_id)
+        skeleton_window = skeleton[window]
 
         # Попытаться создать routing
         routing_result = route_single_bridge(
             bridge_mask=bridge_mask_single,
-            skeleton=skeleton,
-            dilation=dilation
+            skeleton=skeleton_window,
+            dilation=dilation,
+            offset=(y0, x0)
         )
 
         if routing_result is not None:
             # ВАЛИДНЫЙ мост
-            valid_bridges_mask |= bridge_mask_single
+            valid_bridges_mask[window] |= bridge_mask_single
             bridge_routing[bridge_id] = routing_result['routing']
             bridge_info[bridge_id] = routing_result['info']
             valid_count += 1
@@ -94,12 +107,12 @@ def preprocess_bridges(bridge_mask: np.ndarray,
                 print(f"      Горизонтальная труба (↔): {info['horizontal_pipe']}")
         else:
             # НЕВАЛИДНЫЙ мост → становится обычным узлом
-            invalid_bridges_mask |= bridge_mask_single
+            invalid_bridges_mask[window] |= bridge_mask_single
             invalid_count += 1
 
             if verbose:
                 # Показать причину
-                contacts = find_bridge_contacts(bridge_mask_single, skeleton, dilation)
+                contacts = find_bridge_contacts(bridge_mask_single, skeleton_window, dilation)
                 print(f"    Bridge {bridge_id}: INVALID ({len(contacts)} контактов, нужно 4)")
 
     # Обновить connections mask: добавить невалидные мосты
@@ -123,7 +136,8 @@ def preprocess_bridges(bridge_mask: np.ndarray,
 
 def route_single_bridge(bridge_mask: np.ndarray,
                        skeleton: np.ndarray,
-                       dilation: int = 1) -> Optional[Dict]:
+                       dilation: int = 1,
+                       offset: Tuple[int, int] = (0, 0)) -> Optional[Dict]:
     """
     Создать routing для одного моста.
 
@@ -138,6 +152,8 @@ def route_single_bridge(bridge_mask: np.ndarray,
         bridge_mask: Маска одного моста
         skeleton: Скелет труб
         dilation: Дилатация для поиска контактов
+        offset: (y0, x0) — bridge_mask и skeleton это окно листа с этим углом;
+            точки и центр возвращаются в координатах листа. (0, 0) — полный кадр.
 
     Returns:
         None если мост невалидный, иначе:
@@ -154,8 +170,19 @@ def route_single_bridge(bridge_mask: np.ndarray,
         return None
 
     # Шаг 2: Центр моста
-    center = ndimage.center_of_mass(bridge_mask)
-    center_y, center_x = int(center[0]), int(center[1])
+    oy, ox = int(offset[0]), int(offset[1])
+    if oy == 0 and ox == 0:
+        center = ndimage.center_of_mass(bridge_mask)
+        center_y, center_x = int(center[0]), int(center[1])
+    else:
+        # Окно: точки в координаты листа; центр — точной целой суммой координат
+        # листа / число пикселей (сумма целых точна в float64, как у
+        # center_of_mass в полном кадре) → тот же int().
+        contact_points = [(y + oy, x + ox) for y, x in contact_points]
+        ys, xs = np.nonzero(bridge_mask)
+        n = int(ys.size)
+        center_y = int((int(ys.sum()) + n * oy) / n)
+        center_x = int((int(xs.sum()) + n * ox) / n)
 
     # Шаг 3: Распределить точки по сторонам квадрата
     sides = {
