@@ -27,6 +27,7 @@ from app.models.stage import StageType
 from app.services.dispatch import async_safe_dispatch
 from app.services.layout_dispatch import dispatch_layout
 from app.services.storage import StorageService
+from app.services.sheet_locks import sheet_lock
 from modules.graph.core import canvas_state
 
 logger = logging.getLogger(__name__)
@@ -469,94 +470,100 @@ async def update_nodes(
     if "annotations" not in coco_data or "categories" not in coco_data:
         raise HTTPException(status_code=400, detail="Invalid COCO format: missing annotations or categories")
 
-    storage = StorageService()
+    # COCO → маска → строки — под замком листа (red-team п. 41): расчёт маски
+    # ушёл в поток, и вторая правка того же листа вклинивалась между записью
+    # COCO и записью маски — на диске оставались COCO одной правки и маска
+    # другой. Другие воркеры uvicorn ждут на FOR UPDATE строки листа.
+    async with sheet_lock("nodes", uid):
+        await db.execute(select(Diagram).where(Diagram.uid == uid).with_for_update())
+        storage = StorageService()
 
-    # 1. Save updated coco_validated.json
-    coco_path, coco_size = await storage.save_file(
-        uid, "detection", "coco_validated.json", content
-    )
-
-    # Update or create COCO_VALIDATED artifact
-    old = await db.execute(
-        select(Artifact).where(
-            Artifact.diagram_uid == uid,
-            Artifact.artifact_type == ArtifactType.COCO_VALIDATED,
+        # 1. Save updated coco_validated.json
+        coco_path, coco_size = await storage.save_file(
+            uid, "detection", "coco_validated.json", content
         )
-    )
-    old_art = old.scalar_one_or_none()
-    if old_art:
-        old_art.file_path = coco_path
-        old_art.file_size = coco_size
-    else:
-        db.add(Artifact(
-            diagram_uid=uid,
-            artifact_type=ArtifactType.COCO_VALIDATED,
-            file_path=coco_path,
-            file_size=coco_size,
-            mime_type="application/json",
-        ))
 
-    # 2. Regenerate node_mask from updated COCO
-    # Get image dimensions from coco_data
-    images = coco_data.get("images", [])
-    if images:
-        img_w = images[0].get("width", 0)
-        img_h = images[0].get("height", 0)
-    else:
-        img_w, img_h = 0, 0
-
-    # Fallback: read from original image
-    if img_w == 0 or img_h == 0:
-        orig_result = await db.execute(
+        # Update or create COCO_VALIDATED artifact
+        old = await db.execute(
             select(Artifact).where(
                 Artifact.diagram_uid == uid,
-                Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+                Artifact.artifact_type == ArtifactType.COCO_VALIDATED,
             )
         )
-        orig_art = orig_result.scalar_one_or_none()
-        if orig_art:
-            orig_full = storage.base_path / orig_art.file_path
-            dims = await asyncio.to_thread(_image_size_hw, orig_full)
-            if dims is not None:
-                img_h, img_w = dims
+        old_art = old.scalar_one_or_none()
+        if old_art:
+            old_art.file_path = coco_path
+            old_art.file_size = coco_size
+        else:
+            db.add(Artifact(
+                diagram_uid=uid,
+                artifact_type=ArtifactType.COCO_VALIDATED,
+                file_path=coco_path,
+                file_size=coco_size,
+                mime_type="application/json",
+            ))
 
-    if img_w == 0 or img_h == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot determine image dimensions for node_mask generation",
+        # 2. Regenerate node_mask from updated COCO
+        # Get image dimensions from coco_data
+        images = coco_data.get("images", [])
+        if images:
+            img_w = images[0].get("width", 0)
+            img_h = images[0].get("height", 0)
+        else:
+            img_w, img_h = 0, 0
+
+        # Fallback: read from original image
+        if img_w == 0 or img_h == 0:
+            orig_result = await db.execute(
+                select(Artifact).where(
+                    Artifact.diagram_uid == uid,
+                    Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+                )
+            )
+            orig_art = orig_result.scalar_one_or_none()
+            if orig_art:
+                orig_full = storage.base_path / orig_art.file_path
+                dims = await asyncio.to_thread(_image_size_hw, orig_full)
+                if dims is not None:
+                    img_h, img_w = dims
+
+        if img_w == 0 or img_h == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot determine image dimensions for node_mask generation",
+            )
+
+        # Синхронный расчёт — вне цикла событий: иначе стоит весь API (п. 41).
+        node_mask = await asyncio.to_thread(_generate_node_mask_from_coco, coco_data, img_h, img_w)
+
+        # Encode and save
+        _, mask_buf = await asyncio.to_thread(cv2.imencode, ".png", node_mask)
+        mask_bytes = mask_buf.tobytes()
+        mask_path, mask_size = await storage.save_file(
+            uid, "segmentation", "node_mask.png", mask_bytes
         )
 
-    # Синхронный расчёт — вне цикла событий: иначе стоит весь API (п. 41).
-    node_mask = await asyncio.to_thread(_generate_node_mask_from_coco, coco_data, img_h, img_w)
-
-    # Encode and save
-    _, mask_buf = await asyncio.to_thread(cv2.imencode, ".png", node_mask)
-    mask_bytes = mask_buf.tobytes()
-    mask_path, mask_size = await storage.save_file(
-        uid, "segmentation", "node_mask.png", mask_bytes
-    )
-
-    # Update or create NODE_MASK artifact
-    old_mask = await db.execute(
-        select(Artifact).where(
-            Artifact.diagram_uid == uid,
-            Artifact.artifact_type == ArtifactType.NODE_MASK,
+        # Update or create NODE_MASK artifact
+        old_mask = await db.execute(
+            select(Artifact).where(
+                Artifact.diagram_uid == uid,
+                Artifact.artifact_type == ArtifactType.NODE_MASK,
+            )
         )
-    )
-    old_mask_art = old_mask.scalar_one_or_none()
-    if old_mask_art:
-        old_mask_art.file_path = mask_path
-        old_mask_art.file_size = mask_size
-    else:
-        db.add(Artifact(
-            diagram_uid=uid,
-            artifact_type=ArtifactType.NODE_MASK,
-            file_path=mask_path,
-            file_size=mask_size,
-            mime_type="image/png",
-        ))
+        old_mask_art = old_mask.scalar_one_or_none()
+        if old_mask_art:
+            old_mask_art.file_path = mask_path
+            old_mask_art.file_size = mask_size
+        else:
+            db.add(Artifact(
+                diagram_uid=uid,
+                artifact_type=ArtifactType.NODE_MASK,
+                file_path=mask_path,
+                file_size=mask_size,
+                mime_type="image/png",
+            ))
 
-    await db.commit()
+        await db.commit()
 
     return {
         "status": "updated",

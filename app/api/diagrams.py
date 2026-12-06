@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import os
 import threading
-import weakref
 from collections import OrderedDict
 from uuid import UUID
 from pathlib import Path
@@ -30,6 +29,7 @@ from app.schemas.diagram import (
     StagesResponse,
 )
 from app.services.storage import StorageService
+from app.services.sheet_locks import sheet_lock
 from app.services.project_loader import get_project_loader, ProjectLoader
 from app.config import settings
 from app.core import obs
@@ -95,18 +95,6 @@ def _to_canonical_png(data: bytes, is_pdf: bool, page: int):
         return buf.getvalue(), dimensions
     except Exception as exc:  # noqa: BLE001 — любой сбой декодера = «не картинка», уходит клиенту 400
         raise _UploadDecodeError(f"Invalid image: {exc}") from exc
-
-
-_REUPLOAD_LOCKS: "weakref.WeakValueDictionary" = weakref.WeakValueDictionary()
-
-
-def _reupload_lock(uid) -> asyncio.Lock:
-    """Замок перезагрузки листа в этом процессе; живёт, пока его кто-то держит."""
-    lock = _REUPLOAD_LOCKS.get(uid)
-    if lock is None:
-        lock = asyncio.Lock()
-        _REUPLOAD_LOCKS[uid] = lock
-    return lock
 
 
 #: Бэкап сырого листа, который пишет `/frame/save` (app/api/frame.py).
@@ -715,7 +703,7 @@ async def reupload_original(
     # asyncio.Lock — запросы одного процесса api; FOR UPDATE строки листа —
     # запросы других воркеров uvicorn (ждут здесь до коммита первого).
     # Декодирование выше — вне замка: оно долгое и ничего общего не пишет.
-    async with _reupload_lock(diagram.uid):
+    async with sheet_lock("original", diagram.uid):
         await db.execute(
             select(Diagram).where(Diagram.uid == diagram.uid).with_for_update()
         )
