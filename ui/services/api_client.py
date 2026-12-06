@@ -5,6 +5,12 @@ Persistent connection + retry при потере связи.
 """
 
 import httpx
+import hashlib
+import os
+import re
+import shutil
+import tempfile
+import threading
 import time
 import logging
 from pathlib import Path
@@ -17,6 +23,14 @@ logger = logging.getLogger(__name__)
 # TTL кэша бюджетов прогресса на клиенте (сек): p50-длительности стадий меняются
 # медленно, тянем раз в ~10 мин на инстанс APIClient (= на сессию).
 _STAGE_DURATIONS_TTL_SEC = 600.0
+
+# Сессионный кэш скачанных артефактов (п. 50 плана работ): тип → кэшируется.
+# Только оригинал листа — он большой (A0 — сотни МБ) и качается каждой
+# вкладкой заново, а меняется редко (очистка рамки, откат, перезагрузка).
+# Свежесть решает сервер: запрос идёт всегда, с If-None-Match, и неизменный
+# лист приходит ответом 304 без тела.
+_CACHED_ARTIFACT_TYPES = frozenset({"original_image"})
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 
 
 # ── Политика повторов ────────────────────────────────────────────────────
@@ -161,9 +175,22 @@ class APIClient:
         self._stage_durations_cache: Optional[Dict[str, float]] = None
         self._stage_durations_expiry: float = 0.0
 
+        # Сессионный кэш артефактов (п. 50): (uid, тип) → (ETag, копия на диске).
+        # Копия — в своём временном каталоге, а не `dest_path` вызывающего: тот
+        # файл чужой, его могут перезаписать. Каталог живёт до `close()`.
+        self._artifact_cache: Dict[tuple, tuple] = {}
+        self._artifact_cache_lock = threading.Lock()
+        self._artifact_cache_dir: Optional[Path] = None
+
     def close(self):
         """Закрыть HTTP соединения."""
         self._client.close()
+        with self._artifact_cache_lock:
+            cache_dir = self._artifact_cache_dir
+            self._artifact_cache_dir = None
+            self._artifact_cache.clear()
+        if cache_dir is not None:
+            shutil.rmtree(cache_dir, ignore_errors=True)
 
     def _send(
         self,
@@ -442,17 +469,89 @@ class APIClient:
         Returns:
             Path к сохранённому файлу
         """
-        response = self._request_raw(
-            "GET",
-            f"/api/diagrams/{uid}/download/{artifact_type}",
-            timeout=120.0,
-        )
-
         dest_path = Path(dest_path)
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_bytes(response.content)
+        endpoint = f"/api/diagrams/{uid}/download/{artifact_type}"
+        if artifact_type not in _CACHED_ARTIFACT_TYPES:
+            response = self._request_raw("GET", endpoint, timeout=120.0)
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(response.content)
+            return dest_path
 
+        key = (str(uid), artifact_type)
+        with self._artifact_cache_lock:
+            cached = self._artifact_cache.get(key)
+        if cached is not None:
+            etag, cached_path = cached
+            response = self._request_raw(
+                "GET", endpoint, timeout=120.0, headers={"If-None-Match": etag},
+            )
+            if response.status_code == 304:
+                try:
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(cached_path, dest_path)
+                    return dest_path
+                except OSError as exc:
+                    # Копию снял параллельный поток или чистильщик temp —
+                    # качаем заново, без условия.
+                    logger.warning(
+                        "download %s/%s: 304, но копии в кэше нет (%s) — качаю заново",
+                        uid, artifact_type, exc,
+                    )
+                    self._forget_cached(key)
+                    response = self._request_raw("GET", endpoint, timeout=120.0)
+        else:
+            response = self._request_raw("GET", endpoint, timeout=120.0)
+
+        content = response.content
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(content)
+        self._remember_cached(key, response.headers.get("etag"), content)
         return dest_path
+
+    def _forget_cached(self, key: tuple) -> None:
+        with self._artifact_cache_lock:
+            entry = self._artifact_cache.pop(key, None)
+        if entry is not None:
+            try:
+                os.unlink(entry[1])
+            except FileNotFoundError:
+                pass
+
+    def _remember_cached(self, key: tuple, etag: Optional[str], content: bytes) -> None:
+        """Положить ответ в сессионный кэш. Без ETag — забыть прежнюю запись.
+
+        Имя копии зависит от тега: два потока с разными версиями листа не
+        перепишут файл друг друга, и запись (тег, файл) всегда согласована.
+        """
+        if not etag:
+            self._forget_cached(key)
+            return
+        try:
+            with self._artifact_cache_lock:
+                if self._artifact_cache_dir is None:
+                    self._artifact_cache_dir = Path(
+                        tempfile.mkdtemp(prefix="pid_artifact_cache_"))
+                cache_dir = self._artifact_cache_dir
+            tag = hashlib.sha1(etag.encode("utf-8", "replace")).hexdigest()[:16]
+            name = _SAFE_NAME.sub("_", f"{key[0]}_{key[1]}_{tag}.bin")
+            path = cache_dir / name
+            tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
+            tmp.write_bytes(content)
+            os.replace(tmp, path)
+        except OSError as exc:
+            # Кэш — ускорение, не зависимость: без него следующий раз просто
+            # скачаем лист целиком, как до п. 50.
+            logger.warning("download %s/%s: не положил в кэш (%s)", key[0], key[1], exc)
+            self._forget_cached(key)
+            return
+        with self._artifact_cache_lock:
+            old = self._artifact_cache.get(key)
+            self._artifact_cache[key] = (etag, path)
+        if old is not None and old[1] != path:
+            try:
+                os.unlink(old[1])
+            except FileNotFoundError:
+                pass
 
     # === Frame removal (Phase 0) ===
 
