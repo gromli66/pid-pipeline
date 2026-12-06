@@ -49,7 +49,7 @@
 ## Как проверено
 - Тесты пункта:
   `python -X utf8 -m pytest tests/test_ocr_code_fixes.py tests/test_ocr_redteam_p20.py tests/test_ocr_model_cache.py tests/observability/test_ocr_errors.py tests/test_worker/test_ocr_ready_after_merge.py tests/test_docs_match_code.py -q`
-  → см. итоговую строку в разделе «Гейт».
+  → 264 passed, 2 skipped.
 - **Флаг выкл = побайтно старое.** Эталоны `GOLDEN_OFF` (авто, `json.dumps` целиком) и
   `GOLDEN_MANUAL_OFF` (ручной путь) **сняты прогоном кода 26f9fb3**, то есть до п. 20, на
   тех же заглушках, а не написаны вручную. Первая ручная догадка эталона, кстати, была
@@ -106,7 +106,31 @@
 - П45 без деплоя: `OCR_MODEL_CACHE=0`. Целиком: `git revert 26f9fb3 19c299f`.
 
 ## Гейт
-См. ниже (заполняется после прогона).
+- Тесты пункта (7 файлов, команда выше): **264 passed, 2 skipped**.
+- `python -X utf8 tools/suite_baseline.py --check --fast` → **rc=1**. Собрано 5681:
+  failed 26, passed 5633, skipped 15, errors 9. База — win32 · CPython 3.11.9; облако —
+  Linux · CPython 3.13.
+  - Усыхание: `test_avoid_router.py` 15→0, `test_edit_avoid.py` 15→0, `ui/test_drag_avoid.py`
+    12→0. Это пропуск «vendored-биндинг libavoid недоступен»: в `vendor/adaptagrams` есть
+    только `win/_adaptagrams.pyd`, Linux-сборки нет.
+  - Новые красные (4): `test_collection_clean::test_suite_does_not_shrink` (следствие того же
+    усыхания), `test_layout_smoke::test_invariants_not_worse_than_base` («сломана прямая»,
+    16 ≠ 0 — раскладка без libavoid), `ui/test_smooth_redteam::test_button_keeps_nodes_on_the_sheet`
+    [слева] и [справа].
+  - **Это окружение, а не дифф. Доказательство:** в git worktree на коммите **26f9fb3**, то
+    есть до п. 20, на той же машине эти 3 теста красные так же, а 3 файла libavoid так же
+    пропущены. Дифф п. 20 не трогает раскладку, UI и libavoid: правки только в
+    `modules/ocr/*`, `worker/tasks/ocr.py`, `app/services/project_loader.py`, тестах OCR и
+    документации.
+  - Позеленел 1 (`test_canvas_pipeline_golden::test_t10_corpus_chain[c78e1f02]`) — тоже
+    окружение. Базу из облака не переснимаю: она снята на win32.
+- Окружение пришлось чинить по ходу:
+  - `download.pytorch.org` закрыт прокси, поэтому torch 2.15 взят с PyPI;
+  - `requirements/worker.txt` и `worker.lock.txt` на Python 3.13 не ставятся целиком: нет
+    колёс `numpy<2`, не собираются PyGObject/dbus-python и другие. Пакеты worker.txt
+    поставлены по одному, numpy вышел 2.5;
+  - для PySide6 доставлены системные `libegl1`, `libgl1` и др. Без них сбор падал с 84
+    ошибками `libEGL.so.1`, и гейт отвечал «судить нечем».
 
 ## Что осталось
 - Замер п. 20 на листе R с настоящими весами: md5 `ocr_result.json` при выключенном флаге
