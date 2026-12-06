@@ -3,12 +3,17 @@ Diagrams API - CRUD операции с диаграммами.
 """
 
 import asyncio
+import hashlib
+import os
+import threading
+from collections import OrderedDict
 from uuid import UUID
 from pathlib import Path
 from typing import Optional
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, Form, Header
+from fastapi.responses import Response
 from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +29,7 @@ from app.schemas.diagram import (
     StagesResponse,
 )
 from app.services.storage import StorageService
+from app.services.sheet_locks import sheet_lock
 from app.services.project_loader import get_project_loader, ProjectLoader
 from app.services.sheet_generation import bump_generation
 from app.config import settings
@@ -90,6 +96,27 @@ def _to_canonical_png(data: bytes, is_pdf: bool, page: int):
         return buf.getvalue(), dimensions
     except Exception as exc:  # noqa: BLE001 — любой сбой декодера = «не картинка», уходит клиенту 400
         raise _UploadDecodeError(f"Invalid image: {exc}") from exc
+
+
+#: Бэкап сырого листа, который пишет `/frame/save` (app/api/frame.py).
+_RAW_BACKUP_NAME = "image_raw.png"
+
+
+def _drop_stale_original_files(uid, original_dir: Path, extra: tuple) -> None:
+    """Снять файлы прежнего листа из `original/` после перезагрузки (п. 54).
+
+    `image_raw.png` — бэкап сырого ПРЕЖНЕГО листа от очистки рамки: оставь его,
+    и `/frame/save` нового листа не сделал бы своего бэкапа (бэкап «уже есть»),
+    а откат за рамку вернул бы в `image.png` старый лист поверх нового.
+    `extra` — `source.pdf`, когда новый лист не из PDF.
+    """
+    for name in (_RAW_BACKUP_NAME, *extra):
+        path = original_dir / name
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        logger.info("reupload %s: снят устаревший original/%s", uid, name)
 
 
 def _require_pdf_renderer() -> None:
@@ -373,11 +400,77 @@ async def get_diagram_stages(uid: UUID, db: AsyncSession = Depends(get_async_db)
     )
 
 
+# ---------------------------------------------------------------------------
+# ETag скачивания (п. 50 плана работ)
+# ---------------------------------------------------------------------------
+# ETag — sha256 СОДЕРЖИМОГО, а не mtime/размер: «те же байты → тот же тег»
+# держится при любом пути записи. Откат за рамку возвращает в image.png бэкап
+# с его прежним mtime (`os.replace`), `/frame/save` пишет файл на месте — тег по
+# stat в этих местах полагался бы на зернистость часов ФС. Хэш считается в
+# потоке и запоминается по stat-ключу (inode, размер, mtime_ns, ctime_ns):
+# повторный запрос неизменного файла его не перечитывает.
+
+_ETAG_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
+_ETAG_CACHE_MAX = 512
+_ETAG_LOCK = threading.Lock()
+_ETAG_CHUNK = 1 << 20
+
+
+def _etag_stat_key(path: Path) -> tuple:
+    st = os.stat(path)
+    return (str(path), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _file_etag(path: Path) -> Optional[str]:
+    """Сильный ETag файла по содержимому. None — файл меняли во время чтения.
+
+    Синхронная (полное чтение файла при промахе) — звать через `asyncio.to_thread`.
+    """
+    key = _etag_stat_key(path)
+    with _ETAG_LOCK:
+        cached = _ETAG_CACHE.get(key)
+        if cached is not None:
+            _ETAG_CACHE.move_to_end(key)
+            return cached
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(_ETAG_CHUNK):
+            digest.update(chunk)
+    if _etag_stat_key(path) != key:
+        # Писали поверх, пока читали (`save_file` пишет на месте): тег был бы
+        # от смеси байтов. Без тега клиент просто не закэширует ответ.
+        logger.info("etag %s: файл менялся во время чтения — ответ без ETag", path)
+        return None
+    etag = f'"{digest.hexdigest()}"'
+    with _ETAG_LOCK:
+        _ETAG_CACHE[key] = etag
+        _ETAG_CACHE.move_to_end(key)
+        while len(_ETAG_CACHE) > _ETAG_CACHE_MAX:
+            _ETAG_CACHE.popitem(last=False)
+    return etag
+
+
+def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
+    """If-None-Match по RFC 9110 §13.1.2: слабое сравнение, список, «*»."""
+    if not if_none_match:
+        return False
+    if if_none_match.strip() == "*":
+        return True
+    for candidate in if_none_match.split(","):
+        candidate = candidate.strip()
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == etag:
+            return True
+    return False
+
+
 @router.get("/{uid}/download/{artifact_type}")
 async def download_artifact(
     uid: UUID,
     artifact_type: str,
     db: AsyncSession = Depends(get_async_db),
+    if_none_match: Optional[str] = Header(None, alias="If-None-Match"),
 ):
     """
     Скачать артефакт диаграммы.
@@ -425,6 +518,23 @@ async def download_artifact(
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="File not found on disk")
 
+    # ETag по содержимому (п. 50): клиент держит оригинал в сессионном кэше и
+    # переспрашивает с If-None-Match — неизменный лист не едет по сети заново.
+    if not isinstance(if_none_match, str):
+        if_none_match = None        # прямой вызов функции, не через FastAPI
+    try:
+        etag = await asyncio.to_thread(_file_etag, file_path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found on disk")
+    except OSError as exc:
+        # Без тега отвечаем как до п. 50 — полным файлом.
+        logger.warning("download %s/%s: ETag не посчитан (%s: %s) — отдаём без него",
+                       uid, artifact_type, type(exc).__name__, exc)
+        etag = None
+
+    if etag is not None and _etag_matches(if_none_match, etag):
+        return Response(status_code=304, headers={"ETag": etag})
+
     # Имя файла для скачивания
     suffix = file_path.suffix
     download_name = f"{diagram.original_filename}_{artifact_type}{suffix}"
@@ -433,6 +543,7 @@ async def download_artifact(
         path=file_path,
         filename=download_name,
         media_type="application/octet-stream",
+        headers={"ETag": etag} if etag is not None else None,
     )
 
 
@@ -588,53 +699,78 @@ async def reupload_original(
     except _UploadDecodeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc.__cause__
 
-    storage = StorageService()
-    file_path, file_size = await storage.save_file(diagram.uid, "original", "image.png", png_bytes)
-    source_pdf = storage.get_stage_path(diagram.uid, "original") / "source.pdf"
-    if is_pdf:
-        await storage.save_file(diagram.uid, "original", "source.pdf", raw_bytes)
-    else:
-        # Исходник прежней PDF-загрузки к новому листу не относится — как у
-        # `upload` картинкой, `source.pdf` не остаётся.
-        try:
-            await asyncio.to_thread(source_pdf.unlink)
-            logger.info("reupload %s: снят устаревший original/source.pdf", diagram.uid)
-        except FileNotFoundError:
-            pass
-
-    diagram.image_width = dimensions[0] if dimensions else None
-    diagram.image_height = dimensions[1] if dimensions else None
-
-    orig_result = await db.execute(
-        select(Artifact).where(
-            Artifact.diagram_uid == diagram.uid,
-            Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+    # Запись листа — под замком (red-team п. 54): две перезагрузки одного листа
+    # разом иначе перемешивались — файл от одной, размеры и строка от другой.
+    # asyncio.Lock — запросы одного процесса api; FOR UPDATE строки листа —
+    # запросы других воркеров uvicorn (ждут здесь до коммита первого).
+    # Декодирование выше — вне замка: оно долгое и ничего общего не пишет.
+    async with sheet_lock("original", diagram.uid):
+        # populate_existing: номер поколения и статус — те, что видны под
+        # замком, а не прочитанные до него (иначе откат, закоммиченный пока шло
+        # декодирование, и перезагрузка дали бы листу один и тот же номер).
+        await db.execute(
+            select(Diagram).where(Diagram.uid == diagram.uid).with_for_update()
+            .execution_options(populate_existing=True)
         )
-    )
-    orig_art = orig_result.scalar_one_or_none()
-    if orig_art:
-        orig_art.file_path = file_path
-        orig_art.file_size = file_size
-        orig_art.mime_type = "image/png"
-    else:
-        db.add(Artifact(
-            diagram_uid=diagram.uid,
-            artifact_type=ArtifactType.ORIGINAL_IMAGE,
-            file_path=file_path,
-            file_size=file_size,
-            mime_type="image/png",
-        ))
+        storage = StorageService()
+        file_path, file_size = await storage.save_file(diagram.uid, "original", "image.png", png_bytes)
+        if is_pdf:
+            await storage.save_file(diagram.uid, "original", "source.pdf", raw_bytes)
+        # Файлы прежнего листа рядом с новым — как после `upload`, их нет (п. 54).
+        await asyncio.to_thread(
+            _drop_stale_original_files,
+            diagram.uid,
+            storage.get_stage_path(diagram.uid, "original"),
+            () if is_pdf else ("source.pdf",),
+        )
 
-    # Сбрасываем статус на UPLOADED
-    diagram.status = DiagramStatus.UPLOADED
-    diagram.error_message = None
-    diagram.error_stage = None
-    # Новый лист под тем же uid — новое поколение (В4, как откат): задача,
-    # начатая на прежнем image.png, свои записи уже не закоммитит.
-    # В той же транзакции, что и сброс статуса.
-    bump_generation(diagram)
+        diagram.image_width = dimensions[0] if dimensions else None
+        diagram.image_height = dimensions[1] if dimensions else None
 
-    await db.commit()
+        orig_result = await db.execute(
+            select(Artifact).where(
+                Artifact.diagram_uid == diagram.uid,
+                Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+            )
+        )
+        orig_art = orig_result.scalar_one_or_none()
+        if orig_art:
+            orig_art.file_path = file_path
+            orig_art.file_size = file_size
+            orig_art.mime_type = "image/png"
+        else:
+            db.add(Artifact(
+                diagram_uid=diagram.uid,
+                artifact_type=ArtifactType.ORIGINAL_IMAGE,
+                file_path=file_path,
+                file_size=file_size,
+                mime_type="image/png",
+            ))
+
+        # Маркер «очистка рамки сохранена» относился к прежнему листу: с ним
+        # `/frame/complete` пропустил бы новый лист без очистки, а откат за рамку
+        # искал бы бэкап, которого больше нет.
+        cleaned_result = await db.execute(
+            select(Artifact).where(
+                Artifact.diagram_uid == diagram.uid,
+                Artifact.artifact_type == ArtifactType.ORIGINAL_CLEANED,
+            )
+        )
+        cleaned_art = cleaned_result.scalar_one_or_none()
+        if cleaned_art:
+            await db.delete(cleaned_art)
+            logger.info("reupload %s: снят маркер очистки рамки прежнего листа", diagram.uid)
+
+        # Сбрасываем статус на UPLOADED
+        diagram.status = DiagramStatus.UPLOADED
+        diagram.error_message = None
+        diagram.error_stage = None
+        # Новый лист под тем же uid — новое поколение (В4, как откат): задача,
+        # начатая на прежнем image.png, свои записи уже не закоммитит.
+        # Под замком строки и в той же транзакции, что и сброс статуса.
+        bump_generation(diagram)
+
+        await db.commit()
 
     return {
         "status": "uploaded",

@@ -385,3 +385,81 @@ def test_size_unreadable_is_none(tmp_path):
     path = tmp_path / "image.png"
     path.write_bytes(b"not an image")
     assert val_mod._image_size_hw(path) is None
+
+
+# --------------------------------------------------------------------------
+# Red-team: край листа, пустой полигон, запас окна
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("height,width", [(1, 1), (1, 7), (5, 1), (H, W)])
+def test_red_team_sheet_edges(height, width, tmp_path):
+    """Полигоны и bbox, прилипшие к краям и углам листа, — и крошечные листы."""
+    w, h = width, height
+    edge_polys = [
+        [0, 0, w, 0, 0, h],                            # левый-верхний угол целиком
+        [w - 0.5, h - 0.5, w + 3, h - 0.5, w - 0.5, h + 3],  # правый-нижний, полпикселя внутри
+        [w, 0, w + 5, 0, w, 5],                        # ровно по правой границе (снаружи)
+        [0, h, 5, h, 0, h + 5],                        # ровно по нижней границе
+        [-0.5, -0.5, 0.49, -0.5, -0.5, 0.49],          # ноготь в углу
+        [w - 1, h - 1, w - 1, h - 1, w - 1, h - 1],    # вырожденный в последнем пикселе
+        [-1e5, -1e5, 1e5, -1e5, 0, 1e5],               # накрывает лист с запасом
+    ]
+    edge_bboxes = [
+        [w - 1, h - 1, 5, 5], [w, h, 3, 3], [-3, -3, 4, 4], [-3, -3, 3, 3],
+        [0, 0, w, h], [w - 0.4, 0, 1, 1], [0, h - 0.6, 2, 2],
+    ]
+    anns = []
+    for i, p in enumerate(edge_polys):
+        anns.append({"id": i, "category_id": 1, "segmentation": [p],
+                     "bbox": edge_bboxes[i % len(edge_bboxes)]})
+    for i, b in enumerate(edge_bboxes):
+        anns.append({"id": 100 + i, "category_id": 1, "bbox": b})
+        anns.append({"id": 200 + i, "category_id": 6, "segmentation": [], "bbox": b})
+    coco = {"categories": CATEGORIES, "annotations": anns}
+    # по одной аннотации — чтобы пустой рисунок одной не прятался за соседней
+    for ann in anns:
+        one = {"categories": CATEGORIES, "annotations": [ann]}
+        assert np.array_equal(val_mod._generate_node_mask_from_coco(one, h, w), _old_api(one, h, w)), ann
+        assert np.array_equal(_new_celery(one, tmp_path, h, w), _old_celery(one, h, w)), ann
+    assert np.array_equal(val_mod._generate_node_mask_from_coco(coco, h, w), _old_api(coco, h, w))
+    assert np.array_equal(_new_celery(coco, tmp_path, h, w), _old_celery(coco, h, w))
+
+
+def test_red_team_empty_polygon_next_to_drawn(tmp_path):
+    """Пустой рисунок → bbox по-аннотационно в ОБОИХ путях, в т.ч. «вне листа» и
+    вырожденный, когда соседняя аннотация уже закрасила её bbox частично."""
+    anns = [
+        {"id": 1, "category_id": 1, "segmentation": [[10, 10, 60, 10, 35, 50]], "bbox": [0, 0, 1, 1]},
+        {"id": 2, "category_id": 1, "segmentation": [[-9, -9, -5, -9, -7, -5]], "bbox": [30, 20, 40, 10]},
+        {"id": 3, "category_id": 1, "segmentation": [[W + 5, 3, W + 9, 3, W + 7, 8]], "bbox": [W - 4, 0, 10, 4]},
+        {"id": 4, "category_id": 1, "segmentation": [], "bbox": [50, 40, 5, 5]},
+        {"id": 5, "category_id": 1, "segmentation": [[1, 1, 2, 2]], "bbox": [70, 70, 3, 3]},
+    ]
+    coco = {"categories": CATEGORIES, "annotations": anns}
+    assert np.array_equal(val_mod._generate_node_mask_from_coco(coco, H, W), _old_api(coco, H, W))
+    assert np.array_equal(_new_celery(coco, tmp_path), _old_celery(coco, H, W))
+
+
+@pytest.mark.parametrize("window_fn", [
+    seg_mod._polygon_coords_window, val_mod._node_polygons_window,
+], ids=["celery", "api"])
+def test_red_team_window_pad_covers_every_drawn_pixel(window_fn):
+    """Прямо инвариант быстрого пути: всё, что PIL рисует на листе, лежит в окне.
+    Нарушение — пиксель, оставшийся на черновом холсте, протёк бы в соседнюю
+    аннотацию, а «окно пусто → bbox» сработал бы неверно."""
+    rng = random.Random(4040)
+    for _ in range(1500):
+        n = rng.randint(3, 7)
+        cx, cy = rng.uniform(-5, W + 5), rng.uniform(-5, H + 5)
+        r = rng.choice([0.01, 0.3, 0.5, 0.999, 2.5, 17.0])
+        p = []
+        for _ in range(n):
+            p += [cx + rng.uniform(-r, r), cy + rng.uniform(-r, r)]
+        coords = [(p[i], p[i + 1]) for i in range(0, len(p), 2)]
+        img = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(img).polygon(coords, outline=1, fill=1)
+        ys, xs = np.nonzero(np.array(img))
+        if xs.size == 0:
+            continue
+        x0, y0, x1, y1 = window_fn([coords], H, W)
+        assert x0 <= xs.min() and xs.max() < x1 and y0 <= ys.min() and ys.max() < y1, (p, (x0, y0, x1, y1))
