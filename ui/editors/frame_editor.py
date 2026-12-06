@@ -19,6 +19,7 @@ Frame Editor — переиспользуемый QGraphicsView-редактор
   status_callback                    callable(str) для сообщений
 """
 
+import logging
 import sys
 from collections import deque
 from pathlib import Path
@@ -41,6 +42,8 @@ from PySide6.QtGui import (
 
 from ui.editors.polygon_overlay import PolygonVertexOverlay
 from ui.editors.region_undo import DiffPatch, RectPatch, image_view
+
+logger = logging.getLogger(__name__)
 
 
 class BrightPolygonOverlay(PolygonVertexOverlay):
@@ -666,16 +669,27 @@ class FrameRemoverView(QGraphicsView):
             self._status("Нечего отменять.")
             return
         popped = self.undo_stack.pop()
-        if isinstance(popped, QImage):
-            # Полный снимок листа (старый формат записи) — как раньше
-            restored = popped
-        elif popped[0] == "diff":
-            popped[1].restore(self.image)
-            restored = self.image
-        elif popped[0] == "crop":
-            restored = self._uncrop(popped)
-        else:
-            raise ValueError(f"FrameEditor.undo: неизвестная запись {popped[0]!r}")
+        try:
+            if isinstance(popped, QImage):
+                # Полный снимок листа (старый формат записи) — как раньше
+                restored = popped
+            elif popped[0] == "diff":
+                popped[1].restore(self.image)
+                restored = self.image
+            elif popped[0] == "crop":
+                restored = self._uncrop(popped)
+            else:
+                raise ValueError(f"FrameEditor.undo: неизвестная запись {popped[0]!r}")
+        except ValueError as exc:
+            # Кусок не от этого листа (region_undo проверяет до записи):
+            # картинка не тронута, история о другом листе бесполезна
+            logger.error(
+                "FrameEditor: отмена не применена, стек отмены (%d записей) сброшен; "
+                "лист %d×%d: %s", len(self.undo_stack), self.img_w, self.img_h, exc,
+            )
+            self.undo_stack.clear()
+            self._status("Отмена невозможна: лист сменился — история отмены сброшена.")
+            return
         size_changed = (
             restored.width() != self.img_w or restored.height() != self.img_h
         )
@@ -693,6 +707,12 @@ class FrameRemoverView(QGraphicsView):
     def _uncrop(self, entry) -> QImage:
         """Собрать лист до обрезки: текущая картинка в (l, t) + срезанные полосы."""
         _, l, t, full_w, full_h, fmt, strips = entry
+        if (l + self.image.width() > full_w or t + self.image.height() > full_h
+                or self.image.format() != fmt):
+            raise ValueError(
+                f"обрезка снята с листа {full_w}×{full_h} в ({l}, {t}), а текущий "
+                f"лист {self.image.width()}×{self.image.height()} {self.image.format()} "
+                f"в него не помещается")
         full = QImage(full_w, full_h, fmt)
         full.fill(0)
         dst = image_view(full, writable=True)

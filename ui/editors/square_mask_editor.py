@@ -11,6 +11,7 @@ Ctrl+ЛКМ: добавить квадрат, Ctrl+ПКМ: flood-fill удале
 """
 
 import json
+import logging
 import numpy as np
 from collections import deque
 from pathlib import Path
@@ -31,6 +32,8 @@ from ui.editors.mask_prep import (
     gray_f32, darken_gray8, gray8_to_qimage, gray8_to_bgra,
     read_coco, render_bbox_frames,
 )
+
+logger = logging.getLogger(__name__)
 
 # Значение по умолчанию. Держится в связке с растеризацией конвейера
 # (configs/projects/*/thermohydraulics.yaml → junction.square_size, дефолты 15
@@ -559,6 +562,19 @@ class SquareMaskEditor(QGraphicsView):
             return
 
         action = self.undo_stack.pop()
+        try:
+            self._check_undo_entry(action)
+        except ValueError as exc:
+            # Кусок от другого листа: не писать ничего, ни в одну маску
+            logger.error(
+                "SquareMaskEditor: отмена %r не применена, стек отмены (%d записей) "
+                "сброшен; маски %d×%d: %s",
+                action[0], len(self.undo_stack), self.mask1_image.width(),
+                self.mask1_image.height(), exc,
+            )
+            self.undo_stack.clear()
+            self._update_status("Отмена невозможна: лист сменился — история отмены сброшена")
+            return
         if action[0] == "add_square":
             _, cls, rect = action
             self.scene.removeItem(rect)
@@ -604,6 +620,21 @@ class SquareMaskEditor(QGraphicsView):
                 self._draw_blob_highlight(bd)
             self._update_status(f"Undo: {len(blobs_data)} пятен восстановлено")
 
+    def _check_undo_entry(self, action) -> None:
+        """ValueError, если кусок записи снят не с текущих масок. Проверка
+        ДО любой записи — у resize/delete_all кусков два, и частичная
+        отмена (одна маска вернулась, другая нет) хуже отказа."""
+        kind = action[0]
+        if kind in ("flood_fill", "delete_blob"):
+            pairs = [(action[1], action[2])]
+        elif kind in ("resize_squares", "delete_all_blobs"):
+            pairs = [(1, action[1]), (2, action[2])]
+        else:
+            return
+        for cls, saved in pairs:
+            if saved is not None and not isinstance(saved, QImage):
+                saved.check(self.mask1_image if cls == 1 else self.mask2_image)
+
     def _restore_mask(self, cls: int, saved):
         """Вернуть маску класса из записи отмены.
 
@@ -636,32 +667,36 @@ class SquareMaskEditor(QGraphicsView):
             self._update_status("Нечего сохранять")
             return None
 
-        # Merge белые квадраты → mask1
-        for rect in self.squares_white:
-            painter = QPainter(self.mask1_image)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(255, 255, 255, 255)))
-            r = rect.rect()
-            painter.drawRect(int(r.x()), int(r.y()), int(r.width()), int(r.height()))
-            painter.end()
-
-        # Merge красные квадраты → mask2
-        for rect in self.squares_red:
-            painter = QPainter(self.mask2_image)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(255, 255, 255, 255)))
-            r = rect.rect()
-            painter.drawRect(int(r.x()), int(r.y()), int(r.width()), int(r.height()))
-            painter.end()
+        # Квадраты-кисти — в КОПИИ масок: сохранение маски редактора не
+        # меняет (red-team п. 49). Раньше впёк шёл на месте мимо стека отмены,
+        # и отмена после сохранения (ручного или автосейва) оставляла квадрат
+        # в маске. Файл — тот же: те же квадраты поверх тех же масок.
+        out1 = self._with_squares(self.mask1_image, self.squares_white)
+        out2 = self._with_squares(self.mask2_image, self.squares_red)
 
         # Save binary masks
         p1 = mask1_path or "junction_mask_validated.png"
         p2 = mask2_path or "bridge_mask_validated.png"
-        _save_binary_mask_fast(self.mask1_image, p1)
-        _save_binary_mask_fast(self.mask2_image, p2)
+        _save_binary_mask_fast(out1, p1)
+        _save_binary_mask_fast(out2, p2)
 
         self._update_status(f"Сохранено: {Path(p1).name}, {Path(p2).name}")
         return (p1, p2)
+
+    @staticmethod
+    def _with_squares(mask: QImage, squares) -> QImage:
+        """Маска с квадратами-кистями поверх; без квадратов — сама маска."""
+        if not squares:
+            return mask
+        out = mask.copy()
+        for rect in squares:
+            painter = QPainter(out)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(255, 255, 255, 255)))
+            r = rect.rect()
+            painter.drawRect(int(r.x()), int(r.y()), int(r.width()), int(r.height()))
+            painter.end()
+        return out
 
     # ==================== EVENTS ====================
 
