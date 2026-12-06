@@ -2,6 +2,7 @@
 Diagrams API - CRUD операции с диаграммами.
 """
 
+import asyncio
 from uuid import UUID
 from pathlib import Path
 from typing import Optional
@@ -45,6 +46,60 @@ def sanitize_filename(filename: str) -> str:
     # Убрать множественные точки (защита от ..)
     filename = re.sub(r'\.{2,}', '.', filename)
     return filename.strip() or "unnamed"
+
+
+class _UploadDecodeError(Exception):
+    """Файл не разобран: текст — готовое сообщение клиенту, причина — в __cause__."""
+
+
+def _to_canonical_png(data: bytes, is_pdf: bool, page: int):
+    """Байты загрузки → (PNG канонического original/image.png, (ширина, высота)).
+
+    Синхронная и тяжёлая — звать через `asyncio.to_thread`. Общая для
+    `upload` и `reupload_original` (п. 54): оба пишут один и тот же
+    `original/image.png`.
+
+    PDF → выбранная страница в PNG @300 DPI (модели обучались на 300 DPI
+    сканах). Любое изображение нормализуется в PNG, чтобы этап рамки и все
+    downstream-этапы работали с одним именем файла (раньше JPG/TIFF
+    сохранялись как image.jpg и часть читателей их не находила).
+    """
+    if is_pdf:
+        from app.services.pdf_render import render_pdf_page_to_png
+        try:
+            png_bytes, dimensions, _n_pages = render_pdf_page_to_png(
+                data,
+                page=page,
+                dpi=settings.PDF_RENDER_DPI,
+                max_side=settings.PDF_MAX_SIDE,
+            )
+        except ValueError as exc:
+            raise _UploadDecodeError(f"PDF render failed: {exc}") from exc
+        return png_bytes, dimensions
+
+    import io as _io
+    from PIL import Image as _Image
+    try:
+        im = _Image.open(_io.BytesIO(data))
+        dimensions = im.size
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        buf = _io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue(), dimensions
+    except Exception as exc:  # noqa: BLE001 — любой сбой декодера = «не картинка», уходит клиенту 400
+        raise _UploadDecodeError(f"Invalid image: {exc}") from exc
+
+
+def _require_pdf_renderer() -> None:
+    """PyMuPDF ставится не везде: без него PDF — 500 с понятным текстом, а не падение API."""
+    try:
+        from app.services.pdf_render import render_pdf_page_to_png  # noqa: F401
+    except ImportError:
+        raise HTTPException(
+            status_code=500,
+            detail="PDF upload requires PyMuPDF on the server (pip install PyMuPDF).",
+        )
 
 
 @router.post("/upload", response_model=DiagramUploadResponse)
@@ -148,48 +203,22 @@ async def upload_diagram(
     if is_pdf:
         # Ленивый импорт: отсутствие PyMuPDF не должно ронять весь API на старте —
         # ошибка проявится только при загрузке PDF.
-        try:
-            from app.services.pdf_render import render_pdf_page_to_png
-        except ImportError:
-            raise HTTPException(
-                status_code=500,
-                detail="PDF upload requires PyMuPDF on the server (pip install PyMuPDF).",
-            )
+        _require_pdf_renderer()
 
     try:
         with obs.step("compute", logger):
-            if is_pdf:
-                pdf_bytes = await file.read()
-                try:
-                    png_bytes, dimensions, _n_pages = render_pdf_page_to_png(
-                        pdf_bytes,
-                        page=page,
-                        dpi=settings.PDF_RENDER_DPI,
-                        max_side=settings.PDF_MAX_SIDE,
-                    )
-                except ValueError as exc:
-                    raise InvalidUploadError(
-                        f"PDF render failed: {exc}", stage="upload", diagram_uid=str(diagram.uid),
-                    ) from exc
-            else:
-                # Нормализуем любое изображение в канонический original/image.png,
-                # чтобы этап рамки и все downstream-этапы работали с одним именем файла
-                # (раньше JPG/TIFF сохранялись как image.jpg и часть читателей их не находила).
-                import io as _io
-                from PIL import Image as _Image
-                img_bytes = await file.read()
-                try:
-                    im = _Image.open(_io.BytesIO(img_bytes))
-                    dimensions = im.size
-                    if im.mode not in ("RGB", "L"):
-                        im = im.convert("RGB")
-                    buf = _io.BytesIO()
-                    im.save(buf, format="PNG")
-                    png_bytes = buf.getvalue()
-                except Exception as exc:
-                    raise InvalidUploadError(
-                        f"Invalid image: {exc}", stage="upload", diagram_uid=str(diagram.uid),
-                    ) from exc
+            raw_bytes = await file.read()
+            pdf_bytes = raw_bytes if is_pdf else None
+            try:
+                # Декод и PNG-кодирование (A0 ~9 с), рендер PDF — вне цикла
+                # событий: иначе стоит весь API (п. 41 плана работ).
+                png_bytes, dimensions = await asyncio.to_thread(
+                    _to_canonical_png, raw_bytes, is_pdf, page,
+                )
+            except _UploadDecodeError as exc:
+                raise InvalidUploadError(
+                    str(exc), stage="upload", diagram_uid=str(diagram.uid),
+                ) from exc.__cause__
 
         with obs.step("persist_artifacts", logger):
             if is_pdf:
@@ -510,9 +539,17 @@ async def retry_operation(
 async def reupload_original(
         uid: UUID,
         file: UploadFile = File(...),
+        page: int = Form(1, description="Страница PDF (1-based); игнорируется для изображений"),
         db: AsyncSession = Depends(get_async_db),
 ):
-    """Перезагрузить оригинальное изображение."""
+    """Перезагрузить оригинальное изображение.
+
+    Пишет то же, что `upload` (п. 54 плана работ): канонический
+    `original/image.png` (PDF — отрендеренная страница, исходник рядом
+    `source.pdf`), размеры и строку артефакта ORIGINAL_IMAGE. Раньше файл
+    ложился как `image{ext}` без нормализации: JPEG/TIFF/PDF уходили мимо
+    `image.png`, и все этапы молча продолжали читать прежний лист.
+    """
     result = await db.execute(select(Diagram).where(Diagram.uid == uid))
     diagram = result.scalar_one_or_none()
 
@@ -541,12 +578,51 @@ async def reupload_original(
             )
     await file.seek(0)
 
-    # Сохраняем файл
+    if is_pdf:
+        _require_pdf_renderer()
+
+    raw_bytes = await file.read()
+    try:
+        png_bytes, dimensions = await asyncio.to_thread(_to_canonical_png, raw_bytes, is_pdf, page)
+    except _UploadDecodeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc.__cause__
+
     storage = StorageService()
-    file_path, file_size, dimensions = await storage.save_upload(diagram.uid, file, "original")
+    file_path, file_size = await storage.save_file(diagram.uid, "original", "image.png", png_bytes)
+    source_pdf = storage.get_stage_path(diagram.uid, "original") / "source.pdf"
+    if is_pdf:
+        await storage.save_file(diagram.uid, "original", "source.pdf", raw_bytes)
+    else:
+        # Исходник прежней PDF-загрузки к новому листу не относится — как у
+        # `upload` картинкой, `source.pdf` не остаётся.
+        try:
+            await asyncio.to_thread(source_pdf.unlink)
+            logger.info("reupload %s: снят устаревший original/source.pdf", diagram.uid)
+        except FileNotFoundError:
+            pass
 
     diagram.image_width = dimensions[0] if dimensions else None
     diagram.image_height = dimensions[1] if dimensions else None
+
+    orig_result = await db.execute(
+        select(Artifact).where(
+            Artifact.diagram_uid == diagram.uid,
+            Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+        )
+    )
+    orig_art = orig_result.scalar_one_or_none()
+    if orig_art:
+        orig_art.file_path = file_path
+        orig_art.file_size = file_size
+        orig_art.mime_type = "image/png"
+    else:
+        db.add(Artifact(
+            diagram_uid=diagram.uid,
+            artifact_type=ArtifactType.ORIGINAL_IMAGE,
+            file_path=file_path,
+            file_size=file_size,
+            mime_type="image/png",
+        ))
 
     # Сбрасываем статус на UPLOADED
     diagram.status = DiagramStatus.UPLOADED

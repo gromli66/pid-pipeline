@@ -2,6 +2,7 @@
 Storage Service - работа с файловым хранилищем.
 """
 
+import asyncio
 import os
 import shutil
 import aiofiles
@@ -144,7 +145,8 @@ class StorageService:
         """Удалить папку диаграммы со всеми файлами."""
         diagram_path = self.get_diagram_path(uid)
         if diagram_path.exists():
-            shutil.rmtree(diagram_path)
+            # Папка листа — до гигабайт: удаление вне цикла событий (п. 41).
+            await asyncio.to_thread(shutil.rmtree, diagram_path)
     
     async def list_files(self, uid: UUID, stage: str) -> list:
         """Получить список файлов в папке этапа."""

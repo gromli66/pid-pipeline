@@ -424,14 +424,16 @@ async def rollback_diagram(
     # Откат за этап рамки: вернуть сырое изображение в канонический image.png из
     # бэкапа image_raw.png (при очистке мы перезаписали image.png очищенным).
     if ArtifactType.ORIGINAL_CLEANED in art_types:
-        import shutil
+        import os
         from app.services.storage import StorageService
         orig = StorageService().base_path / str(uid) / "original"
         raw = orig / "image_raw.png"
         canon = orig / "image.png"
         if raw.exists():
-            shutil.copy2(str(raw), str(canon))
-            raw.unlink()
+            # Переименование вместо copy2+unlink (п. 41): мгновенно и атомарно —
+            # без копии сотен МБ в цикле событий и без окна, где image.png
+            # недописан. Байты и mtime — те же, что дал бы copy2.
+            os.replace(raw, canon)
 
     # Откат проходит мимо точек запуска раскладки: вернуться можно на бусину
     # привязки, а она ПОСЛЕ контуров, и `complete_contour_validation` второй
