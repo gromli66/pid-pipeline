@@ -157,8 +157,10 @@ def test_pipe_bake_patch_is_small(qapp, tmp_path):
     _polyline(ed, [(100, 100), (1100, 820)], width=5)  # длинная диагональ
     ed._erase_at(QPointF(1150, 50))
     ed._stop_erasing()
-    used = sum(_entry_bytes(e[1]) for e in ed.undo_stack if e[0] != "polyline")
-    assert used < 0.6 * SHEET, f"впёк+мазок {used} Б при листе {SHEET} Б"
+    bake = [e for e in ed.undo_stack if e[0] == "bake"]
+    assert len(bake) == 1
+    used = _entry_bytes(bake[0][1])
+    assert used < 0.25 * SHEET, f"впёк {used} Б при листе {SHEET} Б"
 
 
 def test_frame_undo_after_save(qapp, tmp_path):

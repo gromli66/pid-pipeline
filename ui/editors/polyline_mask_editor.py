@@ -15,6 +15,7 @@ Escape: отменить текущую полилинию.
 """
 
 import json
+import logging
 import numpy as np
 from collections import deque
 from pathlib import Path
@@ -32,8 +33,12 @@ from PySide6.QtCore import Qt, QRectF, QPointF
 
 from ui.editors.region_undo import RectPatch, TilePatch
 
+logger = logging.getLogger(__name__)
+
 MAX_UNDO_STEPS = 50
 MASK_TILE_SIZE = 512
+#: Плитка куска отмены для впёка полилиний (64×64×4 = 16 КБ)
+BAKE_TILE = 64
 
 
 class PolylineTool(Enum):
@@ -680,9 +685,42 @@ class PolylineMaskEditor(QGraphicsView):
                 max(_ep_rect[2], r[2]), max(_ep_rect[3], r[3]),
             )
 
-        painter = QPainter(self.mask_image)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Впёк меняет маску — значит, идёт через стек (red-team п. 49): кусок
+        # под линиями (коридор плиток) + сами линии. Без записи отмена
+        # ластика кусками вырезала бы впечённые линии плитками ластика.
+        # Плитка мельче, чем у мазка: линия тонкая и длинная, коридор
+        # плиток 256 на диагонали листа занимал бы его заметную долю.
+        patch = TilePatch(tile=BAKE_TILE)
+        for item in self.polylines:
+            path = item.path()
+            pad = item.pen().width() / 2.0 + 3
+            pts = [path.elementAt(i) for i in range(path.elementCount())]
+            for a, b in zip(pts, pts[1:] or pts):
+                patch.grab_segment(self.mask_image, a.x, a.y, b.x, b.y, pad)
 
+        self._paint_polylines(self.mask_image)
+
+        baked = list(self.polylines)
+        for item in baked:
+            self.scene.removeItem(item)
+        self.polylines.clear()
+
+        # Записи полилиний уходят из стека — их заменяет одна запись впёка
+        self.undo_stack = deque(
+            [a for a in self.undo_stack if a[0] != "polyline"],
+            maxlen=MAX_UNDO_STEPS,
+        )
+        self.undo_stack.append(("bake", patch, baked))
+
+        self.update_mask_display()
+        if _ep_rect is not None:
+            self._ep_refresh(_ep_rect)
+        self._update_status(f"{count} полилиний объединены с маской")
+
+    def _paint_polylines(self, target: QImage) -> None:
+        """Нарисовать полилинии белым в ``target`` (впёк и сохранение)."""
+        painter = QPainter(target)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         for item in self.polylines:
             pen = QPen(QColor(255, 255, 255, 255), item.pen().width())
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -690,23 +728,7 @@ class PolylineMaskEditor(QGraphicsView):
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(item.path())
-
         painter.end()
-
-        for item in self.polylines:
-            self.scene.removeItem(item)
-        self.polylines.clear()
-
-        # Remove polyline undo entries
-        self.undo_stack = deque(
-            [a for a in self.undo_stack if a[0] != "polyline"],
-            maxlen=MAX_UNDO_STEPS,
-        )
-
-        self.update_mask_display()
-        if _ep_rect is not None:
-            self._ep_refresh(_ep_rect)
-        self._update_status(f"{count} полилиний объединены с маской")
 
     def _erase_at(self, pos: QPointF):
         x, y = int(pos.x()), int(pos.y())
@@ -976,6 +998,11 @@ class PolylineMaskEditor(QGraphicsView):
             self._update_status("Нечего отменять")
             return
 
+        if self._erasing:
+            # Ctrl+Z с зажатой кнопкой: мазок заканчивается здесь, его
+            # продолжение — новое действие со своей записью (red-team п. 49)
+            self._stop_erasing()
+
         action = self.undo_stack.pop()
 
         if action[0] == "polyline":
@@ -992,13 +1019,23 @@ class PolylineMaskEditor(QGraphicsView):
             self._update_status("Undo: ластик отменён")
 
         elif action[0] == "erase_patch":
-            patch = action[1]
-            bbox = patch.bbox() if patch is not None else None
-            if bbox is not None:
-                patch.restore(self.mask_image)
-                x1, y1, x2, y2 = bbox
-                self._update_mask_rect(x1, y1, x2 - 1, y2 - 1)
+            if not self._restore_patch(action[1]):
+                return
             self._update_status("Undo: ластик отменён")
+
+        elif action[0] == "bake":
+            # Маска — как до впёка, линии — снова отдельными объектами со
+            # своими записями; и сразу отмена последней линии, чтобы Ctrl+Z
+            # был виден (сам по себе возврат линий результата не меняет).
+            _, patch, baked = action
+            if not self._restore_patch(patch):
+                return
+            for item in baked:
+                self.scene.addItem(item)
+                self.polylines.append(item)
+                self.undo_stack.append(("polyline", item))
+            self.undo()
+            return
 
         elif action[0] == "add_node":
             annotation = action[1]
@@ -1025,6 +1062,29 @@ class PolylineMaskEditor(QGraphicsView):
                 )
             self._ep_refresh()
 
+    def _restore_patch(self, patch) -> bool:
+        """Записать кусок отмены в маску. False — кусок от другого листа:
+        маска не тронута, стек сброшен (его записи о том же листе)."""
+        if patch is None:
+            return True
+        try:
+            patch.restore(self.mask_image)
+        except ValueError as exc:
+            logger.error(
+                "PolylineMaskEditor: отмена не применена, стек отмены (%d записей) "
+                "сброшен; маска %d×%d: %s",
+                len(self.undo_stack), self.mask_image.width(),
+                self.mask_image.height(), exc,
+            )
+            self.undo_stack.clear()
+            self._update_status("Отмена невозможна: лист сменился — история отмены сброшена")
+            return False
+        bbox = patch.bbox()
+        if bbox is not None:
+            x1, y1, x2, y2 = bbox
+            self._update_mask_rect(x1, y1, x2 - 1, y2 - 1)
+        return True
+
     # ==================== SAVE ====================
 
     def save_mask(self, output_path: str = "") -> str | None:
@@ -1038,22 +1098,17 @@ class PolylineMaskEditor(QGraphicsView):
             self._update_status("Нечего сохранять")
             return None
 
-        # Merge polylines into mask
-        painter = QPainter(self.mask_image)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        for item in self.polylines:
-            pen = QPen(QColor(255, 255, 255), item.pen().width())
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(item.path())
-
-        painter.end()
+        # Полилинии — в КОПИЮ маски: сохранение маску редактора не меняет
+        # (red-team п. 49). Раньше впёк шёл на месте мимо стека отмены, и
+        # отмена после сохранения (ручного или автосейва) оставляла линию
+        # в маске. Файл — тот же: те же линии тем же пером поверх той же маски.
+        out = self.mask_image
+        if self.polylines:
+            out = self.mask_image.copy()
+            self._paint_polylines(out)
 
         path = output_path or "pipe_mask_validated.png"
-        _save_binary_mask_fast(self.mask_image, path)
+        _save_binary_mask_fast(out, path)
 
         self._update_status(f"Сохранено: {Path(path).name}")
         return path

@@ -18,6 +18,16 @@ QImage (формат и размер обязаны совпадать — от�
 
 Оси: снаружи — прямоугольники ``(x1, y1, x2, y2)`` (полуинтервалы),
 внутри — numpy ``[y, x]``.
+
+Каждый кусок помнит геометрию листа, с которого снят (ширина, высота, байт
+на пиксель), и ``restore`` в лист другой геометрии отказывает ValueError ДО
+записи (red-team п. 49): иначе кусок старого листа молча лёг бы в новый, а
+у TilePatch/DiffPatch — частично. Полная копия листа такой ошибки не знала:
+она заменяла картинку целиком.
+
+Инвариант, на котором держится отмена кусками: всё, что меняет картинку,
+идёт через стек отмены. Изменение мимо стека (сохранение «на месте», впёк
+полилиний без записи) кусок не затрёт — это обязанность редакторов.
 """
 
 from __future__ import annotations
@@ -56,6 +66,20 @@ def image_view(img: QImage, writable: bool) -> np.ndarray:
     return flat[:, : w * bpp].reshape(h, w, bpp)
 
 
+def _geometry(img: QImage) -> tuple[int, int, int]:
+    return img.width(), img.height(), _bytes_per_pixel(img)
+
+
+def _check_geometry(src: tuple[int, int, int], img: QImage, what: str) -> None:
+    dst = (img.width(), img.height(), img.depth() // 8 if img.depth() % 8 == 0 else -1)
+    if dst != src:
+        raise ValueError(
+            f"region_undo: {what} снят с листа {src[0]}×{src[1]} ({src[2]} Б/px), "
+            f"а пишется в {dst[0]}×{dst[1]} ({dst[2]} Б/px) — лист сменили мимо "
+            f"стека отмены, запись не применена"
+        )
+
+
 def _clamp_rect(img: QImage, x1: int, y1: int, x2: int, y2: int):
     w, h = img.width(), img.height()
     x1, x2 = max(0, min(int(x1), w)), max(0, min(int(x2), w))
@@ -68,10 +92,13 @@ def _clamp_rect(img: QImage, x1: int, y1: int, x2: int, y2: int):
 class RectPatch:
     """Старые байты прямоугольника ``[y1:y2, x1:x2]``."""
 
-    __slots__ = ("x", "y", "data")
+    __slots__ = ("x", "y", "data", "src")
 
-    def __init__(self, x: int, y: int, data: np.ndarray):
+    def __init__(self, x: int, y: int, data: np.ndarray,
+                 src: tuple[int, int, int] | None = None):
         self.x, self.y, self.data = x, y, data
+        #: (ширина, высота, Б/px) листа, с которого снят кусок
+        self.src = src
 
     @classmethod
     def grab(cls, img: QImage, x1: int, y1: int, x2: int, y2: int) -> "RectPatch | None":
@@ -79,13 +106,29 @@ class RectPatch:
         if r is None:
             return None
         x1, y1, x2, y2 = r
-        return cls(x1, y1, image_view(img, writable=False)[y1:y2, x1:x2].copy())
+        return cls(x1, y1, image_view(img, writable=False)[y1:y2, x1:x2].copy(),
+                   _geometry(img))
 
     def bbox(self) -> tuple[int, int, int, int]:
         h, w = self.data.shape[:2]
         return self.x, self.y, self.x + w, self.y + h
 
+    def check(self, img: QImage) -> None:
+        """ValueError, если ``img`` — не тот лист, с которого снят кусок."""
+        if self.src is not None:
+            _check_geometry(self.src, img, "RectPatch")
+            return
+        h, w = self.data.shape[:2]
+        bpp = self.data.shape[2]
+        if (self.x + w > img.width() or self.y + h > img.height()
+                or img.depth() != bpp * 8):
+            raise ValueError(
+                f"region_undo: RectPatch {w}×{h} в ({self.x}, {self.y}), {bpp} Б/px "
+                f"не помещается в лист {img.width()}×{img.height()} "
+                f"({img.depth()} бит) — запись не применена")
+
     def restore(self, img: QImage) -> None:
+        self.check(img)
         h, w = self.data.shape[:2]
         image_view(img, writable=True)[self.y:self.y + h, self.x:self.x + w] = self.data
 
@@ -97,14 +140,19 @@ class RectPatch:
 class TilePatch:
     """Набор плиток, снятых до первого касания (мазок ластика)."""
 
-    __slots__ = ("tile", "tiles")
+    __slots__ = ("tile", "tiles", "src")
 
     def __init__(self, tile: int = STROKE_TILE):
         self.tile = int(tile)
         self.tiles: dict[tuple[int, int], RectPatch] = {}
+        self.src: tuple[int, int, int] | None = None
 
     def grab(self, img: QImage, x1: int, y1: int, x2: int, y2: int) -> None:
         """Снять ещё не снятые плитки, пересекающие ``[x1, x2) × [y1, y2)``."""
+        if self.src is None:
+            self.src = _geometry(img)
+        else:
+            _check_geometry(self.src, img, "TilePatch.grab")
         r = _clamp_rect(img, x1, y1, x2, y2)
         if r is None:
             return
@@ -118,6 +166,25 @@ class TilePatch:
                 if p is not None:
                     self.tiles[(row, col)] = p
 
+    def grab_segment(self, img: QImage, x0: float, y0: float,
+                     x1: float, y1: float, pad: float) -> None:
+        """Снять плитки коридора шириной ``2*pad`` вокруг отрезка.
+
+        Отрезок проходится с шагом в полплитки; точка отрезка не дальше
+        полшага от отсчёта, поэтому коробка ``отсчёт ± (pad + шаг/2)``
+        накрывает круг радиуса ``pad`` вокруг любой его точки. Длинная
+        диагональ даёт коридор плиток, а не bbox во весь лист.
+        """
+        step = max(1.0, self.tile / 2.0)
+        length = float(np.hypot(x1 - x0, y1 - y0))
+        n = int(np.ceil(length / step))
+        r = pad + step / 2.0 + 1.0
+        for i in range(n + 1):
+            f = i / n if n else 0.0
+            cx, cy = x0 + (x1 - x0) * f, y0 + (y1 - y0) * f
+            self.grab(img, int(np.floor(cx - r)), int(np.floor(cy - r)),
+                      int(np.ceil(cx + r)) + 1, int(np.ceil(cy + r)) + 1)
+
     def bbox(self) -> tuple[int, int, int, int] | None:
         if not self.tiles:
             return None
@@ -125,7 +192,15 @@ class TilePatch:
         return (min(b[0] for b in boxes), min(b[1] for b in boxes),
                 max(b[2] for b in boxes), max(b[3] for b in boxes))
 
+    def check(self, img: QImage) -> None:
+        """ValueError, если ``img`` — не тот лист (проверка ДО любой записи)."""
+        if self.src is not None:
+            _check_geometry(self.src, img, "TilePatch")
+        for p in self.tiles.values():
+            p.check(img)
+
     def restore(self, img: QImage) -> None:
+        self.check(img)
         for p in self.tiles.values():
             p.restore(img)
 
@@ -137,11 +212,13 @@ class TilePatch:
 class DiffPatch:
     """Старые пиксели в точках, где ``old`` и ``new`` различаются."""
 
-    __slots__ = ("bands",)
+    __slots__ = ("bands", "src")
 
-    def __init__(self, bands: list):
+    def __init__(self, bands: list, src: tuple[int, int, int] | None = None):
         # [(y, x, h, w, packed_mask, old_pixels)]
         self.bands = bands
+        #: (ширина, высота, Б/px) листа, с которого снят кусок
+        self.src = src
 
     @classmethod
     def capture(cls, old_img: QImage, new) -> "DiffPatch":
@@ -168,7 +245,7 @@ class DiffPatch:
                 np.packbits(sub),
                 o[r0:r1, c0:c1][sub].copy(),
             ))
-        return cls(bands)
+        return cls(bands, _geometry(old_img))
 
     def bbox(self) -> tuple[int, int, int, int] | None:
         if not self.bands:
@@ -176,7 +253,13 @@ class DiffPatch:
         return (min(b[1] for b in self.bands), min(b[0] for b in self.bands),
                 max(b[1] + b[3] for b in self.bands), max(b[0] + b[2] for b in self.bands))
 
+    def check(self, img: QImage) -> None:
+        """ValueError, если ``img`` — не тот лист, с которого снят кусок."""
+        if self.src is not None:
+            _check_geometry(self.src, img, "DiffPatch")
+
     def restore(self, img: QImage) -> None:
+        self.check(img)
         view = image_view(img, writable=True)
         for y, x, h, w, packed, old in self.bands:
             sub = np.unpackbits(packed, count=h * w).reshape(h, w).astype(bool)
