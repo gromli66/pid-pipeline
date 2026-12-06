@@ -29,10 +29,18 @@ import pytest
 np = pytest.importorskip("numpy")
 torch = pytest.importorskip("torch")
 pytest.importorskip("sahi")
-ultralytics = pytest.importorskip("ultralytics")
 Image = pytest.importorskip("PIL.Image")
-
-from sahi.models.ultralytics import UltralyticsDetectionModel  # noqa: E402
+# Импорт ultralytics подменяет PIL.Image.open на весь процесс (HEIC через pi-heif:
+# не-картинка → попытка доставить pi-heif → ModuleNotFoundError вместо
+# UnidentifiedImageError). Детекции подмена не нужна, а тестам, которые идут
+# в том же процессе позже (storage/validation: «не картинка → размеры None»),
+# она ломает исход. Возвращаем PIL как был (стык sw-p46 ↔ sw-p43/sw-api).
+_pil_open = Image.open
+try:
+    ultralytics = pytest.importorskip("ultralytics")
+    from sahi.models.ultralytics import UltralyticsDetectionModel  # noqa: E402
+finally:
+    Image.open = _pil_open
 
 _TILES = (96, 128, 160)
 
