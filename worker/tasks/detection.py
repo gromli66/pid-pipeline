@@ -256,8 +256,18 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
 
         # ===== 6. POSTPROCESS: per-class confidence + разрешение перекрытий =====
         with obs.step("postprocess", logger):
-            from modules.yolo_detector.detector import apply_per_class_confidence
+            from modules.yolo_detector.detector import (
+                apply_per_class_confidence,
+                unknown_class_keys,
+            )
 
+            bad_keys = unknown_class_keys(model_cfg.per_class_confidence or {})
+            if bad_keys:
+                logger.warning(
+                    "detection: per_class_confidence unknown class keys=%s "
+                    "project=%s model=%s (порог не сработает)",
+                    bad_keys, project_code, model_id,
+                )
             # Ключ порога — имя класса; имя после переиндексации верное (п. 2 плана)
             before = len(detections)
             detections = apply_per_class_confidence(

@@ -424,6 +424,16 @@ def apply_per_class_confidence(
     return detections
 
 
+def unknown_class_keys(per_class_confidence: Dict[str, float]) -> List[str]:
+    """Ключи поклассового порога, которых нет среди имён классов модели.
+
+    Такой ключ молча не срабатывает (опечатка, имя из сырой нумерации или
+    из перевода CVAT) — воркер пишет предупреждение, выход не меняется.
+    """
+    known = set(CLASS_NAMES.values())
+    return sorted(k for k in per_class_confidence if k not in known)
+
+
 def resolve_overlaps(
     detections: List[Dict],
     mutual_overlap_threshold: float = 0.7,

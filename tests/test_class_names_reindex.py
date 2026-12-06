@@ -139,3 +139,30 @@ def test_yolo_predicted_does_not_depend_on_name():
     assert [ln.split()[0] for ln in detections_to_yolo(fixed).splitlines()] == [
         str(REVERSE_REINDEX.get(i, i)) for i in range(39)
     ]
+
+
+def test_unknown_class_keys_flags_typos_and_raw_names():
+    """Red-team п. 2: ключ порога вне имён модели молча не срабатывает —
+    теперь он виден (воркер пишет предупреждение)."""
+    from modules.yolo_detector.detector import unknown_class_keys
+
+    assert unknown_class_keys({}) == []
+    assert unknown_class_keys({n: 0.5 for n in CLASS_NAMES.values()}) == []
+    assert unknown_class_keys(
+        {"unknow": 0.5, "unknown": 0.5, "class_40": 0.5, "Стрелка": 0.5}
+    ) == sorted(["unknown", "class_40", "Стрелка"])
+
+
+def test_project_per_class_confidence_keys_known():
+    """Страж: ключи per_class_confidence всех проектов — имена классов модели."""
+    import yaml
+    from pathlib import Path
+    from modules.yolo_detector.detector import unknown_class_keys
+
+    root = Path(__file__).resolve().parents[1] / "configs" / "projects"
+    for cfg in root.glob("*/*.yaml"):
+        data = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+        models = ((data.get("detection") or {}).get("models") or {})
+        for key, m in models.items():
+            pcc = (m or {}).get("per_class_confidence") or {}
+            assert unknown_class_keys(pcc) == [], (cfg.name, key)
