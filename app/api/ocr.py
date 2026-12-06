@@ -13,7 +13,6 @@ Endpoints:
 import asyncio
 import json
 import logging
-import os
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Body
@@ -24,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.build_gate import require_graph_ready
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
+from app.services import graph_store
 from app.services.storage import StorageService
 from modules.graph.core import text_binding
 
@@ -635,9 +635,6 @@ async def apply_ocr_binding(
         bindings = binding_raw
     else:
         bindings = []
-    graph_text = await asyncio.to_thread(graph_path.read_text, "utf-8")
-    graph = json.loads(graph_text)
-
     # Обновить node labels
     binding_map = {}
     for b in bindings:
@@ -646,29 +643,29 @@ async def apply_ocr_binding(
         if node_id and text:
             binding_map[str(node_id)] = text
 
-    updated = 0
-    for node in graph.get("nodes", []):
-        nid = str(node.get("id", ""))
-        if nid in binding_map:
-            node["kks_full"] = binding_map[nid]
-            updated += 1
+    # ⛔ Запись — через одну точку `graph_store` (ревизия + файловый замок,
+    # починка ревью п. 23): чтение, правка и запись — под одним замком, так
+    # что слияние OCR или сохранение вкладки между ними не теряется, а
+    # ревизия растёт. Атомарность (черновик с PID + `os.replace`, рабочий и
+    # на Windows) — там же.
+    counts = {"updated": 0, "base": 0}
 
-    # Сохранить обновлённый граф (atomic write)
-    #
-    # ⛔ `replace`, а не `rename`: у `Path.rename` на Windows нет перезаписи —
-    # `os.rename` на существующий файл поднимает `FileExistsError`, а граф на
-    # этом пути существует ВСЕГДА (без него выше 404). То есть на Windows
-    # эндпоинт не работал вовсе. `Path.replace` == `os.replace`: атомарен на
-    # POSIX и перезаписывает на Windows.
-    # ⚠ Суффикс PID обязателен (правило записано у третьего писателя,
-    # `worker/tasks/graph.py`): общий tmp просто перенёс бы гонку на шаг
-    # раньше — второй писатель обрезал бы черновик первого, и `replace`
-    # положил бы поверх цели уже испорченный файл. Обстановка для гонки есть:
-    # `acks_late` и `worker_concurrency=2` (`worker/celery_app.py`).
-    tmp_path = graph_path.with_suffix(f".{os.getpid()}.tmp")
-    graph_json = json.dumps(graph, ensure_ascii=False, indent=2)
-    await asyncio.to_thread(tmp_path.write_text, graph_json, "utf-8")
-    await asyncio.to_thread(tmp_path.replace, graph_path)
+    def _apply(graph: dict) -> bool:
+        counts["base"] = graph_store.revision_of(graph)
+        for node in graph.get("nodes", []):
+            nid = str(node.get("id", ""))
+            if nid in binding_map:
+                node["kks_full"] = binding_map[nid]
+                counts["updated"] += 1
+        return True
+
+    try:
+        revision = await asyncio.to_thread(
+            graph_store.update_graph, graph_path, _apply)
+    except graph_store.GraphLockTimeout as exc:
+        raise HTTPException(status_code=503, detail=(
+            f"Граф сейчас записывает другой процесс, повторите: {exc}"))
+    updated = counts["updated"]
 
     # Перевести статус → OCR_BOUND (диаграмма уже прочитана гейтом выше)
     if diagram.status in (
@@ -683,6 +680,11 @@ async def apply_ocr_binding(
         "status": "applied",
         "updated_nodes": updated,
         "total_bindings": len(binding_map),
+        # Ревизия графа после записи и та, поверх которой писали: вкладка,
+        # чья ревизия равна `base_revision`, может принять новую без
+        # перечитывания — между её сохранением и apply граф никто не трогал.
+        "revision": revision,
+        "base_revision": counts["base"],
         "uid": str(uid),
     }
 

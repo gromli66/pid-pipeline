@@ -1,0 +1,224 @@
+"""graph_store.py — ЕДИНСТВЕННАЯ точка записи `graph_validated.json`.
+
+Зачем (починка ревью п. 23, 07.12). Граф пишут трое: вкладки через
+`POST /validation/{uid}/graph/save` (вкладка «Привязка подписей» льёт его
+ЦЕЛИКОМ, в том числе автосохранением), `POST /ocr/{uid}/binding/apply` и
+слияние OCR в конце воркерного таска. Без ревизии и замка выигрывал
+последний: вкладка, открытая с прогоном OCR №1, молча затирала прогон №2,
+влитый воркером, пока она была открыта.
+
+Правила:
+
+* **Ревизия** — целое число в самом графе (`graph["graph_revision"]`).
+  Лежит в том же файле, что и содержимое, поэтому клиент получает её вместе
+  с графом одним скачиванием — без второго запроса и без гонки «скачал
+  граф, потом спросил ревизию». Файл без поля — ревизия 0 (всё, что записано
+  до точки). Каждая запись через точку поднимает ревизию на 1.
+* **Условная запись** (`base_revision`, у HTTP — заголовок `If-Match`):
+  ревизия на диске не равна базовой -> `RevisionConflict` (у HTTP — 409),
+  файл не трогается. Без базовой ревизии запись безусловная — так пишут
+  клиенты, которые ещё не передают ревизию (см. отчёт); замок и подъём
+  ревизии действуют и для них.
+* **Замок** — файловый (`<граф>.lock`, `flock` / `msvcrt.locking`): API и
+  воркер — разные процессы (и контейнеры на одном томе), `asyncio.Lock`
+  их не разводит. Под замком — весь цикл «прочитать — сверить — записать».
+* **Атомарность** — черновик с PID и id потока + `os.replace`.
+
+Модуль синхронный (воркер зовёт напрямую, API — через `asyncio.to_thread`).
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Optional, Union
+
+# Чтение ревизии — общее с клиентом (вкладка шлёт её в `If-Match`).
+from modules.graph.core.graph_revision import REVISION_KEY, revision_of  # noqa: F401
+
+logger = logging.getLogger(__name__)
+
+PathLike = Union[str, Path]
+
+
+#: Сколько ждать замок. Запись графа — доли секунды; дольше держит только
+#: зависший процесс, и тогда честный отказ лучше вечного ожидания.
+LOCK_TIMEOUT_S = 30.0
+_LOCK_POLL_S = 0.05
+
+
+class RevisionConflict(RuntimeError):
+    """Граф на диске изменился после того, как писатель его прочитал."""
+
+    def __init__(self, current: int, expected: int):
+        self.current = current
+        self.expected = expected
+        super().__init__(
+            f"ревизия графа на сервере {current}, запись основана на {expected}")
+
+
+class GraphLockTimeout(RuntimeError):
+    """Замок графа не взят за `LOCK_TIMEOUT_S`."""
+
+
+# ───────────────────────────── ревизия ─────────────────────────────
+
+def parse_if_match(value: Optional[str]) -> Optional[int]:
+    """`If-Match` -> базовая ревизия. `"5"`, `5`, `W/"5"`; пусто/`*` -> None.
+
+    Нечисловое значение — `ValueError`: молча записать безусловно значило бы
+    отключить защиту опечаткой клиента.
+    """
+    if value is None:
+        return None
+    v = value.strip()
+    if not v or v == "*":
+        return None
+    if v.startswith("W/"):
+        v = v[2:]
+    v = v.strip().strip('"')
+    return int(v)
+
+
+# ───────────────────────────── замок ─────────────────────────────
+
+def _lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
+
+
+if os.name == "nt":  # pragma: no cover — Windows-ветка, на CI Linux
+    import msvcrt
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def graph_lock(path: PathLike, timeout: float = None):
+    """Эксклюзивный замок графа между процессами и потоками."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    limit = LOCK_TIMEOUT_S if timeout is None else timeout
+    fd = os.open(str(_lock_path(path)), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        deadline = time.monotonic() + limit
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise GraphLockTimeout(
+                    f"замок графа {path} не освободился за {limit:.0f} с")
+            time.sleep(_LOCK_POLL_S)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+# ───────────────────────────── чтение/запись ─────────────────────────────
+
+def read_graph(path: PathLike) -> Optional[dict]:
+    """Граф с диска или None, если файла нет. Битый JSON — `ValueError`."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    with open(path, encoding="utf-8") as f:
+        graph = json.load(f)
+    if not isinstance(graph, dict):
+        raise ValueError(f"граф {path} — не JSON-объект")
+    return graph
+
+
+def _atomic_dump(path: Path, graph: dict) -> None:
+    tmp = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(graph, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+        raise
+
+
+def _current_revision(path: Path) -> int:
+    """Ревизия графа на диске; нет файла -> 0. Битый файл -> 0 с логом:
+    затереть нечитаемый файл новой записью законно (иначе лист заперт
+    навсегда), но молча это делать нельзя."""
+    try:
+        return revision_of(read_graph(path))
+    except (OSError, ValueError) as exc:
+        logger.warning("graph_store: граф %s не читается (%s) — ревизия 0",
+                       path, exc)
+        return 0
+
+
+def write_graph(path: PathLike, graph: dict, *,
+                base_revision: Optional[int] = None) -> int:
+    """Записать граф целиком. -> новая ревизия.
+
+    `base_revision` — ревизия, от которой писатель строил `graph`. Не совпала
+    с диском -> `RevisionConflict`, файл не тронут. Файла нет -> пишем при
+    любой базе: затирать на этом пути нечего.
+    """
+    if not isinstance(graph, dict):
+        raise ValueError("граф — не JSON-объект")
+    path = Path(path)
+    with graph_lock(path):
+        exists = path.exists()
+        current = _current_revision(path) if exists else 0
+        if exists and base_revision is not None and base_revision != current:
+            raise RevisionConflict(current, base_revision)
+        new_rev = current + 1
+        graph[REVISION_KEY] = new_rev
+        _atomic_dump(path, graph)
+    return new_rev
+
+
+def update_graph(path: PathLike,
+                 mutate: Callable[[dict], bool]) -> Optional[int]:
+    """Прочитать — изменить — записать под одним замком.
+
+    `mutate(graph)` правит граф на месте и возвращает True, если есть что
+    записать (False — no-op, файл и ревизия не трогаются). -> новая ревизия
+    или None (нет файла / no-op). Нечитаемый граф — `ValueError`/`OSError`
+    наружу: изменять его вслепую нельзя.
+    """
+    path = Path(path)
+    with graph_lock(path):
+        graph = read_graph(path)
+        if graph is None:
+            return None
+        current = revision_of(graph)
+        if not mutate(graph):
+            return None
+        new_rev = current + 1
+        graph[REVISION_KEY] = new_rev
+        _atomic_dump(path, graph)
+    return new_rev

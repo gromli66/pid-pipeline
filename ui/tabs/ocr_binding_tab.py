@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Slot, Qt, QThread, QTimer
 from PySide6.QtGui import QColor
 from ui.tabs.blind_overwrite import BlindOverwriteGuard
-from modules.graph.core import text_binding
+from modules.graph.core import graph_revision, text_binding
 from ui.tabs.save_mode import NonInteractiveSaveMixin
 from ui.widgets.appearance_panel import AppearanceMixin
 
@@ -283,6 +283,12 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         # текста в графе): с ним серверное слияние того же результата —
         # no-op, а не повторный прогон поверх правок оператора.
         self._raw_ocr_sha: Optional[str] = None
+        # Ревизия графа, от которой строится правка (починка ревью п. 23):
+        # уходит в `If-Match` при сохранении, и сервер отвечает 409, если
+        # граф успел измениться (повторный OCR влил новый прогон). None —
+        # граф с сервера не прочитан (запись вслепую подтверждена оператором
+        # дверью `BlindOverwriteGuard`) — тогда запись безусловная.
+        self._graph_revision: Optional[int] = None
 
         # Classification / validation
         self._classifications = []       # list[BlockClassification]
@@ -825,6 +831,9 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
 
             with open(artifacts["graph"], encoding="utf-8") as f:
                 self._graph_data = json.load(f)
+            # Ревизия — из того же файла, что и граф: второй запрос дал бы
+            # гонку «скачал граф, потом спросил ревизию».
+            self._graph_revision = graph_revision.revision_of(self._graph_data)
 
             if "binding" in artifacts:
                 with open(artifacts["binding"], encoding="utf-8") as f:
@@ -1658,7 +1667,13 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 graph_path = self.temp_dir / "graph_validated.json"
                 with open(graph_path, "w", encoding="utf-8") as f:
                     json.dump(self._graph_data, f, ensure_ascii=False, indent=2)
-                self.api_client.upload_validated_graph(self.uid, graph_path)
+                # ⛔ С ревизией (починка ревью п. 23): вкладка льёт граф
+                # ЦЕЛИКОМ, и без `If-Match` её сохранение (в том числе по
+                # таймеру) молча затирало прогон OCR, влитый воркером, пока
+                # вкладка была открыта. Конфликт — 409, разбор — в `except`.
+                saved = self.api_client.upload_validated_graph(
+                    self.uid, graph_path, base_revision=self._graph_revision)
+                self._adopt_graph_revision(saved)
 
             # === 6. Сохранить ocr_validation.json ===
             if self.editor._validation_results:
@@ -1695,29 +1710,91 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self.status_label.setText(f"✅ Сохранено: {', '.join(parts)}")
             return True
 
+        except APIError as exc:
+            if exc.status_code != 409:
+                return self._save_failed(exc)
+            return self._on_graph_conflict(exc)
         except Exception as exc:
-            # Единственный след ошибки — файл лога клиента: в собранном .exe
-            # sys.stderr = None, и печать трассировки в консоль пропадает.
-            logger.error("Не удалось сохранить привязки OCR: %s", exc, exc_info=True)
-            # Гейт пересборки — не «не удалось», а «больше некуда»: привязка
-            # держит `node_id`, а узлы нового поколения о них не знают (блок 5).
-            # ⚠ Эта вкладка льёт ВЕСЬ граф через `/graph/save` (шаг 5 выше),
-            # то есть отбитой может оказаться любая из трёх её записей.
-            banner = self.rebuild_banner(exc)
-            # По таймеру — строкой, а не модалкой посреди работы (1-38).
-            if self._save_interactive:
-                QMessageBox.warning(
-                    self, "Схема пересобрана" if banner else "Ошибка",
-                    banner or f"Не удалось сохранить привязки:\n{exc}"
-                )
-            else:
-                self._refuse_save(
-                    banner or f"⚠️ Автосохранение не удалось: {exc}")
-            if banner:
-                self.status_label.setText(banner)
-            return False
+            return self._save_failed(exc)
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _adopt_graph_revision(self, reply) -> None:
+        """Принять ревизию, которую сервер присвоил нашей записи."""
+        rev = reply.get("revision") if isinstance(reply, dict) else None
+        if rev is None:
+            return
+        self._graph_revision = int(rev)
+        self._graph_data[graph_revision.REVISION_KEY] = int(rev)
+
+    #: что сказать оператору, когда граф на сервере изменился под вкладкой
+    _GRAPH_CONFLICT_TEXT = (
+        "Граф на сервере изменился, пока вкладка была открыта (например, "
+        "повторное распознавание текста влило новый прогон). Сохранение "
+        "отклонено, чтобы не затереть эти изменения.")
+
+    def _on_graph_conflict(self, exc: APIError) -> bool:
+        """409 на записи графа: показать оператору и перечитать граф.
+
+        По таймеру — строкой и БЕЗ перечитывания (правило 1-38: модалка и
+        снос буфера посреди работы — не дело тика). Вкладка остаётся грязной,
+        и ближайшее сохранение кнопкой получит тот же 409 уже с диалогом.
+        """
+        logger.warning("Граф изменён на сервере, сохранение вкладки привязки "
+                       "отклонено (ревизия вкладки %s): %s",
+                       self._graph_revision, exc.message)
+        if not self._save_interactive:
+            self._refuse_save(
+                "⚠️ Граф изменён на сервере (например, повторным "
+                "распознаванием) — автосохранение отклонено. Нажмите "
+                "«Сохранить»: вкладка перечитает граф.")
+            self.status_label.setText(self.save_refusal)
+            return False
+        QMessageBox.warning(
+            self, "Граф изменён на сервере",
+            self._GRAPH_CONFLICT_TEXT + "\n\n"
+            "Вкладка перечитает граф с сервера. Правки, сделанные здесь "
+            "после последнего сохранения, придётся повторить.\n\n"
+            f"Ответ сервера: {exc.message}")
+        self.status_label.setText(
+            "⚠️ Граф изменён на сервере — вкладка перечитывает его")
+        self._reload_from_server()
+        return False
+
+    def _reload_from_server(self) -> None:
+        """Перечитать артефакты вкладки с сервера (тем же загрузчиком)."""
+        self._retry_count = 0
+        self._deferred_bindings = []
+        self._raw_ocr_sha = None
+        self._graph_revision = None
+        self._saved = True
+        self.editor.setVisible(False)
+        self.loading_label.setText("⏳ Граф изменён на сервере — загрузка...")
+        self.loading_label.setVisible(True)
+        self._start_download()
+
+    def _save_failed(self, exc: Exception) -> bool:
+        """Отказ записи (не конфликт ревизии): показать и остаться грязной."""
+        # Единственный след ошибки — файл лога клиента: в собранном .exe
+        # sys.stderr = None, и печать трассировки в консоль пропадает.
+        logger.error("Не удалось сохранить привязки OCR: %s", exc, exc_info=True)
+        # Гейт пересборки — не «не удалось», а «больше некуда»: привязка
+        # держит `node_id`, а узлы нового поколения о них не знают (блок 5).
+        # ⚠ Эта вкладка льёт ВЕСЬ граф через `/graph/save` (шаг 5 выше),
+        # то есть отбитой может оказаться любая из трёх её записей.
+        banner = self.rebuild_banner(exc)
+        # По таймеру — строкой, а не модалкой посреди работы (1-38).
+        if self._save_interactive:
+            QMessageBox.warning(
+                self, "Схема пересобрана" if banner else "Ошибка",
+                banner or f"Не удалось сохранить привязки:\n{exc}"
+            )
+        else:
+            self._refuse_save(
+                banner or f"⚠️ Автосохранение не удалось: {exc}")
+        if banner:
+            self.status_label.setText(banner)
+        return False
 
     @Slot()
     def _on_confirm(self):
@@ -1730,6 +1807,13 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         try:
             result = self.api_client.apply_ocr_binding(self.uid)
             updated = result.get("updated_nodes", 0)
+            # apply пишет граф через ту же точку и поднимает ревизию. Легла
+            # ровно поверх нашей записи — принимаем её (иначе следующее
+            # сохранение ложно упёрлось бы в 409); иначе между нами успел
+            # писать кто-то ещё, и 409 на следующем сохранении — правда.
+            if (isinstance(result, dict) and self._graph_revision is not None
+                    and result.get("base_revision") == self._graph_revision):
+                self._adopt_graph_revision(result)
             self.status_message.emit(f"✅ Привязки применены ({updated} узлов обновлено)")
         except APIError as exc:
             QMessageBox.warning(

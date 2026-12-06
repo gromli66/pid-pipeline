@@ -177,7 +177,7 @@ class FakeAPI:
     def save_ocr_validation(self, uid, path):
         return self._store("ocr_validation", path)
 
-    def upload_validated_graph(self, uid, path):
+    def upload_validated_graph(self, uid, path, base_revision=None):
         return self._store("graph_validated", path)
 
 

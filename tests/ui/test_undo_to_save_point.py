@@ -76,7 +76,7 @@ class FakeAPI:
         self.uploads.append(("graph_canvas", uid))
         return True
 
-    def upload_validated_graph(self, uid, path):
+    def upload_validated_graph(self, uid, path, base_revision=None):
         self.uploads.append(("graph_validated", uid))
         return True
 

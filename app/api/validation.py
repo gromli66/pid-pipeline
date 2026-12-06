@@ -15,7 +15,9 @@ from uuid import UUID
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from typing import Annotated, Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, File, Form
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +26,7 @@ from app.core import obs
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.models.stage import StageType
+from app.services import graph_store
 from app.services.dispatch import async_safe_dispatch
 from app.services.layout_dispatch import dispatch_layout
 from app.services.storage import StorageService
@@ -1016,12 +1019,19 @@ async def save_validated_graph(
     uid: UUID,
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_async_db),
+    if_match: Annotated[Optional[str], Header(alias="If-Match")] = None,
 ):
     """
     Сохранить валидированный граф.
 
     Принимает JSON файл графа, сохраняет как GRAPH_VALIDATED артефакт.
     Автоматически переводит в VALIDATING_GRAPH если ещё BUILT.
+
+    Запись — через одну точку `graph_store` (ревизия + файловый замок).
+    `If-Match: "<ревизия>"` — ревизия графа, от которой строил клиент: граф
+    на сервере успел измениться (повторный OCR влил новый прогон, сохранила
+    другая вкладка) -> 409, файл не тронут. Без заголовка запись безусловная
+    (клиенты, которые ещё не передают ревизию). Ответ несёт новую `revision`.
     """
     result = await db.execute(select(Diagram).where(Diagram.uid == uid))
     diagram = result.scalar_one_or_none()
@@ -1065,16 +1075,47 @@ async def save_validated_graph(
             f"expected 'built' or 'validating_graph'",
         )
 
+    # Ревизия и тело разбираются ДО смены статуса: отказ (400/409) не должен
+    # оставлять за собой полузаписанное состояние.
+    try:
+        base_revision = graph_store.parse_if_match(if_match)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"If-Match: ожидался номер ревизии графа, пришло {if_match!r}")
+    content = await file.read()
+    try:
+        graph = json.loads(content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400,
+                            detail=f"Граф не читается как JSON: {exc}")
+    if not isinstance(graph, dict):
+        raise HTTPException(status_code=400, detail="Граф — не JSON-объект")
+
+    # Сохраняем файл — через одну точку записи графа (ревизия + замок).
+    storage = StorageService()
+    stage_path = storage.get_stage_path(uid, "graph")
+    graph_path = stage_path / "graph_validated.json"
+    try:
+        revision = await asyncio.to_thread(
+            graph_store.write_graph, graph_path, graph,
+            base_revision=base_revision)
+    except graph_store.RevisionConflict as exc:
+        raise HTTPException(status_code=409, detail=(
+            "Граф на сервере изменён после того, как вкладка его открыла "
+            f"(ревизия {exc.current}, у вкладки {exc.expected}): например, "
+            "повторное распознавание текста влило новый прогон. Сохранение "
+            "отклонено, чтобы не затереть эти изменения; вкладка перечитает "
+            "граф."))
+    except graph_store.GraphLockTimeout as exc:
+        raise HTTPException(status_code=503, detail=(
+            f"Граф сейчас записывает другой процесс, повторите сохранение: {exc}"))
+    file_path = str(graph_path.relative_to(storage.base_path))
+    file_size = graph_path.stat().st_size
+
     # Автоматически переводим в VALIDATING_GRAPH
     if diagram.status == DiagramStatus.BUILT:
         diagram.status = DiagramStatus.VALIDATING_GRAPH
-
-    # Сохраняем файл
-    storage = StorageService()
-    content = await file.read()
-    file_path, file_size = await storage.save_file(
-        uid, "graph", "graph_validated.json", content
-    )
 
     # Удаляем старый артефакт если есть
     old_result = await db.execute(
@@ -1103,6 +1144,7 @@ async def save_validated_graph(
     return {
         "status": "saved",
         "file_size": file_size,
+        "revision": revision,
         "uid": str(uid),
     }
 

@@ -218,7 +218,7 @@ class GraphAPI:
     def upload_canvas_graph(self, uid, path):
         return self._upload("graph_canvas", path)
 
-    def upload_validated_graph(self, uid, path):
+    def upload_validated_graph(self, uid, path, base_revision=None):
         return self._upload("graph_validated", path)
 
     def upload_contours_validated(self, uid, path):
@@ -862,7 +862,7 @@ class BindAPI:
     def save_ocr_validation(self, uid, path):
         return self._store("ocr_validation", path)
 
-    def upload_validated_graph(self, uid, path):
+    def upload_validated_graph(self, uid, path, base_revision=None):
         return self._store("graph_validated", path)
 
 

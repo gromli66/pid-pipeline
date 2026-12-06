@@ -19,11 +19,11 @@
 """
 
 import json
-import os
 import logging
 from pathlib import Path
 from typing import Union
 
+from app.services import graph_store
 from modules.graph.core import text_binding
 
 logger = logging.getLogger(__name__)
@@ -85,64 +85,51 @@ def merge_ocr_result_into_graph(
         return 0
 
     try:
-        with open(graph_path, encoding="utf-8") as f:
-            graph = json.load(f)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("merge_ocr: не удалось прочитать граф %s: %s", graph_path, exc)
-        return 0
-
-    fmt = text_binding.format_of(graph)
-    if fmt == "legacy" and not (new_run or force):
-        return 0  # старый лист без нового прогона — как и раньше, не трогаем
-
-    try:
         with open(ocr_result_path, encoding="utf-8") as f:
             ocr = json.load(f)
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, ValueError) as exc:
         logger.warning("merge_ocr: не удалось прочитать OCR %s: %s", ocr_result_path, exc)
         return 0
-
     src_blocks = ocr_target_blocks(ocr)
-    if (fmt == "v3" and not force and text_binding.header(graph).get("ocr_sha")
-            == text_binding.ocr_fingerprint(src_blocks)):
-        return 0  # этот результат OCR уже влит — номер прогона не тратим
+    raw_prior = (ocr_target_blocks(prior_ocr)
+                 if isinstance(prior_ocr, dict) else None)
+    stats: dict = {}
 
-    try:
-        raw_prior = (ocr_target_blocks(prior_ocr)
-                     if isinstance(prior_ocr, dict) else None)
-        stats = text_binding.merge_run(graph, src_blocks,
-                                       raw_blocks=raw_prior,
-                                       tab_saved=tab_saved,
-                                       accept_differs=accept_differs)
-    except text_binding.LegacyRerunBlocked as exc:
-        # Сюда доходит только мимо гейта `POST /ocr/start` (прямой вызов
-        # задачи, гонка). Граф не трогаем: правки оператора дороже свежего
-        # текста; сырой ocr_result на диске остаётся.
-        logger.warning("merge_ocr: %s — граф %s не изменён (%s)",
-                       "повторный OCR на листе старого формата", graph_path, exc)
-        return 0
-
-    # ⛔ Через временный файл: `open(path, "w")` УСЕКАЕТ граф в нулевой размер
-    # ещё до того, как в него что-то ляжет, и падение посреди `json.dump`
-    # (диск кончился, воркер убит по таймауту) оставляет оператора без графа
-    # вовсе. `Path.replace` == `os.replace`: атомарен на POSIX, перезаписывает
-    # на Windows (блок 5; тот же класс, что `/ocr/binding/apply`).
-    # ⚠ Суффикс PID — по тому же правилу, что у двух соседних писателей:
-    # общий черновик переносит гонку на шаг раньше (`acks_late`,
-    # `worker_concurrency=2`).
-    tmp_path = graph_path.with_suffix(f".merge.{os.getpid()}.tmp")
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(graph, f, ensure_ascii=False, indent=2)
-        tmp_path.replace(graph_path)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("merge_ocr: не удалось записать граф %s: %s", graph_path, exc)
+    def _mutate(graph: dict) -> bool:
+        fmt = text_binding.format_of(graph)
+        if fmt == "legacy" and not (new_run or force):
+            return False  # старый лист без нового прогона — как и раньше, не трогаем
+        if (fmt == "v3" and not force and text_binding.header(graph).get("ocr_sha")
+                == text_binding.ocr_fingerprint(src_blocks)):
+            return False  # этот результат OCR уже влит — номер прогона не тратим
         try:
-            tmp_path.unlink()
-        except OSError:
-            pass
+            stats.update(text_binding.merge_run(
+                graph, src_blocks, raw_blocks=raw_prior, tab_saved=tab_saved,
+                accept_differs=accept_differs))
+        except text_binding.LegacyRerunBlocked as exc:
+            # Сюда доходит только мимо гейта `POST /ocr/start` (прямой вызов
+            # задачи, гонка). Граф не трогаем: правки оператора дороже свежего
+            # текста; сырой ocr_result на диске остаётся.
+            logger.warning("merge_ocr: %s — граф %s не изменён (%s)",
+                           "повторный OCR на листе старого формата", graph_path, exc)
+            return False
+        return True
+
+    # ⛔ Запись — ТОЛЬКО через одну точку `graph_store` (ревизия + замок,
+    # починка ревью п. 23): чтение, слияние и запись идут под одним файловым
+    # замком, а ревизия растёт — вкладка, открытая до этого прогона,
+    # получит 409 вместо того, чтобы молча затереть его своим сохранением.
+    # Атомарность (черновик + `os.replace`) — там же.
+    # ⚠ `GraphLockTimeout` наружу: это честный отказ этапа (решение №8),
+    # а не «слили 0 блоков».
+    try:
+        rev = graph_store.update_graph(graph_path, _mutate)
+    except (OSError, ValueError) as exc:
+        logger.warning("merge_ocr: граф %s не прочитан/не записан: %s", graph_path, exc)
+        return 0
+    if rev is None:
         return 0
 
-    logger.info("merge_ocr: прогон %s в %s: %s", stats.get("run"),
-                graph_path.name, stats)
+    logger.info("merge_ocr: прогон %s в %s (ревизия %s): %s", stats.get("run"),
+                graph_path.name, rev, stats)
     return len(src_blocks)

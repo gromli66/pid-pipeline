@@ -627,15 +627,27 @@ class APIClient:
         """Начать валидацию графа (BUILT → VALIDATING_GRAPH)."""
         return self._request("POST", f"/api/validation/{uid}/graph/start")
 
-    def upload_validated_graph(self, uid: str, file_path: Path) -> Dict[str, Any]:
+    def upload_validated_graph(self, uid: str, file_path: Path,
+                               base_revision: Optional[int] = None,
+                               ) -> Dict[str, Any]:
         """
         Загрузить валидированный граф.
 
         Args:
             uid: UUID диаграммы
             file_path: путь к JSON файлу графа
+            base_revision: ревизия графа (`graph_revision`), от которой
+                строилась правка. Уходит заголовком `If-Match`: граф на
+                сервере успел измениться -> `APIError` с кодом 409, файл на
+                сервере не тронут. None — безусловная запись.
+
+        Returns:
+            ответ сервера; `revision` — ревизия записанного графа.
         """
         file_path = Path(file_path)
+        kwargs: Dict[str, Any] = {}
+        if base_revision is not None:
+            kwargs["headers"] = {"If-Match": f'"{int(base_revision)}"'}
         with open(file_path, "rb") as f:
             files = {"file": (file_path.name, f, "application/json")}
             return self._request(
@@ -643,6 +655,7 @@ class APIClient:
                 f"/api/validation/{uid}/graph/save",
                 files=files,
                 timeout=120.0,
+                **kwargs,
             )
 
     def upload_canvas_graph(self, uid: str, file_path: Path) -> Dict[str, Any]:
