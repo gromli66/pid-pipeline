@@ -24,3 +24,28 @@
 - `pytest tests/test_requirements_pins.py tests/test_project_loader_defaults.py tests/test_client_spec.py`: 11 passed, 2 skipped (нет `vendor/adaptagrams/linux` — платформенный пропуск).
 - Установка по lock (`opencv-contrib-python-headless==4.11.0.86`, `numpy==1.26.4`) в чистое окружение: `cv2.__version__ == 4.11.0`, `cv2.ximgproc.thinning` доступен.
 - WIP-коммит b777fc5 проверен и оставлен (не WIP по сути: тест-страж зелёный).
+
+
+---
+
+# SWARM_REPORT — road/sw-p52 (П52, облачная проверка 06.12)
+
+## Что сделано
+- `worker/tasks/contours.py` + `modules/sam2_contour.py`: при выборочном пересчёте (`ann_ids`) соседи для канала 5 берутся из ВСЕХ подходящих аннотаций листа, как при полном запуске; контуры считаются только для выбранных.
+- Тест `tests/test_worker/test_contours_selective.py`: выборочный запуск по одной аннотации даёт тот же канал 5 и тот же контур, что полный.
+
+## Как проверено
+- См. «Результаты» ниже.
+
+## Риск
+- Низкий–средний: выборочный пересчёт теперь грузит все аннотации листа (чуть дольше), результат меняется — становится равным полному (это цель).
+
+## Как откатить
+- `git revert b706b30`.
+
+## Что осталось
+- `tools/suite_baseline.py --check --fast` не прогнан (срок/окружение).
+
+## Результаты (облако, 06.12 ~21:46 UTC)
+- `pytest tests/test_worker/test_contours_selective.py`: 4 passed (нужны scipy, celery).
+- Проба «тест ловит баг»: с `worker/tasks/contours.py` и `modules/sam2_contour.py` с 06e1e74 — 2 failed, 2 passed; с веткой — 4 passed. Тест настоящий.
