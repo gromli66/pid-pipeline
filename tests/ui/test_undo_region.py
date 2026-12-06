@@ -181,7 +181,11 @@ def _act_square_fill(ed, k=0):
 
 
 def _act_delete_blob(ed, k=0):
-    blob = [b for b in ed._blobs if b["cls"] == 1][k % 3]
+    # Порядок _blobs после отмены/передетекта не гарантирован, а пятна
+    # кончаются — выбираем по положению, детерминированно.
+    blobs = sorted((b for b in ed._blobs if b["cls"] == 1),
+                   key=lambda b: (b["y1"], b["x1"]))
+    blob = blobs[k % len(blobs)]
     blob["confirmed"] = True
     ed._delete_blob(blob)
 
