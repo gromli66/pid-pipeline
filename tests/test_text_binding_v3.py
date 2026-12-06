@@ -143,13 +143,16 @@ def test_vanished_block_is_marked_not_dropped(tmp_path, sheet):
     assert not any(b["block_id"] == c["id"] for b in g["bindings"])
     assert sorted(b["node_id"] for b in tb.live_bindings(g)) == [
         "pump_1", "valve_2"]
+    # Оператору — предупреждение в заголовке листа (починка ревью п. 23).
+    assert [x["block_id"] for x in tb.attention(g)] == [a["id"]]
 
-    # Блок вернулся в следующем прогоне — надгробие снято, id прежний.
+    # Блок вернулся в следующем прогоне — id прежний, предупреждение снято.
     _run(tmp_path, sheet, RUN1, "ocr3")
     g = _read(sheet)
     back = next(b for b in g["text_blocks"] if b["id"] == a["id"])
     assert back["merged_into"] is None and "deleted" not in back
     assert _bound_text(g, "pump_1") == "10LAC10AP001"
+    assert tb.attention(g) == []
 
 
 def test_operator_deleted_block_does_not_come_back(tmp_path, sheet):

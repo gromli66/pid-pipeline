@@ -289,6 +289,13 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         # граф с сервера не прочитан (запись вслепую подтверждена оператором
         # дверью `BlindOverwriteGuard`) — тогда запись безусловная.
         self._graph_revision: Optional[int] = None
+        # Снимок блоков при загрузке (`text_binding.edit_baseline`): по нему
+        # сохранение помечает блоки, которые оператор поправил, — повторный
+        # OCR их не перезапишет (починка ревью п. 23, дефект 2).
+        self._edit_baseline: dict = {}
+        # Предупреждение повторного прогона (`text_binding.attention`) было
+        # показано оператору — следующее сохранение его снимает.
+        self._attention_shown = False
 
         # Classification / validation
         self._classifications = []       # list[BlockClassification]
@@ -881,6 +888,7 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                                       text_binding.assign_ocr_ids(_boxed, 1)):
                     _blk["id"] = _bid
                 self._raw_ocr_sha = text_binding.ocr_fingerprint(_boxed)
+            self._edit_baseline = text_binding.edit_baseline(self._ocr_blocks)
 
             # COCO
             coco_data = {}
@@ -973,6 +981,7 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self.loading_label.setVisible(False)
             self.editor.setVisible(True)
             self._on_sub_tab_changed(0)
+            self._show_rerun_attention()
 
         except Exception as exc:
             logger.error("Failed to load OCR data: %s", exc, exc_info=True)
@@ -980,6 +989,24 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 self, "Ошибка",
                 f"Не удалось загрузить OCR данные:\n{exc}"
             )
+
+    def _show_rerun_attention(self) -> None:
+        """Повторный OCR не подтвердил подписи оператора — сказать ему.
+
+        Прогон их не хоронит (KKS остаётся в выгрузке), но оператор обязан
+        знать, что на этих местах новый OCR прочёл другое или ничего: лог
+        клиента оператор не читает (починка ревью п. 23, дефект 3).
+        """
+        msg = text_binding.attention_message(self._graph_data)
+        if not msg:
+            return
+        n = len(text_binding.attention(self._graph_data))
+        self.status_label.setText(
+            f"⚠ Повторный OCR не подтвердил {n} подпис(ь/и) оператора — "
+            "проверьте их")
+        QMessageBox.warning(self, "Повторное распознавание: проверьте подписи",
+                            msg)
+        self._attention_shown = True
 
     @Slot(str)
     def _on_download_error(self, error_msg: str):
@@ -1605,7 +1632,8 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             (graph_text_blocks, graph_bindings, active_blocks,
              idx_map) = text_binding.graph_text_layer(
                 ocr_blocks, self._bindings,
-                deferred=self._deferred_bindings, legacy=self._text_legacy)
+                deferred=self._deferred_bindings, legacy=self._text_legacy,
+                baseline=self._edit_baseline)
             clean_bindings = []
             for b in self._bindings:
                 old_idx = b.get("ocr_block_idx")
@@ -1657,6 +1685,9 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             # что сделано здесь, в «бусине».
             self._graph_data["text_blocks"] = graph_text_blocks
             self._graph_data["bindings"] = graph_bindings
+            # Предупреждение повторного прогона оператор видел при открытии.
+            if self._attention_shown:
+                text_binding.clear_attention(self._graph_data)
             if not self._text_legacy and not text_binding.is_v3(self._graph_data):
                 self._graph_data[text_binding.HEADER_KEY] = {
                     "version": text_binding.FORMAT_VERSION, "ocr_run": 1,
@@ -1767,6 +1798,8 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         self._deferred_bindings = []
         self._raw_ocr_sha = None
         self._graph_revision = None
+        self._edit_baseline = {}
+        self._attention_shown = False
         self._saved = True
         self.editor.setVisible(False)
         self.loading_label.setText("⏳ Граф изменён на сервере — загрузка...")

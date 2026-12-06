@@ -63,6 +63,15 @@ EDITED_KEY = "edited"
 DELETED_BY_OCR = "ocr"
 DELETED_BY_OPERATOR = "operator"
 
+# Что повторный прогон оставил оператору на проверку (`header.attention`).
+ATTN_NOT_CONFIRMED = "not_confirmed"
+
+# Доля площади нового блока, лежащая внутри блока оператора, при которой
+# новый блок считается КУСКОМ его подписи (прогон разрезал «10LAB20 AA101»
+# на два) и в лист не добавляется — иначе поверх подписи оператора легли бы
+# дубли.
+ABSORB_COVER = 0.7
+
 # Порог сопоставления блоков двух прогонов по перекрытию рамок. Подпись
 # высотой 12 px при сдвиге на 3 px сохраняет IoU ~0.6; соседние подписи
 # одной строки не перекрываются вовсе.
@@ -305,6 +314,82 @@ def binding_origin(binding: dict) -> str:
     return o if o in ORIGINS else ORIGIN_OPERATOR
 
 
+def is_operator_edited(block: dict) -> bool:
+    """Блок правил оператор (`edited`: жест двери или расхождение со снимком)."""
+    return bool(block.get(EDITED_KEY))
+
+
+def _box_differs(a, b, tol: float = 1.0) -> bool:
+    try:
+        return any(abs(float(x) - float(y)) > tol for x, y in zip(a, b)) \
+            or len(a) != len(b)
+    except (TypeError, ValueError):
+        return a != b
+
+
+def edit_baseline(blocks: list[dict]) -> dict:
+    """Снимок блоков редактора при загрузке: id -> {text, bbox, edited}.
+
+    По нему `graph_text_layer` отличает правку оператора от нетронутого
+    блока — сравнением, а не доверием к тому, что редактор сам пометит
+    каждую свою мутацию (их у редактора много: текст, рамка, слияние).
+    """
+    out = {}
+    for b in blocks:
+        bid = b.get("id")
+        if not bid:
+            continue
+        out[bid] = {"text": b.get("text", "") or "",
+                    "bbox": list(b.get("bbox") or []),
+                    EDITED_KEY: bool(b.get(EDITED_KEY))}
+    return out
+
+
+def attention(graph: dict) -> list[dict]:
+    """Что последний прогон оставил оператору на проверку."""
+    att = header(graph).get("attention")
+    return list(att) if isinstance(att, list) else []
+
+
+def attention_message(graph: dict) -> str | None:
+    """Текст для оператора (вкладка привязки) или None."""
+    att = attention(graph)
+    if not att:
+        return None
+    targets: dict = {}
+    for b in graph.get("bindings") or []:
+        if binding_origin(b) == ORIGIN_OPERATOR:
+            tgt = b.get("node_id") or b.get("edge_key")
+            if tgt:
+                targets.setdefault(b.get("block_id"), []).append(str(tgt))
+    lines = []
+    for a in att:
+        line = f"• «{a.get('text', '')}»"
+        tg = targets.get(a.get("block_id"))
+        if tg:
+            line += " — привязана к " + ", ".join(tg)
+        if a.get("absorbed"):
+            line += ("; новый OCR прочёл здесь: "
+                     + ", ".join(f"«{t}»" for t in a["absorbed"]))
+        else:
+            line += "; новый OCR здесь ничего не нашёл"
+        lines.append(line)
+    run = header(graph).get("ocr_run")
+    return (f"Повторное распознавание (прогон {run}) не подтвердило "
+            f"{len(att)} подпис(ь/и), которые вы правили или привязали. "
+            "Они сохранены в том виде, как вы их оставили, и попадут в "
+            "выгрузку; проверьте их:\n" + "\n".join(lines))
+
+
+def clear_attention(graph: dict) -> bool:
+    """Снять показанное оператору предупреждение. -> было ли что снимать."""
+    h = graph.get(HEADER_KEY)
+    if isinstance(h, dict) and "attention" in h:
+        del h["attention"]
+        return True
+    return False
+
+
 def live_bindings(graph: dict) -> list[dict]:
     """Привязки, чей блок не помечен удалённым (для потребителей текста)."""
     dead = {b.get("id") for b in graph.get("text_blocks") or []
@@ -324,6 +409,14 @@ def _iou(a, b) -> float:
     area = ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1])
             - inter)
     return inter / area if area > 0 else 0.0
+
+
+def _cover(inner, outer) -> float:
+    """Доля площади `inner`, лежащая внутри `outer`."""
+    ix = max(0.0, min(inner[2], outer[2]) - max(inner[0], outer[0]))
+    iy = max(0.0, min(inner[3], outer[3]) - max(inner[1], outer[1]))
+    area = (inner[2] - inner[0]) * (inner[3] - inner[1])
+    return (ix * iy) / area if area > 0 else 0.0
 
 
 def _norm_text(t) -> str:
@@ -378,6 +471,11 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
         авто-привязки снимаются; блок оператора (привязка оператора или
         склейка) без пары остаётся живым, как ручной: иначе KKS пропал бы
         из выгрузки, а склеенный текст — с листа;
+      * блок, поправленный оператором (`edited`), защищён так же;
+        новые блоки, почти целиком лежащие внутри блока оператора (куски
+        разрезанной подписи), поглощаются, а неподтверждённые прогоном
+        подписи оператора уходят в `header.attention` — вкладка показывает
+        их оператору;
       * ручные блоки оператора прогон не трогает.
     """
     reason = legacy_rerun_blocked(graph, raw_blocks=raw_blocks,
@@ -407,12 +505,14 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
     bindings = list(graph.get("bindings") or [])
     operator_bound = {b.get("block_id") for b in bindings
                       if binding_origin(b) == ORIGIN_OPERATOR}
-    # Блоки, текст и рамку которых выбрал оператор: привязанные им, склейки
-    # вкладки и правленые в любой двери (ревью Fable R2/R3, R2-2). Прогон их
-    # не перезаписывает и не хоронит.
-    operator_owned = operator_bound | {
-        b.get("id") for b in old
-        if (b.get("source") or "") == "merged" or b.get(EDITED_KEY)}
+    # Блок, который оператор выбрал (привязал) или поправил (текст, рамка,
+    # слияние — пометка `edited`, ревью Fable R2-2 и починка п. 23; склейка вкладки — ещё и `source =
+    # "merged"`, ревью Fable R2), — его. Прогон не перезаписывает его и не
+    # хоронит. Только блоки прогонов OCR (место из id): ручные блоки прогон
+    # не сопоставляет вовсе и не трогает и так.
+    protected = {b.get("id") for b in old if sheet_place(b) is not None
+                 and (b.get("id") in operator_bound or is_operator_edited(b)
+                      or (b.get("source") or "") == "merged")}
 
     cands = [(i, sheet_place(b)) for i, b in enumerate(old)]
     cands = [(i, p) for i, p in cands if p is not None]
@@ -438,24 +538,58 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
 
     stats = {"run": run, "kept": 0, "added": 0, "deleted": 0,
              "resurrected": 0, "orphaned_operator": 0, "dropped_auto": 0,
-             "migrated_from": None}
+             "operator_kept": 0, "absorbed": 0, "migrated_from": None}
+
+    # Куски подписи оператора. Прогон мог разрезать её («10LAB20 AA101» ->
+    # «10LAB20» + «AA101», у каждого куска IoU < порога) или прочесть иначе.
+    # Новый блок, почти целиком лежащий внутри живого блока оператора, —
+    # его кусок: в лист он не идёт (дубль поверх выбора оператора), а его
+    # текст уходит оператору на проверку.
+    absorbed_by: dict[int, list[str]] = {}
+    for i, blk in enumerate(old):
+        deleted = blk.get("deleted") or {}
+        if (blk.get("id") not in protected
+                or deleted.get("by") == DELETED_BY_OPERATOR):
+            continue
+        rects = [r for r in (sheet_place(blk), blk.get("bbox"))
+                 if r and len(r) == 4]
+        for j, src in enumerate(new):
+            if j in used_new:
+                continue
+            nb = [float(v) for v in src["bbox"]]
+            if max((_cover(nb, [float(v) for v in r]) for r in rects),
+                   default=0.0) >= ABSORB_COVER:
+                used_new.add(j)
+                absorbed_by.setdefault(i, []).append(src.get("text", "") or "")
+                stats["absorbed"] += 1
+
     out = []
+    notes: list[dict] = []
     for i, blk in enumerate(old):
         blk = dict(blk)
-        if i in match_old:
+        deleted = blk.get("deleted") or {}
+        if (blk.get("id") in protected
+                and deleted.get("by") != DELETED_BY_OPERATOR):
+            # Выбор/правка оператора: текст и рамку не трогаем, и блок не
+            # хороним, даже если прогон его не подтвердил (не нашёл пару по
+            # месту): иначе привязка осиротеет и KKS молча уйдёт из FXML.
+            # Надгробие прошлого прогона снимаем.
+            if deleted:
+                stats["resurrected"] += 1
+                blk.pop("deleted", None)
+                blk["merged_into"] = None
+            elif i in match_old:
+                stats["kept"] += 1
+            if i not in match_old:
+                stats["operator_kept"] += 1
+                notes.append({"block_id": blk.get("id"),
+                              "text": blk.get("text", "") or "",
+                              "reason": ATTN_NOT_CONFIRMED,
+                              "absorbed": sorted(absorbed_by.get(i, []))})
+        elif i in match_old:
             src = new[match_old[i]]
-            deleted = blk.get("deleted") or {}
             if deleted.get("by") == DELETED_BY_OPERATOR:
                 pass                                   # удалён оператором
-            elif blk.get("id") in operator_owned:
-                # Выбор оператора: текст и рамку не трогаем. Надгробие
-                # прошлого прогона снимаем — OCR снова видит блок.
-                if deleted:
-                    stats["resurrected"] += 1
-                    blk.pop("deleted", None)
-                    blk["merged_into"] = None
-                else:
-                    stats["kept"] += 1
             else:
                 if deleted:
                     stats["resurrected"] += 1
@@ -469,11 +603,8 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
                     "merged_into": None,
                 })
         elif sheet_place(blk) is not None and not is_deleted(blk):
-            if blk.get("id") in operator_owned:
-                stats["orphaned_operator"] += 1        # живой, как ручной
-            else:
-                tombstone(blk, DELETED_BY_OCR, run)
-                stats["deleted"] += 1
+            tombstone(blk, DELETED_BY_OCR, run)
+            stats["deleted"] += 1
         out.append(blk)
 
     fresh = [src for j, src in enumerate(new) if j not in used_new]
@@ -485,20 +616,31 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
     dead = {b.get("id") for b in out if is_deleted(b)}
     kept_bindings = []
     for b in bindings:
-        if b.get("block_id") in dead and binding_origin(b) == ORIGIN_AUTO:
-            stats["dropped_auto"] += 1
-            continue
+        if b.get("block_id") in dead:
+            if binding_origin(b) == ORIGIN_AUTO:
+                stats["dropped_auto"] += 1
+                continue
+            stats["orphaned_operator"] += 1
         kept_bindings.append(b)
     if stats["orphaned_operator"]:
+        # После починки сюда приходят только привязки оператора на блоках,
+        # удалённых самим оператором (его же решение), — не «потеря».
         logger.warning(
-            "OCR прогон %d: %d блоков оператора (привязка оператора или "
-            "склейка) новый OCR не нашёл; блоки оставлены живыми, как "
-            "ручные", run, stats["orphaned_operator"])
+            "OCR прогон %d: %d привязок оператора на блоках, удалённых "
+            "оператором; привязки сохранены в файле", run,
+            stats["orphaned_operator"])
+    if notes:
+        logger.warning(
+            "OCR прогон %d не подтвердил %d подписей оператора — сохранены "
+            "как были, оператору показано предупреждение: %s", run,
+            len(notes), [n["text"] for n in notes])
 
     graph["text_blocks"] = out
     graph["bindings"] = kept_bindings
     graph[HEADER_KEY] = {"version": FORMAT_VERSION, "ocr_run": run,
                          "ocr_sha": ocr_fingerprint(new)}
+    if notes:
+        graph[HEADER_KEY]["attention"] = notes
     return stats
 
 
@@ -574,7 +716,8 @@ def editor_view(graph: dict) -> tuple[list[dict], list[dict], list[dict]]:
 
 def graph_text_layer(blocks: list[dict], bindings: list[dict], *,
                      deferred: list[dict] | None = None,
-                     legacy: bool = False):
+                     legacy: bool = False,
+                     baseline: dict | None = None):
     """Редактор -> (text_blocks, bindings графа, active_blocks, idx_map).
 
     * Активный блок (не удалён и с текстом) сохраняет свой id; блок без id
@@ -587,6 +730,11 @@ def graph_text_layer(blocks: list[dict], bindings: list[dict], *,
       раньше.
     * Привязка — `make_binding` (одна запись на обе двери); `origin`
       сохраняется, у новой привязки — operator.
+    * Правка оператора: блок, помеченный жестом двери (`edited`, ревью
+      Fable R2-2), или чей текст/рамка разошлись со снимком `baseline`
+      (`edit_baseline` при загрузке — страховка для склейки и любой мутации
+      редактора без жеста), уходит в граф с `edited: true` — повторный
+      прогон OCR его не перезапишет.
     """
     active: list[dict] = []
     text_blocks: list[dict] = []
@@ -617,6 +765,12 @@ def graph_text_layer(blocks: list[dict], bindings: list[dict], *,
             bid = manual_block_id(block.get("bbox") or [0, 0, 0, 0], taken)
             taken.add(bid)
         idx_map[i] = len(active)
+        base = (baseline or {}).get(bid) if bid else None
+        edited = (is_operator_edited(block)
+                  or bool(base and base.get(EDITED_KEY))
+                  or bool(base and (
+                      (block.get("text") or "") != base["text"]
+                      or _box_differs(block.get("bbox") or [], base["bbox"]))))
         active.append({
             "id": bid,
             "bbox": block.get("bbox"),
@@ -625,18 +779,19 @@ def graph_text_layer(blocks: list[dict], bindings: list[dict], *,
             "source": block.get("source", "unknown"),
             "origin": block.get("origin", "unknown"),
         })
-        text_blocks.append({
+        tblk = {
             "id": bid,
             "bbox": block.get("bbox"),
             "text": block.get("text", ""),
             "confidence": block.get("confidence", 0),
             "source": block.get("source", "unknown"),
             "merged_into": None,
-        })
-        if block.get(EDITED_KEY):
+        }
+        if edited:
             # Ключ — только у правленых: граф листа без правок не меняется.
             active[-1][EDITED_KEY] = True
-            text_blocks[-1][EDITED_KEY] = True
+            tblk[EDITED_KEY] = True
+        text_blocks.append(tblk)
     out_bindings: list[dict] = []
     for b in bindings:
         old_idx = b.get("ocr_block_idx")
