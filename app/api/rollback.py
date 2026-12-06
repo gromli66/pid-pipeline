@@ -18,6 +18,7 @@ from app.db.session import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.layout_dispatch import dispatch_layout
 from app.services.sheet_generation import bump_generation
+from app.services.sheet_lock import lock_sheet_or_409
 
 logger = logging.getLogger(__name__)
 
@@ -386,6 +387,10 @@ async def rollback_diagram(
             status_code=400,
             detail=f"Cannot rollback to '{target_status}' — not a stable stage",
         )
+
+    # Ф9: замок на лист — до чтения листа, чтобы проверка статуса шла под замком
+    # и не вклинилась между записями задачи.
+    await lock_sheet_or_409(db, uid)
 
     # Найти диаграмму
     result = await db.execute(select(Diagram).where(Diagram.uid == uid))

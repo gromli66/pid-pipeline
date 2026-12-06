@@ -87,6 +87,8 @@ ui/services/ui_settings.py ← настройки UI (QSettings, хранятс�
 | `API_PORT` | int | `8000` | Порт FastAPI сервера |
 | `DEBUG` | bool | `False` | Режим отладки |
 | `LOG_LEVEL` | str | `DEBUG` | Уровень логирования (DEBUG, INFO, WARNING, ERROR) |
+| `SHEET_WRITE_LOCK` | bool | `True` | Замок на лист (Ф9): две задачи/запроса не пишут в один лист одновременно; `false` — прежнее поведение |
+| `SHEET_LOCK_API_WAIT_SEC` | float | `15.0` | Сколько запрос API (откат, переоткрытие CVAT, рамка) ждёт занятый лист, потом 409 |
 
 Глобальный singleton доступен через `from app.config import settings`.
 

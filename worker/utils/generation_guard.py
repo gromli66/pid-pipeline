@@ -19,9 +19,11 @@ OCR). Сторож:
 Пока номер листа NULL и его никто не увеличивал, сторож ничего не меняет:
 NULL == NULL — поколение то же.
 
-Остаётся (шаг 2 потока): номер при ПОСТАНОВКЕ задачи из API (сейчас для задачи из
-API номер берётся при её старте — задача, дождавшаяся очереди после отката, считается
-новой); файлы задач через временный файл + `os.replace` при совпадении номера.
+Задача, поставленная из API, несёт номер листа на момент постановки
+(`stamp_publish` читает его из БД). Ф9 — замок на лист — ниже в этом же модуле
+(`ensure_sheet_lock`, `acquire_task_lock`; сам замок — `app/services/sheet_lock.py`).
+
+Остаётся: файлы задач через временный файл + `os.replace` при совпадении номера.
 """
 
 import logging
@@ -78,6 +80,7 @@ def release(token=None) -> None:
             # на всякий случай) — просто обнуляем
             logger.debug("generation token from another context; clearing")
     _current.set(None)
+    _holder.set(None)
 
 
 def _diagram_uid(args, kwargs) -> Optional[str]:
@@ -124,11 +127,68 @@ def _session_touches_diagram(session) -> bool:
     return any(isinstance(obj, Diagram) for obj in (*session.new, *session.dirty, *session.deleted))
 
 
+# --- Ф9: замок на лист ------------------------------------------------------------
+#
+# Сессия задачи берёт транзакционный замок листа (`app/services/sheet_lock.py`)
+# перед первой записью транзакции: flush с изменениями, DML (`query.update`,
+# `delete(...)`) или commit. Замок держится до конца транзакции, так что две
+# задачи (повторная доставка брокером, двойной запуск) и запрос API пишут лист
+# по очереди, а не вперемешку.
+#
+# Повторный вход: у задачи бывает вторая сессия (репортер под-шага —
+# `make_step_reporter`), которая коммитит, пока главная держит замок. Advisory-
+# замок принадлежит соединению, вторая сессия ждала бы первую вечно (Postgres
+# этот цикл не видит: он через питон). Поэтому, пока замок держит одна сессия
+# процесса, остальные сессии этой же задачи его не берут — задача уже владелец.
+
+_LOCK_INFO = "pid_sheet_lock"
+
+#: id сессии процесса, которая держит замок листа задачи (None — никто).
+_holder: ContextVar[Optional[int]] = ContextVar("pid_sheet_lock_holder", default=None)
+
+
+def ensure_sheet_lock(session) -> None:
+    """Взять замок листа задачи в транзакции `session`, если он здесь нужен."""
+    bound = _current.get()
+    if bound is None or session.info.get(_LOCK_INFO):
+        return
+    holder = _holder.get()
+    if holder is not None and holder != id(session):
+        return  # замок уже у другой сессии этой задачи
+    from app.services import sheet_lock
+
+    if not sheet_lock.applies(session):
+        return
+    sheet_lock.lock_sheet_sync(session.connection(), bound[0])
+    session.info[_LOCK_INFO] = True
+    _holder.set(id(session))
+
+
+def _lock_before_flush(session, flush_context, instances) -> None:
+    ensure_sheet_lock(session)
+
+
+def _lock_before_dml(orm_execute_state) -> None:
+    if orm_execute_state.is_insert or orm_execute_state.is_update or orm_execute_state.is_delete:
+        ensure_sheet_lock(orm_execute_state.session)
+
+
+def _lock_released(session, transaction) -> None:
+    """Конец корневой транзакции — замок снят самим Postgres; забываем держателя."""
+    if transaction.parent is not None:
+        return
+    if session.info.pop(_LOCK_INFO, None) and _holder.get() == id(session):
+        _holder.set(None)
+
+
 def check_before_commit(session) -> None:
     """Слушатель `before_commit`: запись из прошлого поколения не коммитится."""
     bound = _current.get()
     if bound is None:
         return
+    # Ф9: под замком листа — тогда откат из API (берёт тот же замок) не
+    # вклинится между сверкой номера и коммитом.
+    ensure_sheet_lock(session)
     uid, expected = bound
     # FOR UPDATE — только сессии, которая сама пишет строку листа (она эту строку
     # всё равно заблокирует на flush). Остальные (репортер под-шага — отдельная
@@ -159,22 +219,52 @@ def install() -> None:
     from sqlalchemy.orm import Session
 
     event.listen(Session, "before_commit", check_before_commit)
+    event.listen(Session, "before_flush", _lock_before_flush)
+    event.listen(Session, "do_orm_execute", _lock_before_dml)
+    event.listen(Session, "after_transaction_end", _lock_released)
     _installed = True
 
 
-def stamp_publish(headers: dict, body) -> None:
-    """`before_task_publish`: задача, поставленная из задачи, наследует её номер."""
-    bound = _current.get()
-    if bound is None or headers is None or GENERATION_HEADER in headers:
+def stamp_publish(headers: dict, body, session_factory=None) -> None:
+    """`before_task_publish`: задача несёт номер поколения, при котором её поставили.
+
+    Задача, поставленная из задачи того же листа (повтор, следующий этап), —
+    номер породившей задачи. Иначе (постановка из API) — номер листа из БД на
+    момент постановки (`session_factory`): задача, дождавшаяся очереди уже после
+    отката, снимется до старта, а не сочтётся новой. Номер не прочитался — задача
+    уходит без заголовка (прежнее поведение: номер возьмётся на старте) и WARNING.
+    """
+    if headers is None or GENERATION_HEADER in headers:
         return
     try:
         args, kwargs = body[0], body[1]
     except (TypeError, IndexError, KeyError):
         return
     uid = _diagram_uid(args, kwargs)
-    if uid != bound[0]:
+    if uid is None:
         return
-    headers[GENERATION_HEADER] = {"uid": bound[0], "gen": bound[1]}
+    bound = _current.get()
+    if bound is not None and bound[0] == uid:
+        headers[GENERATION_HEADER] = {"uid": bound[0], "gen": bound[1]}
+        return
+    if session_factory is None:
+        return
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        db = session_factory()
+        try:
+            found, gen = read_generation(db, uid)
+        finally:
+            db.close()
+    except SQLAlchemyError:
+        logger.warning(
+            "generation not stamped at publish: uid=%s (task will take it at start)", uid,
+            exc_info=True, extra={"uid": uid, "event": "generation_stamp_failed"},
+        )
+        return
+    if found:
+        headers[GENERATION_HEADER] = {"uid": uid, "gen": gen}
 
 
 def capture_for_task(request, args, kwargs, session_factory) -> Optional[object]:
@@ -217,3 +307,39 @@ class GenerationGuardedTask(Task):
         from app.db.session import SessionLocal
 
         capture_for_task(self.request, args, kwargs, SessionLocal)
+        acquire_task_lock(SessionLocal)
+
+
+# --- Ф9: замок задачи на лист -----------------------------------------------------
+
+#: Замок задачи этого процесса (None — задача не про лист или замок не нужен).
+_task_lock: ContextVar[Optional[object]] = ContextVar("pid_sheet_task_lock", default=None)
+
+
+def acquire_task_lock(session_factory) -> Optional[object]:
+    """Взять замок задачи на лист (после сверки поколения). Ждёт другую задачу."""
+    bound = _current.get()
+    if bound is None:
+        return None
+    from app.services import sheet_lock
+
+    probe = session_factory()
+    try:
+        if not sheet_lock.applies(probe):
+            return None
+        engine = probe.get_bind()
+    finally:
+        probe.close()
+    lock = sheet_lock.TaskSheetLock(bound[0], engine)
+    lock.acquire()
+    _task_lock.set(lock)
+    return lock
+
+
+def release_task_lock() -> None:
+    """`task_postrun`: отпустить замок задачи (идемпотентно)."""
+    lock = _task_lock.get()
+    if lock is None:
+        return
+    _task_lock.set(None)
+    lock.release()

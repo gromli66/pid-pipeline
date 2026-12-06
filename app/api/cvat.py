@@ -519,6 +519,10 @@ async def reopen_bbox_validation(
     """
     obs.bind(uid=str(uid), phase="cvat_validation")
 
+    # Ф9: замок на лист — до чтения листа (проверка статуса под замком).
+    from app.services.sheet_lock import lock_sheet_or_409
+    await lock_sheet_or_409(db, uid)
+
     result = await db.execute(select(Diagram).where(Diagram.uid == uid))
     diagram = result.scalar_one_or_none()
     if not diagram:

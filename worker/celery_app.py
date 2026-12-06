@@ -165,6 +165,7 @@ def _reset_obs_context(**_kwargs) -> None:
     # Поколение листа — тоже с чистого листа (контекст процесса переживает задачу).
     from worker.utils import generation_guard
     generation_guard.release()
+    generation_guard.release_task_lock()
 
 
 @task_postrun.connect
@@ -175,13 +176,16 @@ def _release_generation(**_kwargs) -> None:
     """
     from worker.utils import generation_guard
     generation_guard.release()
+    # Ф9: замок задачи на лист — тоже только на время задачи.
+    generation_guard.release_task_lock()
 
 
 @before_task_publish.connect
 def _stamp_generation(headers=None, body=None, **_kwargs) -> None:
-    """Повтор и следующий этап, поставленные из задачи, несут её номер поколения."""
+    """Задача несёт номер поколения листа на момент постановки (из задачи или из API)."""
+    from app.db.session import SessionLocal
     from worker.utils import generation_guard
-    generation_guard.stamp_publish(headers, body)
+    generation_guard.stamp_publish(headers, body, SessionLocal)
 
 
 def _install_generation_guard() -> None:

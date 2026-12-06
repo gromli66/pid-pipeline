@@ -18,10 +18,20 @@ Revises: 0013_add_prtx
 
 ⛔ Без новых значений перечислений и без `ALTER TYPE`: откат релиза безопасен —
 старый код новые колонки просто не читает, а `downgrade` их снимает целиком.
+
+Downgrade на данных (red-team п. 25): отметки «проверено» ставит оператор руками,
+снять их молча — потерять его труд. Поэтому перед снятием колонок непустые
+значения копируются в `diagrams_meta_0014_backup` (WARNING с числом листов), а
+повторный `upgrade` их возвращает и таблицу-копию удаляет. Нет данных — нет и
+таблицы-копии: на чистой БД миграция ведёт себя как прежде.
 """
+
+import logging
 
 import sqlalchemy as sa
 from alembic import op
+
+logger = logging.getLogger("alembic.runtime.migration")
 
 revision = "0014_sheet_meta_generation"
 down_revision = "0013_add_prtx"
@@ -41,12 +51,50 @@ COLUMNS = (
 )
 
 
+#: Таблица-копия значений новых колонок на время отката миграции.
+BACKUP = "diagrams_meta_0014_backup"
+
+
+def _has_backup(bind) -> bool:
+    return BACKUP in sa.inspect(bind).get_table_names()
+
+
 def upgrade() -> None:
     for name, type_ in COLUMNS:
         op.add_column("diagrams", sa.Column(name, type_, nullable=True))
+    bind = op.get_bind()
+    if not _has_backup(bind):
+        return
+    # Вернуть то, что сохранил downgrade (коррелированный UPDATE — один и тот же
+    # SQL на Postgres и SQLite).
+    for name, _type in COLUMNS:
+        op.execute(
+            f"UPDATE diagrams SET {name} = "
+            f"(SELECT b.{name} FROM {BACKUP} b WHERE b.uid = diagrams.uid) "
+            f"WHERE uid IN (SELECT uid FROM {BACKUP})"
+        )
+    restored = bind.execute(sa.text(f"SELECT count(*) FROM {BACKUP}")).scalar()
+    op.drop_table(BACKUP)
+    logger.warning("0014 upgrade: restored sheet metadata of %s sheets from %s", restored, BACKUP)
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    names = [name for name, _type in COLUMNS]
+    any_set = " OR ".join(f"{name} IS NOT NULL" for name in names)
+    keep = bind.execute(sa.text(f"SELECT count(*) FROM diagrams WHERE {any_set}")).scalar()
+    if _has_backup(bind):
+        # Прежняя копия старше текущих колонок (upgrade её не вернул) — заменяем.
+        logger.warning("0014 downgrade: replacing stale %s", BACKUP)
+        op.drop_table(BACKUP)
+    if keep:
+        op.execute(
+            f"CREATE TABLE {BACKUP} AS SELECT uid, {', '.join(names)} FROM diagrams WHERE {any_set}"
+        )
+        logger.warning(
+            "0014 downgrade: sheet metadata of %s sheets copied to %s "
+            "(upgrade restores it; drop the table to discard)", keep, BACKUP,
+        )
     # batch: на Postgres — обычный ALTER TABLE DROP COLUMN; на SQLite (тест
     # миграции без Postgres) — пересборка таблицы, иначе DROP COLUMN не везде есть.
     with op.batch_alter_table("diagrams") as batch:

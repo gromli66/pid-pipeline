@@ -41,6 +41,7 @@ from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.storage import StorageService
 from app.services.sheet_generation import bump_generation
+from app.services.sheet_lock import lock_sheet_or_409
 from app.core import obs
 from app.core.errors import PipelineError
 from app.core.logging import get_logger
@@ -149,6 +150,8 @@ async def save_cleaned_image(
     db: AsyncSession = Depends(get_async_db),
 ):
     """Сохранить очищенное: бэкап raw → image_raw.png, очищенное → image.png."""
+    # Ф9: замок на лист — до чтения листа (проверка статуса под замком).
+    await lock_sheet_or_409(db, uid)
     diagram = await _get_diagram(uid, db)
 
     if diagram.status not in _FRAME_EDITABLE:

@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     # Logging (DEBUG по умолчанию, переключается на INFO через .env)
     LOG_LEVEL: str = Field(default="DEBUG")
 
+    # Замок на лист (Ф9, `app/services/sheet_lock.py`): false — замок не берётся,
+    # поведение побайтно прежнее. Сколько запрос API ждёт занятый лист до 409.
+    SHEET_WRITE_LOCK: bool = Field(default=True)
+    SHEET_LOCK_API_WAIT_SEC: float = Field(default=15.0)
+
 
 @lru_cache()
 def get_settings() -> Settings:
