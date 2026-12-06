@@ -19,6 +19,11 @@ import cv2
 import numpy as np
 from skimage.morphology import skeletonize
 
+try:  # воркер: modules/ на sys.path
+    from skeleton_extension.fast_ops import dilate_groups_tiled, min_channels
+except ImportError:  # тесты/клиент: импорт как modules.mask_refinement
+    from modules.skeleton_extension.fast_ops import dilate_groups_tiled, min_channels
+
 logger = logging.getLogger(__name__)
 
 
@@ -52,7 +57,7 @@ def refine_pipe_mask(pipe_mask_bin, image_bgr, node_mask_bin=None,
         return np.zeros((H, W), dtype=np.uint8), {"time": 0, "skeleton_px": 0}
 
     # ── 2. Бинаризация оригинала → DT → карта толщин ──
-    gray = np.min(image_bgr, axis=2)
+    gray = min_channels(image_bgr)
     binary = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY, 51, 10)
@@ -75,25 +80,20 @@ def refine_pipe_mask(pipe_mask_bin, image_bgr, node_mask_bin=None,
             (skel_ys[uncovered_idx], skel_xs[uncovered_idx]))
         tree = cKDTree(covered_pts)
         _, nearest = tree.query(uncovered_pts)
-        for i, idx in enumerate(uncovered_idx):
-            thickness_map[skel_ys[idx], skel_xs[idx]] = \
-                skel_thick[covered][nearest[i]]
+        # Векторно (п. 44): точки скелета уникальны, skel_thick — копия → = поточечному циклу
+        thickness_map[skel_ys[uncovered_idx], skel_xs[uncovered_idx]] = \
+            skel_thick[covered][nearest]
     elif not np.any(covered):
         thickness_map[skel_ys, skel_xs] = fallback
 
     # ── 4. Adaptive dilate ──
-    mask = np.zeros((H, W), dtype=np.uint8)
     diameters = thickness_map[skel_ys, skel_xs]
     diameters_int = np.clip(
         np.round(diameters).astype(int), min_thickness, max_thickness)
     diameters_int = diameters_int | 1  # нечётные для симметричного ядра
 
-    for d in np.unique(diameters_int):
-        group = (diameters_int == d)
-        group_skel = np.zeros((H, W), dtype=np.uint8)
-        group_skel[skel_ys[group], skel_xs[group]] = 1
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d))
-        mask = np.maximum(mask, cv2.dilate(group_skel, kernel))
+    # Только тайлы с точками группы (п. 44, побайтно = полнокадровому циклу)
+    mask = dilate_groups_tiled((H, W), skel_ys, skel_xs, diameters_int)
 
     # ── 5. Clip к реальным линиям + исходной маске ──
     clip_expand = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))

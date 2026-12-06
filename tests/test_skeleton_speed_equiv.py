@@ -1,0 +1,276 @@
+"""П. 44 плана работ: скелет без полнокадровых проходов — новая версия побайтно = старой.
+
+Эталон — дословные копии функций базы 06e1e74 в tests/_skeleton_legacy_ref.py.
+Золотой тест на реальном листе R — вне pytest (скрипт стенда swarm_2026-12-06/work_p44/).
+"""
+import importlib
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+import _skeleton_legacy_ref as legacy  # noqa: E402
+from modules.skeleton_extension import core  # noqa: E402
+from modules.skeleton_extension import fast_ops  # noqa: E402
+from modules.skeleton_extension import mask_generation  # noqa: E402
+from modules import mask_refinement  # noqa: E402
+
+
+# ---------------------------------------------------------------- синтетика
+def _scene(seed, h=700, w=900):
+    """Лист: линии разной толщины и цвета, маска труб с разрывами, узлы-прямоугольники."""
+    rng = np.random.default_rng(seed)
+    img = np.full((h, w, 3), 255, np.uint8)
+    pipe = np.zeros((h, w), np.uint8)
+    for _ in range(40):
+        y0, x0 = int(rng.integers(0, h)), int(rng.integers(0, w))
+        if rng.random() < 0.5:
+            y1, x1 = y0, int(rng.integers(0, w))
+        else:
+            y1, x1 = int(rng.integers(0, h)), x0
+        t = int(rng.integers(1, 7))
+        color = tuple(int(c) for c in rng.integers(0, 90, 3))
+        cv2.line(img, (x0, y0), (x1, y1), color, t)
+        cv2.line(pipe, (x0, y0), (x1, y1), 255, t + 2)
+    # разрывы маски труб — чтобы были концы и BFS/направленные линии
+    for _ in range(60):
+        y, x = int(rng.integers(0, h)), int(rng.integers(0, w))
+        pipe[max(0, y - 4):y + 4, max(0, x - 4):x + 4] = 0
+    nodes = np.zeros((h, w), np.uint8)
+    for _ in range(8):
+        y, x = int(rng.integers(0, h - 40)), int(rng.integers(0, w - 40))
+        cv2.rectangle(img, (x, y), (x + 30, y + 25), (0, 0, 0), 2)
+        nodes[y:y + 25, x:x + 30] = 255
+    return img, pipe, nodes
+
+
+def _random_skeleton(seed, h=300, w=400):
+    from skimage.morphology import skeletonize
+    rng = np.random.default_rng(seed)
+    m = np.zeros((h, w), np.uint8)
+    for _ in range(25):
+        pts = rng.integers(0, [w, h], size=(2, 2))
+        cv2.line(m, tuple(int(v) for v in pts[0]), tuple(int(v) for v in pts[1]), 1, int(rng.integers(1, 5)))
+    return skeletonize(m > 0).astype(np.uint8)
+
+
+# ---------------------------------------------------------------- trace_from_endpoint
+@pytest.mark.parametrize("seed", range(5))
+def test_trace_from_endpoint_set_equiv(seed):
+    sk = _random_skeleton(seed)
+    ys, xs = np.where(sk > 0)
+    rng = np.random.default_rng(100 + seed)
+    pick = rng.choice(len(ys), size=min(400, len(ys)), replace=False)
+    for i in pick:
+        for ep in ((ys[i], xs[i]), (int(ys[i]), int(xs[i]))):
+            for L in (1, 5, 15, 600):
+                assert core.trace_from_endpoint(sk, ep, L) == legacy.trace_from_endpoint(sk, ep, L)
+
+
+def test_trace_from_endpoint_no_fullframe_alloc(monkeypatch):
+    sk = _random_skeleton(7)
+    ys, xs = np.where(sk > 0)
+
+    def boom(*a, **k):
+        raise AssertionError("полнокадровый zeros_like в trace_from_endpoint")
+
+    monkeypatch.setattr(core.np, "zeros_like", boom)
+    core.trace_from_endpoint(sk, (ys[0], xs[0]), 15)
+
+
+# ---------------------------------------------------------------- BFS
+def _bfs_inputs(seed, with_bg):
+    img, pipe, nodes = _scene(seed)
+    from skimage.morphology import skeletonize
+    gray = cv2.adaptiveThreshold(np.min(img, axis=2), 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                 cv2.THRESH_BINARY, 51, 10)
+    skel = skeletonize(pipe > 127).astype(np.uint8) * 255
+    skel[nodes > 0] = 0
+    ends = core.find_skeleton_endpoints(skel > 0) if hasattr(core, "find_skeleton_endpoints") else []
+    ends = [tuple(e) for e in ends]
+    n_lab, labels = cv2.connectedComponents((skel > 127).astype(np.uint8), connectivity=8)
+    ep2c = {i: int(labels[e[0], e[1]]) for i, e in enumerate(ends)}
+    rng = np.random.default_rng(seed)
+    prot = np.zeros_like(pipe)
+    for e in ends[::3]:
+        prot[max(0, e[0] - 6):e[0] + 6, max(0, e[1] - 6):e[1] + 6] = 255
+    connected = set(int(i) for i in rng.choice(len(ends), size=len(ends) // 5, replace=False)) if ends else set()
+    remaining = [e for i, e in enumerate(ends) if i not in connected]
+    rem_idx = [i for i in range(len(ends)) if i not in connected]
+    cfg = {"bfs_max_depth": 400, "bfs_mask_tolerance": 5}
+    if with_bg:
+        bg = np.zeros_like(nodes)
+        bg[:, : nodes.shape[1] // 2] = nodes[:, : nodes.shape[1] // 2]
+        cfg["background_node_mask"] = bg
+    return (remaining, rem_idx, skel, nodes, gray, prot, ep2c, ends, connected, labels, cfg)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 3, 4])  # сид 2 с bg — путей нет, проверять нечего
+@pytest.mark.parametrize("with_bg", [False, True])
+def test_bfs_flat_index_equal(seed, with_bg):
+    args = _bfs_inputs(seed, with_bg)
+    assert len(args[0]) > 5, "синтетика без концов — тест ничего не проверяет"
+    old = legacy.bfs_connect_endpoints(*args, verbose=False)
+    new = core.bfs_connect_endpoints(*args, verbose=False)
+    assert np.array_equal(old[0], new[0])
+    assert old[1] == new[1]
+    assert old[2] == new[2]
+    assert [(p["type"], p["ep_idx"], [tuple(map(int, q)) for q in p["points"]]) for p in old[3]] == \
+           [(p["type"], p["ep_idx"], [tuple(map(int, q)) for q in p["points"]]) for p in new[3]]
+    assert any(p["type"] != "no_path" for p in new[3]), "ни одного найденного пути — тест слабый"
+
+
+# ---------------------------------------------------------------- min / dilate / refine
+@pytest.mark.parametrize("shape", [(37, 53, 3), (5, 7, 3), (64, 64, 4), (16, 16, 2)])
+def test_cv2_min_equals_np_min(shape):
+    rng = np.random.default_rng(1)
+    img = rng.integers(0, 256, size=shape, dtype=np.uint8)
+    assert np.array_equal(fast_ops.min_channels(img), np.min(img, axis=2))
+    img_nc = np.asfortranarray(img)
+    assert np.array_equal(fast_ops.min_channels(img_nc), np.min(img_nc, axis=2))
+
+
+@pytest.mark.parametrize("tile", [1024, 64, 37])
+def test_adaptive_dilate_tiled_equal(tile):
+    rng = np.random.default_rng(tile)
+    H, W = 300, 420
+    n = 3000
+    # точки у краёв листа и у границ тайлов
+    ys = np.concatenate([rng.integers(0, H, n), np.array([0, H - 1, 0, H - 1, tile - 1, tile, tile + 1])])
+    xs = np.concatenate([rng.integers(0, W, n), np.array([0, 0, W - 1, W - 1, tile, tile - 1, tile + 2])])
+    ys = np.clip(ys, 0, H - 1)
+    xs = np.clip(xs, 0, W - 1)
+    pts = np.unique(ys * W + xs)
+    ys, xs = pts // W, pts % W
+    diam = rng.choice(np.arange(3, 42, 2), size=len(ys))
+    old = np.zeros((H, W), np.uint8)
+    for d in np.unique(diam):
+        g = np.zeros((H, W), np.uint8)
+        g[ys[diam == d], xs[diam == d]] = 1
+        old = np.maximum(old, cv2.dilate(g, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d))))
+    new = fast_ops.dilate_groups_tiled((H, W), ys, xs, diam, tile=tile)
+    assert np.array_equal(old, new)
+
+
+def test_adaptive_dilate_function_equal():
+    sk = _random_skeleton(3, 500, 600)
+    rng = np.random.default_rng(3)
+    tm = rng.uniform(0, 41, sk.shape).astype(np.float32)
+    o_mask, o_st = legacy._adaptive_dilate(sk, tm)
+    n_mask, n_st = mask_generation._adaptive_dilate(sk, tm)
+    assert np.array_equal(o_mask, n_mask) and o_st == n_st
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_thickness_vectorized_equal(seed):
+    """refine_pipe_mask целиком: векторная толщина + тайлы + cv2.min = старому."""
+    img, pipe, nodes = _scene(seed)
+    pm = (pipe > 127).astype(np.uint8)
+    nm = (nodes > 127).astype(np.uint8)
+    o, o_st = legacy.refine_pipe_mask(pm, img, nm)
+    n, n_st = mask_refinement.refine_pipe_mask(pm, img, nm)
+    assert np.array_equal(o, n)
+    o_st.pop("time"); n_st.pop("time")
+    assert o_st == n_st
+
+
+# ---------------------------------------------------------------- чтение масок
+def _old_read(p):
+    m = cv2.imread(str(p))
+    return cv2.cvtColor(m, cv2.COLOR_BGR2GRAY) if m is not None and len(m.shape) == 3 else m
+
+
+def test_grayscale_read_equal(tmp_path):
+    rng = np.random.default_rng(5)
+    for name, arr in {
+        "bin.png": (rng.random((80, 90)) > 0.5).astype(np.uint8) * 255,
+        "gray_any.png": rng.integers(0, 256, (80, 90), dtype=np.uint8),  # не только 0/255 — тоже точно
+    }.items():
+        p = tmp_path / name
+        cv2.imwrite(str(p), arr)
+        assert fast_ops._png_is_gray8(str(p))
+        assert np.array_equal(fast_ops.read_mask_gray(str(p)), _old_read(p))
+
+
+def test_mask_only_0_255(tmp_path, monkeypatch):
+    """Цветной PNG (upload_validated_mask принимает любой) — быстрый путь не берётся, результат старый."""
+    rng = np.random.default_rng(6)
+    color = rng.integers(0, 256, (60, 70, 3), dtype=np.uint8)
+    p = tmp_path / "color.png"
+    cv2.imwrite(str(p), color)
+    assert not fast_ops._png_is_gray8(str(p))
+    # IMREAD_GRAYSCALE на цветном PNG расходится со старым путём на пороге — поэтому и нужна проверка
+    calls = []
+    real = cv2.imread
+
+    def spy(path, flags=cv2.IMREAD_COLOR):
+        calls.append(flags)
+        return real(path, flags)
+
+    monkeypatch.setattr(fast_ops.cv2, "imread", spy)
+    assert np.array_equal(fast_ops.read_mask_gray(str(p)), _old_read(p))
+    assert cv2.IMREAD_GRAYSCALE not in calls
+    # 16-битный серый и JPEG — тоже старый путь
+    p16 = tmp_path / "g16.png"
+    cv2.imwrite(str(p16), (rng.integers(0, 65535, (20, 20))).astype(np.uint16))
+    assert not fast_ops._png_is_gray8(str(p16))
+    pj = tmp_path / "m.jpg"
+    cv2.imwrite(str(pj), (rng.random((20, 20)) > 0.5).astype(np.uint8) * 255)
+    assert not fast_ops._png_is_gray8(str(pj))
+    assert np.array_equal(fast_ops.read_mask_gray(str(pj)), _old_read(pj))
+    assert fast_ops.read_mask_gray(str(tmp_path / "missing.png")) is None
+
+
+# ---------------------------------------------------------------- весь process_single_image
+@pytest.mark.parametrize("simple", [False, True])
+def test_process_single_image_equal(tmp_path, monkeypatch, simple):
+    """Конвейер skeleton_extension целиком: новая версия = старой (эталонные функции подставлены)."""
+    proc = importlib.import_module("modules.skeleton_extension.processing")
+    img, pipe, nodes = _scene(11, 600, 800)
+    po, pp, pn = tmp_path / "o.png", tmp_path / "p.png", tmp_path / "n.png"
+    cv2.imwrite(str(po), img)
+    cv2.imwrite(str(pp), pipe)
+    cv2.imwrite(str(pn), nodes)
+    cfg = dict(simple_mode=simple, node_boundary_expansion=1, trim_length=10, trim_protection=15, mask_width=8,
+               extend_radius=5, direction_trace_length=5, max_line_length=600, endpoint_search_radius=5,
+               endpoint_line_white_tolerance=2, skeleton_search_radius=5, skeleton_line_white_tolerance=2,
+               bfs_max_depth=1000, bfs_iterations=1, bfs_mask_tolerance=5, remove_orphans=False,
+               orphan_trim_length=5, orphan_touch_distance=3, debug=False)
+    assert proc.process_single_image(str(po), str(pp), str(pn), str(tmp_path / "m_new.png"),
+                                     str(tmp_path / "s_new.png"), dict(cfg))
+    with monkeypatch.context() as m:
+        m.setattr(core, "trace_from_endpoint", legacy.trace_from_endpoint)
+        m.setattr(proc, "bfs_connect_endpoints", legacy.bfs_connect_endpoints)
+        m.setattr(proc, "read_mask_gray", _old_read)
+        m.setattr(proc, "min_channels", lambda a: np.min(a, axis=2))
+        assert proc.process_single_image(str(po), str(pp), str(pn), str(tmp_path / "m_old.png"),
+                                         str(tmp_path / "s_old.png"), dict(cfg))
+    for a, b in (("s_new.png", "s_old.png"), ("m_new.png", "m_old.png")):
+        assert (tmp_path / a).read_bytes() == (tmp_path / b).read_bytes(), a
+
+
+# ---------------------------------------------------------------- bg_mask (из п. 40)
+def test_no_background_ann_gives_none(tmp_path):
+    from worker.tasks.skeleton import _build_background_node_mask
+    nm = tmp_path / "node_mask.png"
+    cv2.imwrite(str(nm), np.zeros((50, 60), np.uint8))
+    coco = {"annotations": [{"category_id": 1, "bbox": [1, 2, 10, 10]}]}
+    assert _build_background_node_mask(coco, {7}, nm) is None
+    assert _build_background_node_mask(coco, set(), nm) is None
+    m = _build_background_node_mask(coco, {1}, nm)
+    assert m.shape == (50, 60) and m.dtype == np.uint8 and set(np.unique(m)) <= {0, 255} and m.any()
+
+
+def test_bg_none_equals_zero_mask():
+    """None и пустая маска background дают тот же выход BFS."""
+    args = list(_bfs_inputs(2, False))
+    cfg_none = dict(args[-1])
+    cfg_zero = dict(args[-1], background_node_mask=np.zeros_like(args[3]))
+    a = core.bfs_connect_endpoints(*args[:-1], cfg_none, verbose=False)
+    b = core.bfs_connect_endpoints(*args[:-1], cfg_zero, verbose=False)
+    assert np.array_equal(a[0], b[0]) and a[1] == b[1] and a[2] == b[2]

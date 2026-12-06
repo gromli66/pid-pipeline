@@ -7,6 +7,8 @@ Mask Generation - Преобразование скелета в маску
 import cv2
 import numpy as np
 
+from .fast_ops import dilate_groups_tiled, min_channels
+
 
 def find_skeleton_endpoints(skeleton):
     """Найти endpoints скелета"""
@@ -137,7 +139,7 @@ def _binarize_original(original_image):
         binary: uint8 (255 = фон/белый, 0 = линии/чёрный)
     """
     if len(original_image.shape) == 3:
-        gray = np.min(original_image, axis=2)
+        gray = min_channels(original_image)
     else:
         gray = original_image
 
@@ -263,16 +265,8 @@ def _adaptive_dilate(skeleton_binary, thickness_map, min_thickness=2):
 
     unique_diams = np.unique(diameters_int)
 
-    for d in unique_diams:
-        # Маска пикселей скелета с этим диаметром
-        group_mask = (diameters_int == d)
-        group_skel = np.zeros((h, w), dtype=np.uint8)
-        group_skel[skel_ys[group_mask], skel_xs[group_mask]] = 1
-
-        # Dilate этой группы
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d))
-        dilated = cv2.dilate(group_skel, kernel)
-        mask = np.maximum(mask, dilated)
+    # Dilate каждой группы диаметров — только в тайлах с её точками (п. 44, побайтно = полнокадровому)
+    mask = dilate_groups_tiled((h, w), skel_ys, skel_xs, diameters_int)
 
     stats = {
         'method': 'adaptive',
