@@ -5,6 +5,7 @@ Persistent connection + retry при потере связи.
 """
 
 import httpx
+import threading
 import time
 import logging
 from pathlib import Path
@@ -145,8 +146,21 @@ class APIClient:
         self.max_retries = max_retries
         self.retry_delay = retry_delay
 
-        # Persistent client с connection pooling
-        self._client = httpx.Client(
+        # Persistent client с connection pooling. С п. 42 его зовут два потока
+        # (нить опроса статуса и GUI-поток): пересоздание после обрыва идёт
+        # под замком и только один раз на обрыв — см. `_renew_client`.
+        self._client_lock = threading.Lock()
+        self._closed = False
+        self._client = self._new_client()
+
+        # Кэш бюджетов прогресса (p50 из /api/stats/stage-durations): на сессию,
+        # с TTL — реальный HTTP раз в _STAGE_DURATIONS_TTL_SEC, даже если метод
+        # дёргают на каждом обновлении стадий.
+        self._stage_durations_cache: Optional[Dict[str, float]] = None
+        self._stage_durations_expiry: float = 0.0
+
+    def _new_client(self) -> httpx.Client:
+        return httpx.Client(
             base_url=self.base_url,
             timeout=self.timeout,
             limits=httpx.Limits(
@@ -155,15 +169,57 @@ class APIClient:
             ),
         )
 
-        # Кэш бюджетов прогресса (p50 из /api/stats/stage-durations): на сессию,
-        # с TTL — реальный HTTP раз в _STAGE_DURATIONS_TTL_SEC, даже если метод
-        # дёргают на каждом обновлении стадий.
-        self._stage_durations_cache: Optional[Dict[str, float]] = None
-        self._stage_durations_expiry: float = 0.0
-
     def close(self):
         """Закрыть HTTP соединения."""
-        self._client.close()
+        with self._client_lock:
+            self._closed = True
+            client = self._client
+        client.close()
+
+    def _renew_client(self, used: httpx.Client) -> None:
+        """Пересоздать клиент после обрыва связи на клиенте ``used``.
+
+        Пересоздаёт только тот поток, чей клиент ещё стоит: второй поток,
+        поймавший тот же обрыв, видит, что клиент уже новый, и просто
+        повторяет на нём. Новый клиент ставится ДО закрытия старого: другой
+        поток, взявший ``self._client`` в это время, получает рабочий клиент,
+        а не закрытый. После ``close()`` не пересоздаёт ничего.
+        """
+        with self._client_lock:
+            if self._closed or self._client is not used:
+                return
+            self._client = self._new_client()
+        try:
+            used.close()
+        except httpx.HTTPError as exc:
+            # Закрывается уже оборванный пул — отказ закрытия не мешает
+            # повтору на новом клиенте, но след остаётся.
+            logger.warning("старый HTTP-клиент не закрылся после обрыва %s: %r",
+                           self.base_url, exc)
+
+    def _request_once(self, used: list, method: str, endpoint: str,
+                      **kwargs) -> httpx.Response:
+        """Один запрос на текущем клиенте.
+
+        Клиент закрыли под запросом (другой поток пересоздал его после обрыва)
+        — повтор на новом, это не попытка и не ошибка оператора. Закрыт сам
+        `APIClient` (`close()` на выходе) — `RuntimeError` уходит как есть.
+        В ``used[0]`` — клиент, на котором ушёл последний запрос: по нему
+        `_renew_client` решает, пересоздавать ли.
+        """
+        for _ in range(3):
+            client = used[0] = self._client
+            try:
+                return client.request(method, endpoint, **kwargs)
+            except RuntimeError:
+                with self._client_lock:
+                    renewed = not self._closed and self._client is not client
+                if not (client.is_closed and renewed):
+                    raise
+                logger.info("%s %s: HTTP-клиент пересоздан другим потоком — "
+                            "повтор на новом", method.upper(), endpoint)
+        client = used[0] = self._client
+        return client.request(method, endpoint, **kwargs)
 
     def _send(
         self,
@@ -182,8 +238,9 @@ class APIClient:
         last_error = None
         attempts_made = 0
         for attempt in range(max_retries + 1):
+            used: list = [self._client]
             try:
-                response = self._client.request(method, endpoint, **kwargs)
+                response = self._request_once(used, method, endpoint, **kwargs)
 
                 if response.status_code >= 400:
                     try:
@@ -215,19 +272,9 @@ class APIClient:
                         f"retrying in {delay:.1f}s: {exc}"
                     )
                     time.sleep(delay)
-                    # Пересоздаём client при connection reset
-                    try:
-                        self._client.close()
-                    except Exception:
-                        pass
-                    self._client = httpx.Client(
-                        base_url=self.base_url,
-                        timeout=self.timeout,
-                        limits=httpx.Limits(
-                            max_connections=10,
-                            max_keepalive_connections=5,
-                        ),
-                    )
+                    # Пересоздаём client при connection reset — один раз на
+                    # обрыв, даже если его поймали оба потока.
+                    self._renew_client(used[0])
 
         # Число ФАКТИЧЕСКИХ попыток, а не потолок: после отказа без повтора
         # «after 4 attempts» было бы неправдой ровно в том сообщении, по
