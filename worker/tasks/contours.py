@@ -217,6 +217,9 @@ def task_extract_contours(self, diagram_uid: str, ann_ids=None):
                 continue
             eligible_anns.append(ann)
 
+        # Канал 5 «соседи» — всегда из всех подходящих аннотаций листа, как при
+        # полном запуске: выборочный пересчёт даёт тот же контур (п. 52, решение 16.10).
+        neighbor_anns = eligible_anns
         if ann_ids:
             _sel = set(ann_ids)
             eligible_anns = [a for a in eligible_anns if a.get("id") in _sel]
@@ -265,6 +268,7 @@ def task_extract_contours(self, diagram_uid: str, ann_ids=None):
                 image=image,
                 detections=eligible_anns,
                 pipe_mask=pipe_mask,
+                neighbors=neighbor_anns,
             )
 
         logger.info(

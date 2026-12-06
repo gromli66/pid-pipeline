@@ -634,6 +634,7 @@ class ContourExtractor:
         image: np.ndarray,
         detections: list,
         pipe_mask: Optional[np.ndarray] = None,
+        neighbors: Optional[list] = None,
     ) -> list:
         """Process all symbols in a P&ID image.
 
@@ -642,10 +643,16 @@ class ContourExtractor:
             detections: List of COCO annotation dicts. Each must have 'bbox'
                         and optionally 'segmentation'.
             pipe_mask:  Full-image pipe mask, HxW uint8.
+            neighbors:  Optional pool for channel 5 (other nodes). None ->
+                        `detections` (old behaviour). Selective re-run passes
+                        ALL eligible annotations of the sheet here, so ch5 and
+                        the contour match a full run (plan item 52). Each
+                        detection is excluded from its own pool by identity.
 
         Returns:
             List of result dicts, one per detection (same format as predict()).
         """
+        pool = detections if neighbors is None else neighbors
         results = []
         n = len(detections)
         log_every = max(1, n // 10)  # ~10 progress lines per batch (CPU visibility)
@@ -662,8 +669,8 @@ class ContourExtractor:
                 if len(flat) >= 6:
                     rough_polygon = [(flat[i], flat[i+1]) for i in range(0, len(flat), 2)]
 
-            # Other annotations = all detections except current
-            other_anns = [d for d in detections if d is not det]
+            # Other annotations = whole pool (all eligible) except current
+            other_anns = [d for d in pool if d is not det]
 
             # Progress in logs -> movement visible on CPU (~25s batch, obs batch3);
             # typed per-node failure -> InferenceError(step=compute).
