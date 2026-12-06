@@ -15,3 +15,7 @@
 
 ## Что осталось
 - `tools/suite_baseline.py --check --fast` не прогнан (срок/окружение).
+
+## Результаты (облако, 06.12 ~21:46 UTC)
+- `pytest tests/test_worker/test_contours_selective.py`: 4 passed (нужны scipy, celery).
+- Проба «тест ловит баг»: с `worker/tasks/contours.py` и `modules/sam2_contour.py` с 06e1e74 — 2 failed, 2 passed; с веткой — 4 passed. Тест настоящий.
