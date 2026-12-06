@@ -50,9 +50,9 @@ async def close_stale_stages(db, diagram_uid, reason: str) -> list:
     Возвращает celery id закрытых стадий: отозвать их — `revoke_stale_tasks`, ПОСЛЕ
     коммита (не отзывать задачи, если откат не состоялся).
     """
-    from sqlalchemy import select
+    from sqlalchemy import or_, select
 
-    from app.models.stage import ProcessingStage, StageStatus
+    from app.models.stage import ProcessingStage, StageStatus, StageType
 
     result = await db.execute(
         select(ProcessingStage).where(
@@ -62,7 +62,12 @@ async def close_stale_stages(db, diagram_uid, reason: str) -> list:
             # (рамка `/start`, CVAT-операция в запросе API): сторож поколения их
             # не трогает, их закрывает собственный эндпоинт. Закрой мы RUNNING-
             # строку рамки при сохранении очистки, `/complete` её бы не нашёл.
-            ProcessingStage.celery_task_id.isnot(None),
+            # Раскладка — всегда задача воркера: строка PENDING без id — сирота
+            # диспетчера (API умер между коммитом строки и записью id); оставь
+            # её — `dispatch_layout(force=True)` навсегда отвечал бы
+            # already_running (проверка починки 07.12).
+            or_(ProcessingStage.celery_task_id.isnot(None),
+                ProcessingStage.stage_type == StageType.LAYOUT),
         )
     )
     task_ids = []

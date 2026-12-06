@@ -86,6 +86,13 @@ class FakeDB:
         # Прошлого результата OCR нет (задача идёт впервые); граф — есть.
         return FakeQuery(None, self.graph_artifact)
 
+    def execute(self, stmt):
+        # Сторож поколения (`generation_guard.capture_for_task`) читает номер
+        # листа до старта задачи: лист есть, поколение NULL (не откатывали).
+        result = MagicMock()
+        result.first.return_value = (None,)
+        return result
+
     def add(self, obj):
         self.added.append(obj)
 
