@@ -34,7 +34,6 @@ import os
 import sys
 import uuid
 from unittest.mock import MagicMock
-from types import SimpleNamespace
 
 import pytest
 
@@ -88,11 +87,11 @@ class FakeDB:
         return FakeQuery(None, self.graph_artifact)
 
     def execute(self, stmt):
-        # Сторож поколения (worker/utils/generation_guard.py) читает
-        # `select(Diagram.generation)` перед стартом задачи: лист есть,
-        # поколение — как у листа (NULL — ни разу не откатывали).
-        row = (getattr(self.diagram, "generation", None),)
-        return SimpleNamespace(first=lambda: row)
+        # Сторож поколения (`generation_guard.capture_for_task`) читает номер
+        # листа до старта задачи: лист есть, поколение NULL (не откатывали).
+        result = MagicMock()
+        result.first.return_value = (None,)
+        return result
 
     def add(self, obj):
         self.added.append(obj)
