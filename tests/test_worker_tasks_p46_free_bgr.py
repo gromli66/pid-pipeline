@@ -105,6 +105,13 @@ def _common(monkeypatch, mod, status, cfg):
         monkeypatch.setattr(mod, name, MagicMock())
     import worker.utils.device as dev
     monkeypatch.setattr(dev, "resolve_device", lambda: "cpu")
+    # torch задачи берут лениво (внутри функции); в CI-окружении (api+ui+dev) его
+    # нет — заглушка той поверхности, что задачам нужна на cpu
+    fake_torch = types.ModuleType("torch")
+    fake_torch.device = lambda name: SimpleNamespace(type=str(name))
+    fake_torch.load = lambda *a, **k: {"config": {}, "model_state_dict": {}, "epoch": 1}
+    fake_torch.cuda = SimpleNamespace(empty_cache=lambda: None)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
     return diagram
 
 
@@ -194,7 +201,6 @@ def _fake_vis(img_rgb, skeleton, junctions, bridges, square_size):
 
 @pytest.mark.parametrize("vis", [False, True])
 def test_junction_drops_bgr_and_heatmaps(storage, monkeypatch, vis):
-    import torch
     import worker.tasks.junction as jt
 
     cfg = SimpleNamespace(
@@ -205,8 +211,6 @@ def test_junction_drops_bgr_and_heatmaps(storage, monkeypatch, vis):
         ),
     )
     _common(monkeypatch, jt, "SKELETONIZED_FINAL", cfg)
-    monkeypatch.setattr(torch, "load", lambda *a, **k: {"config": {}, "model_state_dict": {},
-                                                         "epoch": 1})
     alive = {}
     hm_ref = {}
     rgb_seen = {}
