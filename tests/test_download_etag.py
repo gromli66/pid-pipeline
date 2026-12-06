@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import threading
 import uuid
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,7 @@ import app.api.rollback as rollback_api
 import app.services.storage as storage_mod
 from app.db import get_async_db
 from app.models import Artifact, ArtifactType, Diagram, DiagramStatus
+from app.models.stage import ProcessingStage
 from ui.services import api_client as api_mod
 
 UID = uuid.UUID("5e7a9c11-2222-4333-8444-555566667777")
@@ -47,6 +49,10 @@ class _Result:
 
     def scalar_one_or_none(self):
         return self._obj
+
+    def scalars(self):
+        # close_stale_stages (sw-gen): незавершённых стадий задач у листа нет
+        return SimpleNamespace(all=lambda: [])
 
 
 class FakeDB:
@@ -71,6 +77,8 @@ class FakeDB:
         entity = stmt.column_descriptions[0]["entity"]
         if entity is Diagram:
             return _Result(self.diagram)
+        if entity is ProcessingStage:
+            return _Result()
         wanted = list(stmt.whereclause.clauses)[1].right.value
         return _Result(self.artifacts.get(wanted))
 

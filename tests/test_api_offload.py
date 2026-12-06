@@ -22,6 +22,7 @@ import shutil
 import stat
 import threading
 import time
+import types
 import uuid
 
 import cv2
@@ -34,6 +35,7 @@ import app.api.rollback as rollback_api
 import app.api.validation as val_mod
 import app.services.storage as storage_mod
 from app.models import Artifact, ArtifactType, Diagram, DiagramStatus
+from app.models.stage import ProcessingStage
 
 UID = uuid.UUID("11112222-3333-4444-8555-666677778888")
 H, W = 97, 131
@@ -46,6 +48,10 @@ class _Result:
 
     def scalar_one_or_none(self):
         return self._obj
+
+    def scalars(self):
+        # close_stale_stages (sw-gen): незавершённых стадий задач у листа нет
+        return types.SimpleNamespace(all=lambda: [])
 
 
 class FakeDB:
@@ -70,6 +76,8 @@ class FakeDB:
         entity = stmt.column_descriptions[0]["entity"]
         if entity is Diagram:
             return _Result(self.diagram)
+        if entity is ProcessingStage:
+            return _Result()
         wanted = list(stmt.whereclause.clauses)[1].right.value
         return _Result(self.artifacts.get(wanted))
 

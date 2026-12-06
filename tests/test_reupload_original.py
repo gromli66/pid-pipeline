@@ -17,6 +17,7 @@ Red-team: очистка рамки → перезагрузка → очист�
 import asyncio
 import io
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException, UploadFile
@@ -27,6 +28,7 @@ import app.api.frame as frame_api
 import app.api.rollback as rollback_api
 import app.services.storage as storage_mod
 from app.models import Artifact, ArtifactType, Diagram, DiagramStatus
+from app.models.stage import ProcessingStage
 
 UID = uuid.UUID("0badcafe-1111-4222-8333-444455556666")
 
@@ -38,6 +40,10 @@ class _Result:
 
     def scalar_one_or_none(self):
         return self._obj
+
+    def scalars(self):
+        # close_stale_stages (sw-gen): незавершённых стадий задач у листа нет
+        return SimpleNamespace(all=lambda: [])
 
 
 class FakeDB:
@@ -63,6 +69,8 @@ class FakeDB:
         entity = stmt.column_descriptions[0]["entity"]
         if entity is Diagram:
             return _Result(self.diagram)
+        if entity is ProcessingStage:
+            return _Result()
         wanted = list(stmt.whereclause.clauses)[1].right.value
         return _Result(self.artifacts.get(wanted))
 

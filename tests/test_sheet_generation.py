@@ -531,18 +531,27 @@ def test_generation_bumps_on_reupload_original(tmp_path, monkeypatch):
     sw-api (п. 54) сделал `reupload_original` полноценной заменой
     `original/image.png`; без нового поколения задача, начатая на прежнем
     листе, после перезагрузки коммитила бы свои строки и статус поверх неё.
+    Как при откате и сохранении рамки: стадия задачи прежнего поколения
+    закрывается SKIPPED в той же транзакции, задача отзывается после коммита.
     """
     import io
+    from datetime import datetime
 
     from PIL import Image
 
     import app.api.diagrams as diagrams_api
     import app.services.storage as storage_mod
+    from app.models.stage import ProcessingStage, StageStatus
     from tests.test_rollback_endpoint import UID, _diagram
 
     monkeypatch.setattr(storage_mod.settings, "STORAGE_PATH", str(tmp_path))
     diagram = _diagram("built")
     diagram.generation = 2
+    stage = ProcessingStage(diagram_uid=UID, status=StageStatus.RUNNING,
+                            celery_task_id="task-old", started_at=datetime.utcnow())
+    events = []
+    monkeypatch.setattr(diagrams_api, "revoke_stale_tasks",
+                        lambda ids: events.append(("revoke", list(ids))))
 
     buf = io.BytesIO()
     Image.new("RGB", (8, 6), "white").save(buf, format="PNG")
@@ -562,28 +571,36 @@ def test_generation_bumps_on_reupload_original(tmp_path, monkeypatch):
             self._buf.seek(pos)
 
     class _Result:
-        def __init__(self, value):
+        def __init__(self, value=None, rows=()):
             self._value = value
+            self._rows = list(rows)
 
         def scalar_one_or_none(self):
             return self._value
 
+        def scalars(self):
+            return types.SimpleNamespace(all=lambda: self._rows)
+
     class _DB:
-        commits = 0
-        calls = 0
+        async def execute(self, stmt):
+            entity = stmt.column_descriptions[0]["entity"]
+            if entity is Diagram:
+                return _Result(diagram)
+            if entity is ProcessingStage:
+                return _Result(rows=[stage])
+            return _Result(None)
 
         def add(self, obj):
             pass
 
-        async def execute(self, stmt):
-            _DB.calls += 1
-            return _Result(diagram if _DB.calls == 1 else None)
+        async def delete(self, obj):
+            pass
 
         async def commit(self):
-            _DB.commits += 1
+            events.append(("commit", stage.status))
 
     asyncio.run(diagrams_api.reupload_original(UID, file=_File(), page=1, db=_DB()))
-    assert _DB.commits == 1
     assert diagram.status == DiagramStatus.UPLOADED
     assert (diagram.image_width, diagram.image_height) == (8, 6)
     assert diagram.generation == 3
+    assert events == [("commit", StageStatus.SKIPPED), ("revoke", ["task-old"])]

@@ -31,7 +31,9 @@ from app.schemas.diagram import (
 from app.services.storage import StorageService
 from app.services.sheet_locks import sheet_lock
 from app.services.project_loader import get_project_loader, ProjectLoader
-from app.services.sheet_generation import bump_generation
+from app.services.sheet_generation import (
+    bump_generation, close_stale_stages, revoke_stale_tasks,
+)
 from app.config import settings
 from app.core import obs
 from app.core.errors import InvalidUploadError, PipelineError
@@ -769,8 +771,14 @@ async def reupload_original(
         # начатая на прежнем image.png, свои записи уже не закоммитит.
         # Под замком строки и в той же транзакции, что и сброс статуса.
         bump_generation(diagram)
+        # Стадии задач прежнего листа — закрыть тут же, как при откате и
+        # сохранении рамки (sw-gen): их `fail_stage` сторож не пропустит,
+        # и строка осталась бы RUNNING навсегда.
+        stale_tasks = await close_stale_stages(db, diagram.uid, "stopped: original reuploaded")
 
         await db.commit()
+    # Отзыв — только после коммита (откат транзакции задачи не отзывает).
+    await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
 
     return {
         "status": "uploaded",
