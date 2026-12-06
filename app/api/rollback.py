@@ -19,7 +19,7 @@ from app.db.session import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.layout_dispatch import dispatch_layout
 from app.services.sheet_generation import (
-    bump_generation, close_stale_stages, revoke_stale_tasks,
+    bump_generation, close_stale_stages, lock_sheet, revoke_stale_tasks,
 )
 
 logger = logging.getLogger(__name__)
@@ -390,9 +390,10 @@ async def rollback_diagram(
             detail=f"Cannot rollback to '{target_status}' — not a stable stage",
         )
 
-    # Найти диаграмму
-    result = await db.execute(select(Diagram).where(Diagram.uid == uid))
-    diagram = result.scalar_one_or_none()
+    # Найти диаграмму и взять её строку FOR UPDATE — первым запросом транзакции,
+    # до purge: коммит бегущей задачи (сторож читает номер под блокировкой) ждёт
+    # нас, а мы — его (ревью Fable круга 3, R1).
+    diagram = await lock_sheet(db, uid)
     if not diagram:
         raise HTTPException(status_code=404, detail="Diagram not found")
 

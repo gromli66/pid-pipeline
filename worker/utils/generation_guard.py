@@ -105,14 +105,27 @@ def _header_from_request(request) -> object:
     return _UNSET
 
 
-def read_generation(session, uid: str, lock: bool = False) -> Tuple[bool, Optional[int]]:
-    """(лист найден, номер поколения) из БД в транзакции `session`."""
+#: режим `read_generation(lock=...)`: блокировка, совместимая с записью строки
+#: листа другой сессией ТОЙ ЖЕ задачи, но не с `FOR UPDATE` транзакции отката.
+KEY_SHARE = "key_share"
+
+
+def read_generation(session, uid: str, lock=False) -> Tuple[bool, Optional[int]]:
+    """(лист найден, номер поколения) из БД в транзакции `session`.
+
+    `lock=True` — `FOR UPDATE`; `lock=KEY_SHARE` — `FOR KEY SHARE`: ждёт
+    транзакцию с `FOR UPDATE` на листе (откат, `lock_sheet`) и читает номер,
+    который она закоммитила, но не конфликтует с UPDATE строки листа другой
+    сессией (свой репортер под-шага не встанет в очередь за своей же задачей).
+    """
     from sqlalchemy import select
 
     from app.models import Diagram
 
     stmt = select(Diagram.generation).where(Diagram.uid == _uuid.UUID(uid))
-    if lock:
+    if lock == KEY_SHARE:
+        stmt = stmt.with_for_update(read=True, key_share=True)
+    elif lock:
         stmt = stmt.with_for_update()
     row = session.execute(stmt).first()
     if row is None:
@@ -210,14 +223,18 @@ def check_before_commit(session) -> None:
     if bound is None:
         return
     uid, expected = bound
-    # FOR UPDATE — только сессии, которая сама пишет строку листа (она эту строку
-    # всё равно заблокирует на flush). Остальные (репортер под-шага — отдельная
-    # сессия той же задачи) читают без блокировки: иначе вторая сессия ждала бы
-    # замок, который держит первая сессия этой же задачи.
+    # Номер читается ВСЕГДА под блокировкой строки листа (ревью Fable круга 3,
+    # R1): иначе коммит задачи (start_stage, результат) проскакивает между
+    # чтением стадий откатом и его коммитом — стадия RUNNING навсегда, строки
+    # задачи переживают purge. FOR UPDATE — сессии, которая сама пишет строку
+    # листа (она её всё равно заблокирует на flush). Остальные (start_stage,
+    # репортер под-шага — отдельная сессия той же задачи) — FOR KEY SHARE: ждёт
+    # FOR UPDATE отката, но не UPDATE строки листа первой сессией этой же задачи.
     # до чтения номера: оно делает autoflush, и незаписанное уйдёт из session.dirty
     closes_stage_only = _commit_only_closes_own_stage(session, uid)
     closing_ids = [obj.id for obj in session.dirty if _closes_own_stage(obj, uid)]
-    found, actual = read_generation(session, uid, lock=_session_touches_diagram(session))
+    found, actual = read_generation(
+        session, uid, lock=True if _session_touches_diagram(session) else KEY_SHARE)
     if not found:
         return  # лист удалён — это решает check_deleted, не сторож поколения
     if actual != expected and closes_stage_only and _already_closed(session, closing_ids):

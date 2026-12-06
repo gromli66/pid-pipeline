@@ -188,7 +188,8 @@ def test_generation_bumps_on_frame_save(tmp_path, monkeypatch):
     monkeypatch.setattr(storage_mod.settings, "STORAGE_PATH", str(tmp_path))
     diagram = _diagram("cleaning_frame")
 
-    async def _get(uid, db):
+    async def _get(uid, db, lock=False):
+        assert lock, "/save — транзакция bump: лист берётся FOR UPDATE (ревью Fable R1)"
         return diagram
 
     async def _none(uid, db):

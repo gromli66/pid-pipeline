@@ -41,7 +41,7 @@ from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.storage import StorageService
 from app.services.sheet_generation import (
-    bump_generation, close_stale_stages, revoke_stale_tasks,
+    bump_generation, close_stale_stages, lock_sheet, revoke_stale_tasks,
 )
 from app.core import obs
 from app.core.errors import PipelineError
@@ -68,9 +68,13 @@ _CANON = "image.png"        # активное изображение pipeline
 _RAW_BACKUP = "image_raw.png"  # сырой бэкап (создаётся при первой очистке)
 
 
-async def _get_diagram(uid: UUID, db: AsyncSession) -> Diagram:
-    result = await db.execute(select(Diagram).where(Diagram.uid == uid))
-    diagram = result.scalar_one_or_none()
+async def _get_diagram(uid: UUID, db: AsyncSession, lock: bool = False) -> Diagram:
+    if lock:
+        # транзакция bump: строка листа FOR UPDATE первым запросом (ревью Fable R1)
+        diagram = await lock_sheet(db, uid)
+    else:
+        result = await db.execute(select(Diagram).where(Diagram.uid == uid))
+        diagram = result.scalar_one_or_none()
     if not diagram:
         raise HTTPException(status_code=404, detail="Diagram not found")
     return diagram
@@ -151,7 +155,7 @@ async def save_cleaned_image(
     db: AsyncSession = Depends(get_async_db),
 ):
     """Сохранить очищенное: бэкап raw → image_raw.png, очищенное → image.png."""
-    diagram = await _get_diagram(uid, db)
+    diagram = await _get_diagram(uid, db, lock=True)
 
     if diagram.status not in _FRAME_EDITABLE:
         raise HTTPException(

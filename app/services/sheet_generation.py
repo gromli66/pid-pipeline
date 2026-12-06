@@ -8,7 +8,12 @@ CVAT, сохранение рамки; поворот — когда появи�
 `worker/utils/generation_guard.py`.
 
 Номер увеличивается в ТОЙ ЖЕ транзакции, что и сам откат: либо оба видны, либо
-ни одного.
+ни одного. Транзакция bump ПЕРВЫМ запросом берёт строку листа `FOR UPDATE`
+(`lock_sheet`) — до purge и до чтения стадий; сторож задачи на каждом коммите
+читает номер под блокировкой той же строки. Откат и коммит задачи поэтому идут
+строго по очереди (ревью Fable круга 3, R1): либо задача закоммитила раньше, и
+откат видит и сносит её строки и стадию, либо откат раньше, и коммит задачи
+видит новый номер и отклоняется.
 """
 
 import logging
@@ -27,8 +32,34 @@ def next_generation(current: Optional[int]) -> int:
     return (current or 0) + 1
 
 
+async def lock_sheet(db, diagram_uid):
+    """Строка листа `SELECT ... FOR UPDATE` — первым запросом транзакции bump.
+
+    Держит строку до коммита: коммит задачи (сторож читает номер под блокировкой)
+    ждёт конца отката, а откат — конца коммита задачи. `populate_existing` —
+    значения из БД под блокировкой, а не из карты сессии: на них считается
+    следующий номер. None — листа нет.
+    """
+    from sqlalchemy import select
+
+    from app.models import Diagram
+
+    result = await db.execute(
+        select(Diagram)
+        .where(Diagram.uid == diagram_uid)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
 def bump_generation(diagram) -> int:
-    """Увеличить поколение листа в текущей транзакции; коммит — за вызывающим."""
+    """Увеличить поколение листа в текущей транзакции; коммит — за вызывающим.
+
+    Только под блокировкой строки (`lock_sheet` в начале транзакции): номер
+    прочитан под `FOR UPDATE`, конкурентной записи номера до коммита нет, и
+    `+1` здесь равен `coalesce(generation, 0) + 1` в SQL.
+    """
     diagram.generation = next_generation(diagram.generation)
     return diagram.generation
 
