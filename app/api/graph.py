@@ -9,6 +9,7 @@ Endpoints:
 - POST /{uid}/prtx/upload  — принять .prtx, собранный на машине с коробкой
 """
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
@@ -416,7 +417,32 @@ async def _artifact_bytes(db: AsyncSession, uid: UUID, art_type: ArtifactType):
     if not artifact:
         return None
     path = Path(settings.STORAGE_PATH) / artifact.file_path
+    # Скан A0 — сотни МБ: чтение вне цикла событий (п. 41 плана работ).
+    return await asyncio.to_thread(_read_file_or_none, path)
+
+
+def _read_file_or_none(path: Path):
     return path.read_bytes() if path.is_file() else None
+
+
+def _prtx_payload(graph: bytes, key: bytes, text_mode: str, image) -> dict:
+    """Тело запроса к сервису конвертера; base64 сканa — вне цикла событий (п. 41)."""
+    import base64
+
+    payload = {
+        "graph": base64.b64encode(graph).decode("ascii"),
+        "license": base64.b64encode(key).decode("ascii"),
+        "text_mode": text_mode,
+    }
+    if image:
+        payload["image"] = base64.b64encode(image).decode("ascii")
+    return payload
+
+
+def _decode_prtx_response(response) -> bytes:
+    import base64
+
+    return base64.b64decode(response.json()["prtx"])
 
 
 @router.get("/prtx/health")
@@ -458,8 +484,6 @@ async def _prtx_job(uid: UUID, payload: dict):
     нельзя — промежуточные узлы рвут его по бездействию, и оператор видит
     «ничего не скачалось», хотя схема на сервере уже готова.
     """
-    import base64
-
     import httpx
 
     from app.config import settings
@@ -486,7 +510,7 @@ async def _prtx_job(uid: UUID, payload: dict):
         return
 
     try:
-        content = base64.b64decode(response.json()["prtx"])
+        content = await asyncio.to_thread(_decode_prtx_response, response)
         async with AsyncSessionLocal() as db:
             file_path, file_size = await _store_prtx(db, uid, content)
     except Exception as exc:  # noqa: BLE001 — диск/БД; причина уходит клиенту
@@ -548,8 +572,6 @@ async def build_prtx(
     Результат забирается опросом `/prtx/status` и скачиванием артефакта: ждать
     ответа в этом же запросе нельзя, сборка идёт минутами (см. `_prtx_job`).
     """
-    import base64
-
     from app.config import settings                      # noqa: F401 — см. _prtx_job
 
     result = await db.execute(select(Diagram).where(Diagram.uid == uid))
@@ -571,14 +593,10 @@ async def build_prtx(
     if not key:
         raise HTTPException(status_code=400, detail="Пустой ключ лицензии")
 
-    payload = {
-        "graph": base64.b64encode(graph).decode("ascii"),
-        "license": base64.b64encode(key).decode("ascii"),
-        "text_mode": text_mode,
-    }
-    if image:
-        payload["image"] = base64.b64encode(image).decode("ascii")
+    payload = await asyncio.to_thread(_prtx_payload, graph, key, text_mode, image)
 
+    # ⛔ Между проверкой `_PRTX_JOBS` ниже и записью «building» — ни одного
+    # `await` (RT16-М28): иначе два запроса пройдут проверку одновременно.
     # Повтор поверх бегущей сборки не запускает вторую: клиент повторяет
     # запрос при обрыве связи, и без этого сервер получил бы очередь одинаковых
     # заданий, каждое по паре минут.
