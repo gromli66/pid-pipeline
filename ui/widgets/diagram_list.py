@@ -373,8 +373,13 @@ class DiagramListWidget(QWidget):
             )
             self.table.setCellWidget(row, self.COL_DELETE, btn_delete)
 
-            # Авто-watch для processing статусов
-            if self._is_processing(diagram.status):
+            # Авто-watch для processing статусов — только тех, за кем ещё не
+            # следим. Таблицу перерисовывает `status_updated` (MainWindow), а
+            # повторный `watch` перезапускает слежение (новая эпоха, сброс
+            # кеша): ответы остальных uid того же опроса отбрасывались бы как
+            # устаревшие, и сигналы получал бы один лист (ревью Fable R1).
+            if (self._is_processing(diagram.status)
+                    and not self.status_provider.is_watching(diagram.uid)):
                 self.status_provider.watch(diagram.uid)
 
     # === Действия ===
