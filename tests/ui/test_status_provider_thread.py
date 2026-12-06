@@ -245,3 +245,63 @@ def test_unwatch_stops_updates(qapp):
         assert provider.is_watching(UID_A)
     finally:
         _teardown(provider, api)
+
+
+# --- red-team п. 42 -----------------------------------------------------------
+
+def test_no_overlapping_polls(qapp):
+    """Пока опрос висит, новые тики не порождают параллельных запросов."""
+    api = FakeApi(statuses={UID_A: DiagramStatus.SEGMENTING},
+                  stages={UID_A: RUNNING}, sleep_s=SLOW_S)
+    provider = StatusProvider(api, poll_interval_ms=POLL_MS)
+    provider.watch(UID_A)
+    _spin(qapp, 1.0)
+    assert [c for c in api.calls if c[0] == "status"] == [("status", UID_A)]
+    _teardown(provider, api)
+
+
+def test_rewatch_during_poll_drops_stale_answer(qapp):
+    """unwatch+watch во время опроса: старый ответ (до действия) не доставлен."""
+    api = FakeApi(statuses={UID_A: DiagramStatus.DETECTED},
+                  stages={UID_A: DONE}, sleep_s=SLOW_S)
+    provider = StatusProvider(api, poll_interval_ms=POLL_MS)
+    log = _record(provider)
+    provider.watch(UID_A)
+    _spin(qapp, 2.0, until=api.called.is_set)
+    assert api.called.is_set()
+    provider.unwatch(UID_A)
+    provider.watch(UID_A)
+    api.statuses[UID_A] = DiagramStatus.SEGMENTING  # новое состояние после watch
+    api.release.set()
+    _spin(qapp, 1.0, until=lambda: bool(log))
+    assert ("status", UID_A, DiagramStatus.DETECTED) not in log
+    _teardown(provider, api)
+
+
+def test_unexpected_exception_in_thread_becomes_error(qapp):
+    """Не-APIError в нити → error_occurred, опрос остальных uid продолжается."""
+    api = FakeApi(statuses={UID_A: DiagramStatus.SEGMENTING},
+                  stages={UID_A: RUNNING}, fail=ValueError("битый JSON"))
+    provider = StatusProvider(api, poll_interval_ms=POLL_MS)
+    log = _record(provider)
+    provider.watch(UID_A)
+    _spin(qapp, 2.0, until=lambda: any(e[0] == "error" for e in log))
+    errs = [e for e in log if e[0] == "error"]
+    assert errs and "битый JSON" in errs[0][2]
+    _teardown(provider, api)
+
+
+def test_provider_deleted_during_poll_no_crash(qapp):
+    """Закрытие окна (провайдер снесён) во время опроса — без падения."""
+    api = FakeApi(statuses={UID_A: DiagramStatus.SEGMENTING},
+                  stages={UID_A: RUNNING}, sleep_s=SLOW_S)
+    provider = StatusProvider(api, poll_interval_ms=POLL_MS)
+    provider.watch(UID_A)
+    _spin(qapp, 2.0, until=api.called.is_set)
+    thread = provider._poll_thread
+    provider.deleteLater()
+    _spin(qapp, 0.2)
+    api.release.set()
+    thread.join(10.0)
+    assert not thread.is_alive()
+    _spin(qapp, 0.2)
