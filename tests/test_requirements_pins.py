@@ -46,3 +46,18 @@ def test_shapely_is_pinned_for_the_suite():
         "shapely пропал из requirements/dev.txt — тесты раскладки уйдут из сбора "
         "через importorskip (docs/TESTING.md §7.1)"
     )
+
+
+def test_ui_has_shapely_pin():
+    """П. 33: клиент тянет пакет раскладки («Выровнять»), а он импортирует shapely.
+
+    Без пина в ui.txt сборка клиента (build_client.ps1, Dockerfile.manylinux
+    Astra) ставит окружение без shapely — «Выровнять» в .exe падает ImportError.
+    Версия — та же, что у воркера и набора.
+    """
+    ui = _pins("ui.txt").get("shapely")
+    assert ui, "shapely нет в requirements/ui.txt — «Выровнять» упадёт в собранном клиенте"
+    assert ui == _pins("worker.txt")["shapely"], (
+        f"shapely в ui.txt ({ui}) разъехался с worker.txt ({_pins('worker.txt')['shapely']})"
+    )
+
