@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import os
 import threading
+import weakref
 from collections import OrderedDict
 from uuid import UUID
 from pathlib import Path
@@ -94,6 +95,18 @@ def _to_canonical_png(data: bytes, is_pdf: bool, page: int):
         return buf.getvalue(), dimensions
     except Exception as exc:  # noqa: BLE001 — любой сбой декодера = «не картинка», уходит клиенту 400
         raise _UploadDecodeError(f"Invalid image: {exc}") from exc
+
+
+_REUPLOAD_LOCKS: "weakref.WeakValueDictionary" = weakref.WeakValueDictionary()
+
+
+def _reupload_lock(uid) -> asyncio.Lock:
+    """Замок перезагрузки листа в этом процессе; живёт, пока его кто-то держит."""
+    lock = _REUPLOAD_LOCKS.get(uid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _REUPLOAD_LOCKS[uid] = lock
+    return lock
 
 
 #: Бэкап сырого листа, который пишет `/frame/save` (app/api/frame.py).
@@ -697,61 +710,70 @@ async def reupload_original(
     except _UploadDecodeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc.__cause__
 
-    storage = StorageService()
-    file_path, file_size = await storage.save_file(diagram.uid, "original", "image.png", png_bytes)
-    if is_pdf:
-        await storage.save_file(diagram.uid, "original", "source.pdf", raw_bytes)
-    # Файлы прежнего листа рядом с новым — как после `upload`, их нет (п. 54).
-    await asyncio.to_thread(
-        _drop_stale_original_files,
-        diagram.uid,
-        storage.get_stage_path(diagram.uid, "original"),
-        () if is_pdf else ("source.pdf",),
-    )
-
-    diagram.image_width = dimensions[0] if dimensions else None
-    diagram.image_height = dimensions[1] if dimensions else None
-
-    orig_result = await db.execute(
-        select(Artifact).where(
-            Artifact.diagram_uid == diagram.uid,
-            Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+    # Запись листа — под замком (red-team п. 54): две перезагрузки одного листа
+    # разом иначе перемешивались — файл от одной, размеры и строка от другой.
+    # asyncio.Lock — запросы одного процесса api; FOR UPDATE строки листа —
+    # запросы других воркеров uvicorn (ждут здесь до коммита первого).
+    # Декодирование выше — вне замка: оно долгое и ничего общего не пишет.
+    async with _reupload_lock(diagram.uid):
+        await db.execute(
+            select(Diagram).where(Diagram.uid == diagram.uid).with_for_update()
         )
-    )
-    orig_art = orig_result.scalar_one_or_none()
-    if orig_art:
-        orig_art.file_path = file_path
-        orig_art.file_size = file_size
-        orig_art.mime_type = "image/png"
-    else:
-        db.add(Artifact(
-            diagram_uid=diagram.uid,
-            artifact_type=ArtifactType.ORIGINAL_IMAGE,
-            file_path=file_path,
-            file_size=file_size,
-            mime_type="image/png",
-        ))
-
-    # Маркер «очистка рамки сохранена» относился к прежнему листу: с ним
-    # `/frame/complete` пропустил бы новый лист без очистки, а откат за рамку
-    # искал бы бэкап, которого больше нет.
-    cleaned_result = await db.execute(
-        select(Artifact).where(
-            Artifact.diagram_uid == diagram.uid,
-            Artifact.artifact_type == ArtifactType.ORIGINAL_CLEANED,
+        storage = StorageService()
+        file_path, file_size = await storage.save_file(diagram.uid, "original", "image.png", png_bytes)
+        if is_pdf:
+            await storage.save_file(diagram.uid, "original", "source.pdf", raw_bytes)
+        # Файлы прежнего листа рядом с новым — как после `upload`, их нет (п. 54).
+        await asyncio.to_thread(
+            _drop_stale_original_files,
+            diagram.uid,
+            storage.get_stage_path(diagram.uid, "original"),
+            () if is_pdf else ("source.pdf",),
         )
-    )
-    cleaned_art = cleaned_result.scalar_one_or_none()
-    if cleaned_art:
-        await db.delete(cleaned_art)
-        logger.info("reupload %s: снят маркер очистки рамки прежнего листа", diagram.uid)
 
-    # Сбрасываем статус на UPLOADED
-    diagram.status = DiagramStatus.UPLOADED
-    diagram.error_message = None
-    diagram.error_stage = None
+        diagram.image_width = dimensions[0] if dimensions else None
+        diagram.image_height = dimensions[1] if dimensions else None
 
-    await db.commit()
+        orig_result = await db.execute(
+            select(Artifact).where(
+                Artifact.diagram_uid == diagram.uid,
+                Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+            )
+        )
+        orig_art = orig_result.scalar_one_or_none()
+        if orig_art:
+            orig_art.file_path = file_path
+            orig_art.file_size = file_size
+            orig_art.mime_type = "image/png"
+        else:
+            db.add(Artifact(
+                diagram_uid=diagram.uid,
+                artifact_type=ArtifactType.ORIGINAL_IMAGE,
+                file_path=file_path,
+                file_size=file_size,
+                mime_type="image/png",
+            ))
+
+        # Маркер «очистка рамки сохранена» относился к прежнему листу: с ним
+        # `/frame/complete` пропустил бы новый лист без очистки, а откат за рамку
+        # искал бы бэкап, которого больше нет.
+        cleaned_result = await db.execute(
+            select(Artifact).where(
+                Artifact.diagram_uid == diagram.uid,
+                Artifact.artifact_type == ArtifactType.ORIGINAL_CLEANED,
+            )
+        )
+        cleaned_art = cleaned_result.scalar_one_or_none()
+        if cleaned_art:
+            await db.delete(cleaned_art)
+            logger.info("reupload %s: снят маркер очистки рамки прежнего листа", diagram.uid)
+
+        # Сбрасываем статус на UPLOADED
+        diagram.status = DiagramStatus.UPLOADED
+        diagram.error_message = None
+        diagram.error_stage = None
+
+        await db.commit()
 
     return {
         "status": "uploaded",
