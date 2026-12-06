@@ -33,6 +33,17 @@ _CACHED_ARTIFACT_TYPES = frozenset({"original_image"})
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 
 
+def _etag_is_digest_of(etag: Optional[str], content: bytes) -> bool:
+    """Сильный ETag сервера — `"<sha256 hex>"` содержимого (diagrams.py::_file_etag).
+
+    Тег считается отдельным чтением до отдачи файла: запись между хэшем и
+    отдачей даёт тег старых байтов при новом теле. Такую пару кэшировать нельзя.
+    """
+    if not etag or len(etag) != 66 or etag[0] != '"' or etag[-1] != '"':
+        return False
+    return etag[1:-1] == hashlib.sha256(content).hexdigest()
+
+
 # ── Политика повторов ────────────────────────────────────────────────────
 #
 # Повтор запроса, который МОГ БЫТЬ ДОСТАВЛЕН, безопасен только для
@@ -524,6 +535,13 @@ class APIClient:
         перепишут файл друг друга, и запись (тег, файл) всегда согласована.
         """
         if not etag:
+            self._forget_cached(key)
+            return
+        if not _etag_is_digest_of(etag, content):
+            # Тело не от этого тега (лист писали между хэшем и отдачей) —
+            # отдаём как есть, но не кэшируем: иначе 304 закрепит чужие байты.
+            logger.info("download %s/%s: ETag не совпал с sha256 тела — без кэша",
+                        key[0], key[1])
             self._forget_cached(key)
             return
         try:
