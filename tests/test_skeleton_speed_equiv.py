@@ -337,3 +337,124 @@ def test_redteam_process_single_image_masks(tmp_path, monkeypatch, kind):
         assert pa.exists() == pb.exists()
         if pa.exists():
             assert pa.read_bytes() == pb.read_bytes(), a
+
+
+# ---------------------------------------------------------------- red-team 2 (облако, второй заход)
+def _old_dilate(shape, ys, xs, diam):
+    old = np.zeros(shape, np.uint8)
+    for d in np.unique(diam):
+        g = np.zeros(shape, np.uint8)
+        g[ys[diam == d], xs[diam == d]] = 1
+        old = np.maximum(old, cv2.dilate(g, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(d), int(d)))))
+    return old
+
+
+@pytest.mark.parametrize("tile", [16, 17, 1024])
+def test_redteam_dilate_even_and_unit_diameters(tile):
+    """Чётный диаметр (якорь эллипса не в центре: справа на 1 меньше) и d=1, 2 —
+    поле тайла d//2 обязано покрыть и их; точки ровно на шве тайлов и у края листа."""
+    rng = np.random.default_rng(tile + 7)
+    H, W = 61, 83
+    ys = np.concatenate([rng.integers(0, H, 400), [0, H - 1, tile - 1, tile, 0, H - 1]])
+    xs = np.concatenate([rng.integers(0, W, 400), [0, W - 1, tile, tile - 1, W - 1, 0]])
+    ys, xs = np.clip(ys, 0, H - 1), np.clip(xs, 0, W - 1)
+    pts = np.unique(ys * W + xs)
+    ys, xs = pts // W, pts % W
+    diam = rng.choice(np.array([1, 2, 3, 4, 8, 15, 40]), size=len(ys))
+    assert np.array_equal(_old_dilate((H, W), ys, xs, diam),
+                          fast_ops.dilate_groups_tiled((H, W), ys, xs, diam, tile=tile))
+
+
+def test_redteam_dilate_diameter_larger_than_sheet():
+    """Эллипс больше листа (узкий лист 5x300, d=41): поле тайла режется краем листа."""
+    H, W = 5, 300
+    ys = np.array([0, 2, 4, 4])
+    xs = np.array([0, 150, 299, 37])
+    diam = np.array([41, 41, 9, 41])
+    assert np.array_equal(_old_dilate((H, W), ys, xs, diam),
+                          fast_ops.dilate_groups_tiled((H, W), ys, xs, diam, tile=32))
+
+
+def _write_png_pil(path, arr, mode):
+    from PIL import Image
+    Image.fromarray(arr).convert(mode).save(path) if mode != "I;16" else \
+        Image.fromarray(arr.astype(np.uint16) * 257).save(path)
+
+
+@pytest.mark.parametrize("mode", ["P", "LA", "RGBA", "RGB", "1", "I;16"])
+def test_redteam_read_mask_nongray8_png_old_path(tmp_path, mode):
+    """Палитра, серый+альфа, RGBA, RGB, 1 бит, 16 бит: не «серый 8 бит» — старый путь, побайтно."""
+    pytest.importorskip("PIL")
+    rng = np.random.default_rng(11)
+    arr = (rng.random((40, 50)) > 0.5).astype(np.uint8) * 255
+    arr[5:9, 5:9] = 128
+    p = tmp_path / f"m_{mode.replace(';', '_')}.png"
+    _write_png_pil(str(p), arr, mode)
+    got = fast_ops.read_mask_gray(str(p))
+    assert got is not None and np.array_equal(got, _old_read(p))
+
+
+def test_redteam_read_mask_gray8_with_alpha_chunk(tmp_path):
+    """Серый 8 бит с tRNS (прозрачность одним значением) — заголовок «серый 8», путь быстрый; = старому."""
+    pytest.importorskip("PIL")
+    from PIL import Image
+    arr = np.tile(np.arange(0, 250, 5, dtype=np.uint8), (30, 1))
+    p = tmp_path / "trns.png"
+    Image.fromarray(arr, "L").save(str(p), transparency=0)
+    assert fast_ops._png_is_gray8(str(p))
+    assert np.array_equal(fast_ops.read_mask_gray(str(p)), _old_read(p))
+
+
+@pytest.mark.parametrize("kind", ["jpeg", "missing", "short", "truncated_png", "fake_header"])
+def test_redteam_read_mask_bad_files(tmp_path, kind):
+    """JPEG, нет файла, файл короче заголовка, обрезанный PNG, мусор с подписью PNG:
+    результат тот же, что у старого чтения (None там, где старое давало None)."""
+    rng = np.random.default_rng(3)
+    arr = rng.integers(0, 256, (30, 40), dtype=np.uint8)
+    p = tmp_path / "m.png"
+    if kind == "jpeg":
+        p = tmp_path / "m.jpg"
+        cv2.imwrite(str(p), arr)
+    elif kind == "short":
+        p.write_bytes(b"\x89PNG\r\n")
+    elif kind == "truncated_png":
+        ok, buf = cv2.imencode(".png", arr)
+        p.write_bytes(buf.tobytes()[:60])
+    elif kind == "fake_header":
+        ok, buf = cv2.imencode(".png", arr)
+        p.write_bytes(buf.tobytes()[:26] + b"\x00" * 100)
+    got = fast_ops.read_mask_gray(str(p))
+    old = _old_read(p)
+    if old is None:
+        assert got is None
+    else:
+        assert np.array_equal(got, old)
+
+
+@pytest.mark.parametrize("target", ["endpoint", "skeleton"])
+def test_redteam_bfs_target_at_origin(target):
+    """Цель BFS в пикселе (0, 0): плоский индекс 0 ложен — «нашли» обязано
+    проверяться `is not None`, иначе путь теряется. Лист 12x12, труба — верхняя строка."""
+    h, w = 12, 12
+    gray = np.full((h, w), 255, np.uint8)
+    gray[0, :] = 0                       # труба по верхней строке
+    skel = np.zeros((h, w), np.uint8)
+    skel[0, 8:12] = 255                  # компонента 1: конец (0, 8)
+    if target == "skeleton":
+        skel[0, 0:2] = 255               # компонента 2 доходит до (0, 0)
+    else:
+        skel[0, 0] = 255                 # компонента 2 — одиночный конец в (0, 0)
+    nodes = np.zeros((h, w), np.uint8)
+    prot = np.zeros((h, w), np.uint8)
+    n_lab, labels = cv2.connectedComponents((skel > 127).astype(np.uint8), connectivity=8)
+    ends = [(0, 8), (0, 0)]
+    ep2c = {i: int(labels[e]) for i, e in enumerate(ends)}
+    args = ([ends[0]], [0], skel, nodes, gray, prot, ep2c, ends, set(), labels,
+            {"bfs_max_depth": 50, "bfs_mask_tolerance": 5})
+    old = legacy.bfs_connect_endpoints(*args, verbose=False)
+    new = core.bfs_connect_endpoints(*args, verbose=False)
+    assert np.array_equal(old[0], new[0])
+    assert old[1] == new[1] and old[2] == new[2]
+    assert [(p["type"], [tuple(map(int, q)) for q in p["points"]]) for p in old[3]] == \
+           [(p["type"], [tuple(map(int, q)) for q in p["points"]]) for p in new[3]]
+    assert new[3][0]["type"] != "no_path"
