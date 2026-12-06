@@ -71,10 +71,7 @@ def test_loader_reads_nms_radius_and_default(tmp_path):
     assert prod.junction_seg.nms_radius == 0  # включение — после перемера на новой модели
 
     text = prod_yaml.read_text(encoding="utf-8")
-    on = text.replace("  nms_kernel: 3
-", "  nms_kernel: 3
-  nms_radius: 15
-", 1)
+    on = text.replace("  nms_kernel: 3\n", "  nms_kernel: 3\n  nms_radius: 15\n", 1)
     assert on != text
     y = tmp_path / "p.yaml"
     y.write_text(on, encoding="utf-8")
@@ -113,3 +110,38 @@ def test_points_json_byte_identical_when_off():
         "time_sec": d["time_sec"],
     }, indent=2).encode()
     assert rebuilt == raw
+
+
+def test_off_points_json_byte_identical_synthetic():
+    """Выкл → points.json собирается побайтно тем же (синтетика, без листа R)."""
+    ji = pytest.importorskip("modules.junction_segmentation.inference")
+    j0 = [_p(10, 20, 0.9), _p(12, 21, 0.8), _p(500, 7, 0.7)]
+    b0 = [_p(3, 4, 0.66), _p(4, 4, 0.61)]
+    def dump(j, b):
+        return json.dumps({"junctions": j, "bridges": b, "junction_threshold": 0.5,
+                           "bridge_threshold": 0.6, "n_tiles": 4, "time_sec": 1.23}, indent=2).encode()
+    for r in (0, None, -1):
+        j, b = ji.apply_radius_nms(j0, b0, r)
+        assert dump(j, b) == dump(j0, b0)
+
+
+def test_axis_border_xy_vs_yx():
+    """Ось: dx=14 по x, dy=14 по y — не сливаются; dx=15 по одной оси — сливаются (граница включительно)."""
+    a = [_p(0, 0, 0.9), _p(15, 0, 0.8)]
+    assert suppress_within_radius(a, 15) == [a[0]]
+    b = [_p(0, 0, 0.9), _p(0, 15, 0.8)]
+    assert suppress_within_radius(b, 15) == [b[0]]
+    c = [_p(0, 0, 0.9), _p(0, 16, 0.8), _p(16, 0, 0.7)]
+    assert suppress_within_radius(c, 15) == c
+
+
+def test_redteam_nan_radius_is_off():
+    """Red-team: radius=NaN (.nan в YAML) не должен гасить все точки кроме первой."""
+    pts = [_p(0, 0, 0.9), _p(1000, 1000, 0.8)]
+    assert suppress_within_radius(pts, float("nan")) is pts
+
+
+def test_redteam_string_radius_from_yaml():
+    """Red-team: radius строкой ("15" в YAML) — не падение сравнения str<=int."""
+    pts = [_p(0, 0, 0.9), _p(5, 0, 0.8)]
+    assert suppress_within_radius(pts, "15") == [pts[0]]
