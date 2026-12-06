@@ -2,8 +2,9 @@
 """Свёртка vc4 в задаче раскладки (п. 32 плана работ, vc4 F1): что воркер
 пишет в метрики стадии и в лог.
 
-Метрики стадии `layout` — `fold` (имя свёртки, None у штатного пути),
-`fold_failed` (None | причина отката на штатный путь), `t_fold` (с); строка
+Метрики стадии `layout`, когда свёртка запрошена, — `fold` (имя свёртки),
+`fold_failed` (None | причина отката на штатный путь), `t_fold` (с); при
+выключенной (FOLD=none / fold="") ключей свёртки нет, как в 06e1e74; строка
 лога с uid: отказ свёртки — WARNING с причиной, успех — INFO со временем.
 `SoftTimeLimitExceeded` посреди свёртки — честный отказ стадии, не откат.
 
@@ -118,13 +119,24 @@ def test_vc4_metrics_and_log(bench, monkeypatch, caplog):
                for r in _records(caplog)), [r.getMessage() for r in caplog.records]
 
 
-def test_standard_path_metrics(bench, monkeypatch):
-    """FOLD=none — штатный путь: ключи свёртки в метриках есть, но пусты."""
+@pytest.mark.parametrize("env", ["none", None])
+def test_standard_path_metrics(env, bench, monkeypatch):
+    """Свёртка выключена (FOLD=none или fold="" без FOLD) — штатный путь:
+    метрики стадии как в базе 06e1e74, ключей свёртки нет (ревью Fable R1)."""
+    import functools
+
+    from modules.graph.core import layout as L
+
     task_module, seen, _canvas = bench
-    monkeypatch.setenv("FOLD", "none")
+    if env is None:
+        monkeypatch.delenv("FOLD", raising=False)
+        monkeypatch.setattr(L, "LayoutParams",
+                            functools.partial(L.LayoutParams, fold=""))
+    else:
+        monkeypatch.setenv("FOLD", env)
     assert _run(task_module).successful()
-    m = seen["complete"]
-    assert (m["fold"], m["fold_failed"], m["t_fold"]) == (None, None, None)
+    assert set(seen["complete"]) == {"defects_before", "defects_after",
+                                     "nodes", "source_sha"}
 
 
 def test_fold_failure_is_in_metrics_and_log(bench, monkeypatch, caplog):

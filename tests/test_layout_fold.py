@@ -585,3 +585,22 @@ def test_input_odd_geometry_untouched_is_not_a_violation(small, monkeypatch):
     out, st = layout(g, LayoutParams())
     assert st["fold"] == FAKE and st["fold_failed"] is None
     assert out["nodes"][0]["segmentation"] == {"counts": "rle", "size": [4, 4]}
+
+
+# ─────────────── выключенная свёртка = база 06e1e74 (ревью Fable R1) ───────────────
+
+@pytest.mark.parametrize("env", [None, "none"])
+def test_fold_off_dangling_edge_raises_like_base(env, monkeypatch):
+    """Свёртка выключена (fold="" без FOLD или FOLD=none): висячее ребро
+    (edge_20 с концом на несуществующий узел) — KeyError в knee_pass, как в
+    базе 06e1e74. Штатный путь вне флага не меняется (класс 6)."""
+    if env is None:
+        monkeypatch.delenv("FOLD", raising=False)
+    else:
+        monkeypatch.setenv("FOLD", env)
+    g = _canvas(REPO / "tests" / "fixtures" / "graph" / "089feca2.json")
+    for e in g["links"]:
+        if e.get("id") == "edge_20":
+            e["source"] = "ghost_zz"
+    with pytest.raises(KeyError, match="ghost_zz"):
+        layout(g, LayoutParams(fold=""))
