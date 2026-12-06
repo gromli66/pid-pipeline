@@ -301,6 +301,152 @@ def test_no_task_no_guard(guard):
     engine.dispose()
 
 
+def _stage_world(guard):
+    """Лист с бегущей стадией раскладки; задача поколения NULL; затем откат (bump)."""
+    from app.models.artifact import Artifact
+    from app.models.stage import ProcessingStage, StageStatus, StageType
+    from app.services.sheet_generation import bump_generation
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine, tables=[
+        Project.__table__, Diagram.__table__,
+        ProcessingStage.__table__, Artifact.__table__])
+    factory = sessionmaker(bind=engine)
+    s = factory()
+    sheet = _add_sheet(s, 1)
+    sheet.status = DiagramStatus.OCR_BOUND
+    uid = sheet.uid
+    st = ProcessingStage(diagram_uid=uid, stage_type=StageType.LAYOUT,
+                         status=StageStatus.PENDING, attempt=1)
+    st.start()
+    s.add(st)
+    s.commit()
+    stage_id = st.id
+    s.close()
+
+    guard.bind(str(uid), None)           # задача стартовала при поколении NULL
+    guard.release()                      # оператор откатил лист (процесс API)
+    api = factory()
+    d = api.get(Diagram, uid)
+    d.status = DiagramStatus.CONTOURS_VALIDATED
+    bump_generation(d)
+    api.commit()
+    api.close()
+    guard.bind(str(uid), None)           # задача продолжает работу
+    return factory, engine, uid, stage_id
+
+
+def test_stale_task_closes_own_stage_after_rollback(guard):
+    """Ревью R1: откат во время раскладки — задача закрывает СВОЮ стадию FAILED.
+
+    Иначе commit после fail_stage отклонял тот же сторож, стадия оставалась
+    RUNNING навсегда, а plan_dispatch(force=True) отвечал already_running —
+    раскладка листа больше не ставилась.
+    """
+    from app.models.artifact import Artifact, ArtifactType
+    from app.models.stage import ProcessingStage, StageStatus
+    from app.services.layout_policy import DISPATCH, plan_dispatch
+    from worker.utils.db_helpers import fail_stage
+
+    factory, engine, uid, stage_id = _stage_world(guard)
+    db = factory()
+    stage = db.get(ProcessingStage, stage_id)
+
+    # результат задачи (холст + статус листа) — отклонён, как и раньше
+    db.add(Artifact(diagram_uid=uid, artifact_type=ArtifactType.GRAPH_CANVAS,
+                    file_path="graph/graph_canvas.json", file_size=1,
+                    mime_type="application/json"))
+    with pytest.raises(guard.StaleGenerationError) as err:
+        db.commit()
+
+    # ветка except задачи: rollback → fail_stage → commit — проходит
+    db.rollback()
+    fail_stage(stage, str(err.value)[:500], exc=err.value)
+    db.flush()                            # закрытие ушло flush'ем до коммита
+    db.commit()
+    db.close()
+    guard.release()
+
+    check = factory()
+    st = check.get(ProcessingStage, stage_id)
+    assert st.status is StageStatus.FAILED
+    assert st.error_code == "stale_generation"
+    assert check.query(Artifact).count() == 0
+    d = check.get(Diagram, uid)
+    assert d.status is DiagramStatus.CONTOURS_VALIDATED and d.generation == 1
+    running = [(s.id, "SHA") for s in check.query(ProcessingStage)
+               if s.status in (StageStatus.RUNNING, StageStatus.PENDING)]
+    assert plan_dispatch("SHA", None, running, force=True) == (DISPATCH, [])
+    check.close()
+    engine.dispose()
+
+
+def test_stale_task_other_writes_still_rejected(guard):
+    """Ревью R1: исключение узкое — только закрытие своей стадии FAILED/SKIPPED."""
+    from app.models.artifact import Artifact, ArtifactType
+    from app.models.stage import ProcessingStage, StageStatus
+    from worker.utils.db_helpers import fail_stage
+
+    factory, engine, uid, stage_id = _stage_world(guard)
+
+    # стадия COMPLETED (успех задачи) — отклонено
+    db = factory()
+    db.get(ProcessingStage, stage_id).complete({"nodes": 1})
+    with pytest.raises(guard.StaleGenerationError):
+        db.commit()
+    db.rollback()
+
+    # FAILED вместе со строкой листа — отклонено
+    fail_stage(db.get(ProcessingStage, stage_id), "x")
+    db.get(Diagram, uid).node_count = 5
+    with pytest.raises(guard.StaleGenerationError):
+        db.commit()
+    db.rollback()
+
+    # FAILED, но в той же транзакции раньше ушёл flush артефакта — отклонено
+    db.add(Artifact(diagram_uid=uid, artifact_type=ArtifactType.GRAPH_CANVAS,
+                    file_path="graph/graph_canvas.json", file_size=1,
+                    mime_type="application/json"))
+    db.flush()
+    fail_stage(db.get(ProcessingStage, stage_id), "x")
+    with pytest.raises(guard.StaleGenerationError):
+        db.commit()
+    db.rollback()
+
+    # bulk UPDATE стадии мимо unit of work, затем FAILED — отклонено
+    db.query(ProcessingStage).filter(ProcessingStage.id == stage_id).update(
+        {"current_step": "late"})
+    fail_stage(db.get(ProcessingStage, stage_id), "x")
+    with pytest.raises(guard.StaleGenerationError):
+        db.commit()
+    db.rollback()
+
+    # пустой коммит (репортер под-шага: только bulk UPDATE) — отклонено, как раньше
+    db.query(ProcessingStage).filter(ProcessingStage.id == stage_id).update(
+        {"current_step": "late"})
+    with pytest.raises(guard.StaleGenerationError):
+        db.commit()
+    db.rollback()
+
+    # новая строка стадии — отклонено
+    db.add(ProcessingStage(diagram_uid=uid, stage_type=db.get(ProcessingStage, stage_id).stage_type,
+                           status=StageStatus.FAILED, attempt=2))
+    with pytest.raises(guard.StaleGenerationError):
+        db.commit()
+    db.rollback()
+    db.close()
+    guard.release()
+
+    check = factory()
+    st = check.get(ProcessingStage, stage_id)
+    assert st.status is StageStatus.RUNNING and st.current_step is None
+    assert check.query(ProcessingStage).count() == 1
+    assert check.query(Artifact).count() == 0
+    assert check.get(Diagram, uid).node_count is None
+    check.close()
+    engine.dispose()
+
+
 def _request(header=None):
     req = types.SimpleNamespace(headers={})
     if header is not None:
