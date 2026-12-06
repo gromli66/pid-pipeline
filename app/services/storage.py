@@ -82,14 +82,16 @@ class StorageService:
             await f.write(content)
         
         # Получаем размеры изображения
-        # Лимит PIL на число пикселей снят глобально (modules.pil_limits, п. 51):
-        # лист > 179 Мп больше не теряет размеры. Не картинка (PIL не узнал
-        # формат / битый заголовок) — размеры None, но не молча: в лог с контекстом.
+        # Лимит PIL поднят до потолка легального листа (modules.pil_limits, п. 51):
+        # лист > 179 Мп больше не теряет размеры. Не картинка / битое содержимое /
+        # «бомба» — размеры None, но не молча: в лог с контекстом. Ловим любое
+        # исключение: PIL на битых AVIF/DDS/SPIDER бросает RuntimeError,
+        # NotImplementedError, AttributeError (ревью Fable R1), а файл уже записан.
         dimensions = None
         try:
             img = Image.open(io.BytesIO(content))
             dimensions = img.size  # (width, height)
-        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        except Exception as exc:
             logger.warning(
                 "storage.save_upload: размеры не прочитаны uid=%s stage=%s file=%s "
                 "bytes=%d: %s: %s",

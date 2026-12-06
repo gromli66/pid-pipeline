@@ -218,3 +218,25 @@ def test_upload_over_179mp_not_invalid_image(monkeypatch, tmp_path):
     assert saved["encoded_size"] == (15000, 12000)
     assert ("original", "image.png") in saved
     assert resp.status == DiagramStatus.UPLOADED
+
+
+# ── Ревью Fable R1 ──────────────────────────────────────────
+
+@pytest.mark.parametrize("exc_type", [RuntimeError, NotImplementedError, AttributeError])
+def test_storage_corrupt_image_any_pil_error_logged(tmp_path, caplog, monkeypatch, exc_type):
+    """R1: PIL на битом AVIF/DDS/SPIDER бросает RuntimeError/NotImplementedError/
+    AttributeError (фазз ревью, Pillow 13). save_upload не должен ронять запрос
+    после записи файла: размеры None, предупреждение в лог с uid."""
+    from app.services import storage as S
+
+    def boom(*a, **k):
+        raise exc_type("corrupt payload")
+
+    monkeypatch.setattr(S.Image, "open", boom)
+    st = S.StorageService(base_path=str(tmp_path))
+    uid = uuid.uuid4()
+    with caplog.at_level(logging.WARNING, logger="app.services.storage"):
+        rel, size, dims = asyncio.run(st.save_upload(uid, _Upload(b"\x00" * 16, "x.png")))
+    assert dims is None and size == 16
+    msgs = [r.getMessage() for r in caplog.records if r.name == "app.services.storage"]
+    assert any(str(uid) in m and exc_type.__name__ in m for m in msgs), msgs
