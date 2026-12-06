@@ -274,3 +274,66 @@ def test_bg_none_equals_zero_mask():
     a = core.bfs_connect_endpoints(*args[:-1], cfg_none, verbose=False)
     b = core.bfs_connect_endpoints(*args[:-1], cfg_zero, verbose=False)
     assert np.array_equal(a[0], b[0]) and a[1] == b[1] and a[2] == b[2]
+
+
+# ---------------------------------------------------------------- red-team (п. 44)
+def test_redteam_trace_endpoint_on_border():
+    """Концы на краю/в углу листа: соседи за кадром не должны ломать set-версию."""
+    sk = np.zeros((20, 30), np.uint8)
+    sk[0, :] = 1          # верхний край
+    sk[:, 29] = 1         # правый край
+    sk[19, 0:5] = 1       # нижний левый угол
+    for ep in ((0, 0), (19, 29), (19, 0), (19, 4), (0, 29)):
+        for L in (1, 3, 40):
+            assert core.trace_from_endpoint(sk, ep, L) == legacy.trace_from_endpoint(sk, ep, L)
+
+
+def test_redteam_trace_empty_and_single_pixel():
+    sk = np.zeros((10, 10), np.uint8)
+    sk[5, 5] = 1
+    for L in (1, 10):
+        assert core.trace_from_endpoint(sk, (5, 5), L) == legacy.trace_from_endpoint(sk, (5, 5), L)
+
+
+@pytest.mark.parametrize("kind", ["empty", "gray_noisy", "color", "edge"])
+def test_redteam_process_single_image_masks(tmp_path, monkeypatch, kind):
+    """Маска не 0/255, цветная, пустая, трубы у края листа — новая версия = старой побайтно."""
+    proc = importlib.import_module("modules.skeleton_extension.processing")
+    img, pipe, nodes = _scene(13, 300, 400)
+    rng = np.random.default_rng(21)
+    if kind == "empty":
+        pipe = np.zeros_like(pipe)
+    elif kind == "gray_noisy":
+        pipe = np.where(pipe > 0, rng.integers(100, 256, pipe.shape), rng.integers(0, 60, pipe.shape)).astype(np.uint8)
+    elif kind == "color":
+        pipe = np.dstack([pipe, pipe // 2, pipe]).astype(np.uint8)
+    elif kind == "edge":
+        pipe = np.zeros_like(pipe)
+        pipe[0:3, :] = 255
+        pipe[:, -3:] = 255
+        pipe[-3:, 0:150] = 255
+        pipe[-3:, 160:] = 255
+    po, pp, pn = tmp_path / "o.png", tmp_path / "p.png", tmp_path / "n.png"
+    cv2.imwrite(str(po), img)
+    cv2.imwrite(str(pp), pipe)
+    cv2.imwrite(str(pn), nodes)
+    cfg = dict(simple_mode=False, node_boundary_expansion=1, trim_length=10, trim_protection=15, mask_width=8,
+               extend_radius=5, direction_trace_length=5, max_line_length=600, endpoint_search_radius=5,
+               endpoint_line_white_tolerance=2, skeleton_search_radius=5, skeleton_line_white_tolerance=2,
+               bfs_max_depth=1000, bfs_iterations=1, bfs_mask_tolerance=5, remove_orphans=False,
+               orphan_trim_length=5, orphan_touch_distance=3, debug=False)
+    r_new = proc.process_single_image(str(po), str(pp), str(pn), str(tmp_path / "m_new.png"),
+                                      str(tmp_path / "s_new.png"), dict(cfg))
+    with monkeypatch.context() as m:
+        m.setattr(core, "trace_from_endpoint", legacy.trace_from_endpoint)
+        m.setattr(proc, "bfs_connect_endpoints", legacy.bfs_connect_endpoints)
+        m.setattr(proc, "read_mask_gray", _old_read)
+        m.setattr(proc, "min_channels", lambda a: np.min(a, axis=2))
+        r_old = proc.process_single_image(str(po), str(pp), str(pn), str(tmp_path / "m_old.png"),
+                                          str(tmp_path / "s_old.png"), dict(cfg))
+    assert bool(r_new) == bool(r_old)
+    for a, b in (("s_new.png", "s_old.png"), ("m_new.png", "m_old.png")):
+        pa, pb = tmp_path / a, tmp_path / b
+        assert pa.exists() == pb.exists()
+        if pa.exists():
+            assert pa.read_bytes() == pb.read_bytes(), a
