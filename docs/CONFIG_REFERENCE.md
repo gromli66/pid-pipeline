@@ -260,6 +260,9 @@ detection:
 | `models.{id}.per_class_confidence` | dict | `{}` | Пороги confidence per-class (имя класса → float) |
 | `models.{id}.sahi_slice_size` | int | `1280` | Размер тайла SAHI (px) |
 | `models.{id}.sahi_overlap_ratio` | float | `0.25` | Перекрытие тайлов SAHI |
+| `models.{id}.raw_confidence` | float \| null | `null` | Сырьё детекции (п. 1 плана работ): головы ансамбля гоняются при этом пороге (0.05), голоса, слитый прогон, sha весов и финал с уверенностью пишутся в `detection/yolo_raw.json`. `yolo_predicted.txt` и CVAT побайтно прежние. Строго в `(0, 1)`, иначе `ConfigError`; не ниже порога голов — сырья нет (предупреждение в логе) |
+| `models.{id}.filter_after_merge` | bool | `false` | п. 4: боевой порог `confidence` — ПОСЛЕ слияния голов (WBF), слабые голоса участвуют в слиянии. Головы при `raw_confidence` (без него 0.05). Выход меняется намеренно; `false` — прежний побайтно. Только YAML-булево (`"false"` строкой — ошибка загрузки) |
+| `models.{id}.dense_sheet_threshold` | int \| null | `null` | п. 3: «плотный лист» — в метрики этапа идут `low_conf_count` (детекций слитого сырья с уверенностью `[raw_confidence, confidence)`), `low_conf_band`, `dense_sheet` (`low_conf_count >= порога`; без порога `null`). Только при включённом сырье |
 
 **class_mapping.** Маппинг YOLO class_id (0-based, после reverse_reindex) в CVAT category_id (1-based). Для 36 классов: class_id 0–33 → category_id 1–34 (прямое +1), class_id 35 → category_id 36 (output), class_id 38 → category_id 39 (strelka). Классы 34, 36, 37 (annotation, truba, background) отсутствуют — они не детектируются YOLO.
 

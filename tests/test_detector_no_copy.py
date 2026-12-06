@@ -125,7 +125,7 @@ def test_frame_not_mutated_and_same_detections(yd, monkeypatch):
     ens = yd.ens.EnsembleDetector(models=_MODELS, merge_strategy="wbf", device="cpu",
                                   class_names={0: "a", 1: "b", 2: "c"})
     # слияние (ensemble_boxes) вне пункта — подменяем тождественным
-    monkeypatch.setattr(ens, "_merge_wbf", lambda b, s, l, w: [])
+    monkeypatch.setattr(ens, "_merge_wbf", lambda b, s, l, w, thr=None: [])
     _, per_model = ens.detect(frame, apply_grayscale=False, apply_reverse_mapping=False,
                               return_per_model=True)
 

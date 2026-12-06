@@ -164,7 +164,10 @@ _CANVAS_FILES = ("graph_canvas.json", "residual_defects.json")
 #: причиной) тем же коммитом — сторож
 #: `tests/test_rollback_stage_files.py::test_every_written_file_is_registered`.
 _ARTIFACT_FILES = {
-    ArtifactType.YOLO_PREDICTED: (("detection", "yolo_predicted.txt"),),
+    # yolo_raw.json — сырьё детекции (п. 1 плана работ): строки нет, живёт и
+    # уходит вместе с yolo_predicted.txt, пару сверяет его yolo_predicted_sha256.
+    ArtifactType.YOLO_PREDICTED: (("detection", "yolo_predicted.txt"),
+                                  ("detection", "yolo_raw.json")),
     ArtifactType.COCO_PREDICTED: (("detection", "coco_predicted.json"),),
     ArtifactType.YOLO_VALIDATED: (("detection", "yolo_validated.txt"),),
     ArtifactType.COCO_VALIDATED: (("detection", "coco_validated.json"),),
