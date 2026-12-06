@@ -78,6 +78,30 @@ def _save_mask_visualization(
 # task_skeletonize — полная скелетизация (Phase 2b)
 # =============================================================================
 
+def _build_background_node_mask(coco_data, exclude_ids, node_mask_path):
+    """Маска аппаратов «background» (0/255) или None, если таких аннотаций нет (п. 44, из п. 40).
+
+    None вместо пустой полнокадровой маски: потребители (skeleton_extension/core.py)
+    при None пропускают контур background, а пустая маска даёт тот же нулевой контур —
+    результат побайтно тот же, без полнокадровых нулей, декода node_mask и двух findContours.
+    Размер листа при наличии аннотаций — по-прежнему из cv2.imread (PIL на листе > 179 Мп
+    бросает DecompressionBombError); рисование в срезе по рамке — п. 40.
+    """
+    anns = [ann for ann in coco_data.get("annotations", [])
+            if ann.get("category_id") in exclude_ids]
+    if not anns:
+        return None
+    from worker.tasks.segmentation import _process_annotation
+    node_img = cv2.imread(str(node_mask_path), cv2.IMREAD_GRAYSCALE)
+    _h, _w = node_img.shape[:2]
+    del node_img
+    bg_mask = np.zeros((_h, _w), dtype=np.uint8)
+    for ann in anns:
+        am = _process_annotation(ann, _h, _w)
+        bg_mask = np.maximum(bg_mask, am)
+    return (bg_mask * 255).astype(np.uint8)
+
+
 @celery_app.task(
     bind=True,
     name="worker.tasks.skeleton.task_skeletonize",
@@ -240,16 +264,9 @@ def task_skeletonize(
                         exclude_ids = {cid for cid, name in categories.items()
                                        if name.lower() in ignore_cats}
 
-                        if exclude_ids:
-                            from worker.tasks.segmentation import _process_annotation
-                            node_img = cv2.imread(str(node_mask_path), cv2.IMREAD_GRAYSCALE)
-                            _h, _w = node_img.shape[:2]
-                            bg_mask = np.zeros((_h, _w), dtype=np.uint8)
-                            for ann in coco_data.get("annotations", []):
-                                if ann.get("category_id") in exclude_ids:
-                                    am = _process_annotation(ann, _h, _w)
-                                    bg_mask = np.maximum(bg_mask, am)
-                            bg_mask = (bg_mask * 255).astype(np.uint8)
+                        bg_mask = _build_background_node_mask(
+                            coco_data, exclude_ids, node_mask_path)
+                        if bg_mask is not None:
                             config["background_node_mask"] = bg_mask
                             logger.info(
                                 "Background node mask: %d px from categories %s",
@@ -691,16 +708,9 @@ def task_skeletonize_simple(
                         exclude_ids = {cid for cid, name in categories.items()
                                        if name.lower() in ignore_cats}
 
-                        if exclude_ids:
-                            from worker.tasks.segmentation import _process_annotation
-                            node_img = cv2.imread(str(node_mask_path), cv2.IMREAD_GRAYSCALE)
-                            _h, _w = node_img.shape[:2]
-                            bg_mask = np.zeros((_h, _w), dtype=np.uint8)
-                            for ann in coco_data.get("annotations", []):
-                                if ann.get("category_id") in exclude_ids:
-                                    am = _process_annotation(ann, _h, _w)
-                                    bg_mask = np.maximum(bg_mask, am)
-                            bg_mask = (bg_mask * 255).astype(np.uint8)
+                        bg_mask = _build_background_node_mask(
+                            coco_data, exclude_ids, node_mask_path)
+                        if bg_mask is not None:
                             config["background_node_mask"] = bg_mask
                             logger.info(
                                 "Background node mask (simple): %d px from categories %s",
