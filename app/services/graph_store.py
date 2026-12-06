@@ -90,6 +90,35 @@ def _lock_path(path: Path) -> Path:
     return path.with_name(path.name + ".lock")
 
 
+def _counter_path(path: Path) -> Path:
+    """Последняя выданная ревизия — переживает удаление графа (откат).
+
+    Без неё граф, удалённый откатом и записанный заново, начинал бы снова с
+    ревизии 1, и вкладка, когда-то открытая на ревизии 1 старого графа,
+    совпала бы с новым и молча его затёрла (ABA).
+    """
+    return path.with_name(path.name + ".rev")
+
+
+def _last_issued(path: Path) -> int:
+    try:
+        return int(_counter_path(path).read_text(encoding="ascii").strip() or 0)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as exc:
+        logger.warning("graph_store: счётчик ревизий %s не читается (%s)",
+                       _counter_path(path), exc)
+        return 0
+
+
+def _next_revision(path: Path, current: int) -> int:
+    rev = max(current, _last_issued(path)) + 1
+    tmp = _tmp_path(_counter_path(path))
+    tmp.write_text(str(rev), encoding="ascii")
+    os.replace(tmp, _counter_path(path))
+    return rev
+
+
 if os.name == "nt":  # pragma: no cover — Windows-ветка, на CI Linux
     import msvcrt
 
@@ -154,9 +183,14 @@ def read_graph(path: PathLike) -> Optional[dict]:
     return graph
 
 
-def _atomic_dump(path: Path, graph: dict) -> None:
-    tmp = path.with_name(
+def _tmp_path(path: Path) -> Path:
+    """Черновик рядом с целью: свой у каждого процесса и потока."""
+    return path.with_name(
         f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
+
+def _atomic_dump(path: Path, graph: dict) -> None:
+    tmp = _tmp_path(path)
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(graph, f, ensure_ascii=False, indent=2)
@@ -185,7 +219,12 @@ def write_graph(path: PathLike, graph: dict, *,
 
     `base_revision` — ревизия, от которой писатель строил `graph`. Не совпала
     с диском -> `RevisionConflict`, файл не тронут. Файла нет -> пишем при
-    любой базе: затирать на этом пути нечего.
+    любой базе: затирать на этом пути нечего. (Ужесточить «нет файла, а база
+    > 0 -> 409» нельзя: вкладка без сохранённого графа открывается на
+    `graph.json`, у которого своя ревизия — слияние OCR, идущего параллельно
+    сборке, пишет и в него; такая вкладка не сохранилась бы никогда. Откат,
+    удаливший граф, отсекает гейт статуса `/graph/save`, а ревизия после
+    удаления не начинается заново — см. `_counter_path`.)
     """
     if not isinstance(graph, dict):
         raise ValueError("граф — не JSON-объект")
@@ -195,7 +234,7 @@ def write_graph(path: PathLike, graph: dict, *,
         current = _current_revision(path) if exists else 0
         if exists and base_revision is not None and base_revision != current:
             raise RevisionConflict(current, base_revision)
-        new_rev = current + 1
+        new_rev = _next_revision(path, current)
         graph[REVISION_KEY] = new_rev
         _atomic_dump(path, graph)
     return new_rev
@@ -218,7 +257,7 @@ def update_graph(path: PathLike,
         current = revision_of(graph)
         if not mutate(graph):
             return None
-        new_rev = current + 1
+        new_rev = _next_revision(path, current)
         graph[REVISION_KEY] = new_rev
         _atomic_dump(path, graph)
     return new_rev

@@ -36,8 +36,11 @@ RUN1 = [
 SPLIT = [RUN1[0],
          {"bbox": [120.0, 20.0, 150.0, 32.0], "text": "10LAB20",
           "confidence": 0.8},
-         {"bbox": [156.0, 20.0, 190.0, 32.0], "text": "AA101",
+         {"bbox": [156.0, 20.0, 190.0, 32.0], "text": "AA1O1",
           "confidence": 0.8}]
+# Разрез с ошибкой чтения: склейка кусков ("10LAB20 AA1O1") не равна тексту
+# оператора — прогон подпись не подтвердил. Чистый разрез, склейка которого
+# даёт ровно текст оператора, предупреждения не даёт (red-team 07.12).
 
 
 def _api(raster, graph):
@@ -86,7 +89,7 @@ def test_tab_shows_rerun_attention_and_save_clears_it(open_tab, raster,
     blk = next(b for b in g["text_blocks"] if b["text"] == "10LAB20 AA101")
     g["bindings"] = [tb.make_binding(blk["id"], node_id="n1",
                                      text=blk["text"])]
-    tb.merge_run(g, copy.deepcopy(SPLIT))          # прогон разрезал подпись
+    tb.merge_run(g, copy.deepcopy(SPLIT))          # разрезал и ошибся
     assert build_node_kks_map(g) == {"n1": "10LAB20 AA101"}
 
     api = _api(raster, g)

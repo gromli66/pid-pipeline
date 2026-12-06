@@ -65,6 +65,7 @@ DELETED_BY_OPERATOR = "operator"
 
 # Что повторный прогон оставил оператору на проверку (`header.attention`).
 ATTN_NOT_CONFIRMED = "not_confirmed"
+ATTN_ABSORBED = "absorbed"      # блок подтверждён, но внутри прочитано ещё
 
 # Доля площади нового блока, лежащая внутри блока оператора, при которой
 # новый блок считается КУСКОМ его подписи (прогон разрезал «10LAB20 AA101»
@@ -319,20 +320,15 @@ def is_operator_edited(block: dict) -> bool:
     return bool(block.get(EDITED_KEY))
 
 
-def _box_differs(a, b, tol: float = 1.0) -> bool:
-    try:
-        return any(abs(float(x) - float(y)) > tol for x, y in zip(a, b)) \
-            or len(a) != len(b)
-    except (TypeError, ValueError):
-        return a != b
-
-
 def edit_baseline(blocks: list[dict]) -> dict:
     """Снимок блоков редактора при загрузке: id -> {text, bbox, edited}.
 
-    По нему `graph_text_layer` отличает правку оператора от нетронутого
-    блока — сравнением, а не доверием к тому, что редактор сам пометит
-    каждую свою мутацию (их у редактора много: текст, рамка, слияние).
+    По нему `graph_text_layer` отличает правку ТЕКСТА оператором (правка,
+    склейка) от нетронутого блока — страховка к пометке жестом (`edited`),
+    если какая-то мутация редактора жест не пометила. Рамку здесь не
+    сравниваем: её двигает и привязка (бокс садится к цели), а это не правка
+    — блок навсегда выпал бы из обновлений OCR (red-team 07.12). Ручной сдвиг
+    рамки помечают жесты дверей.
     """
     out = {}
     for b in blocks:
@@ -551,7 +547,14 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
         if (blk.get("id") not in protected
                 or deleted.get("by") == DELETED_BY_OPERATOR):
             continue
-        rects = [r for r in (sheet_place(blk), blk.get("bbox"))
+        # Место из id — всегда; текущая рамка — только если её выбрал
+        # оператор (правка/склейка). Рамку привязанного блока двигает к цели
+        # сама привязка, и под ней может оказаться чужая новая подпись —
+        # её глотать нельзя (red-team 07.12).
+        own_frame = (is_operator_edited(blk)
+                     or (blk.get("source") or "") == "merged")
+        rects = [r for r in (sheet_place(blk),
+                             blk.get("bbox") if own_frame else None)
                  if r and len(r) == 4]
         for j, src in enumerate(new):
             if j in used_new:
@@ -560,7 +563,8 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
             if max((_cover(nb, [float(v) for v in r]) for r in rects),
                    default=0.0) >= ABSORB_COVER:
                 used_new.add(j)
-                absorbed_by.setdefault(i, []).append(src.get("text", "") or "")
+                absorbed_by.setdefault(i, []).append(
+                    (nb[0], src.get("text", "") or ""))
                 stats["absorbed"] += 1
 
     out = []
@@ -580,12 +584,22 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
                 blk["merged_into"] = None
             elif i in match_old:
                 stats["kept"] += 1
+            pieces = [t for _x, t in sorted(absorbed_by.get(i, []))]
+            # Прогон прочёл ровно выбор оператора (склейку целиком или его
+            # куски подряд) — подтверждение, а не повод для тревоги.
+            confirmed = bool(pieces) and _norm_text("".join(pieces)) == \
+                _norm_text(blk.get("text"))
             if i not in match_old:
                 stats["operator_kept"] += 1
+            if (i not in match_old or pieces) and not confirmed:
+                # Не подтверждён — или подтверждён, но внутри блока прогон
+                # прочёл ещё что-то: что именно, оператор должен видеть.
                 notes.append({"block_id": blk.get("id"),
                               "text": blk.get("text", "") or "",
-                              "reason": ATTN_NOT_CONFIRMED,
-                              "absorbed": sorted(absorbed_by.get(i, []))})
+                              "reason": (ATTN_NOT_CONFIRMED
+                                         if i not in match_old
+                                         else ATTN_ABSORBED),
+                              "absorbed": sorted(pieces)})
         elif i in match_old:
             src = new[match_old[i]]
             if deleted.get("by") == DELETED_BY_OPERATOR:
@@ -768,9 +782,7 @@ def graph_text_layer(blocks: list[dict], bindings: list[dict], *,
         base = (baseline or {}).get(bid) if bid else None
         edited = (is_operator_edited(block)
                   or bool(base and base.get(EDITED_KEY))
-                  or bool(base and (
-                      (block.get("text") or "") != base["text"]
-                      or _box_differs(block.get("bbox") or [], base["bbox"]))))
+                  or bool(base and (block.get("text") or "") != base["text"]))
         active.append({
             "id": bid,
             "bbox": block.get("bbox"),

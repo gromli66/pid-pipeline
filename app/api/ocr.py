@@ -657,7 +657,9 @@ async def apply_ocr_binding(
             if nid in binding_map:
                 node["kks_full"] = binding_map[nid]
                 counts["updated"] += 1
-        return True
+        # Ничего не вписано — не пишем и ревизию не тратим: иначе открытые
+        # графовые вкладки получили бы пустой 409 (red-team 07.12).
+        return counts["updated"] > 0
 
     try:
         revision = await asyncio.to_thread(

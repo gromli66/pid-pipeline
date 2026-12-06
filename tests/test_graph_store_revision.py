@@ -278,3 +278,35 @@ def test_client_sends_if_match(tmp_path, monkeypatch):
     c.upload_validated_graph("u", gp)
     assert "If-Match" not in (seen.get("headers") or {})
     c.close()
+
+
+# ───────────────────── red-team 07.12 ─────────────────────
+
+def test_revision_never_reused_after_file_removed(tmp_path):
+    """ABA: файл удалён откатом и записан заново — ревизия не начинается с
+    1, иначе вкладка, открытая на старой «1», прошла бы If-Match."""
+    gp = tmp_path / "graph_validated.json"
+    graph_store.write_graph(gp, {"a": 1})
+    stale = graph_store.write_graph(gp, {"a": 2})
+    gp.unlink()
+    fresh = graph_store.write_graph(gp, {"a": 3})
+    assert fresh > stale
+    with pytest.raises(graph_store.RevisionConflict):
+        graph_store.write_graph(gp, {"a": 4}, base_revision=stale)
+
+
+def test_noop_binding_apply_does_not_bump_revision(server):
+    import app.api.ocr as api_ocr
+    from app.models import ArtifactType
+
+    bp = server.tmp / str(server.uid) / "ocr_binding" / "ocr_binding.json"
+    _write(bp, {"version": 2, "bindings": []})
+    server.db.arts[ArtifactType.OCR_BINDING] = SimpleNamespace(
+        file_path=str(bp.relative_to(server.tmp)))
+    before = server.gp.read_bytes()
+    base = graph_store.revision_of(_read(server.gp))
+    out = asyncio.run(api_ocr.apply_ocr_binding(server.uid, db=server.db))
+    assert out["updated_nodes"] == 0
+    assert out["revision"] is None
+    assert server.gp.read_bytes() == before
+    assert graph_store.revision_of(_read(server.gp)) == base

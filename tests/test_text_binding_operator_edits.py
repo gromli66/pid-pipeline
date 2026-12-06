@@ -98,7 +98,9 @@ def test_operator_moved_frame_survives_rerun():
     bid = _by_text(g, "10LAC1OAP001")["id"]
 
     def move(blocks, _b):
-        blocks[_idx(blocks, "10LAC1OAP001")]["bbox"] = [104, 98, 186, 116]
+        blk = blocks[_idx(blocks, "10LAC1OAP001")]
+        blk["bbox"] = [104, 98, 186, 116]
+        tb.mark_edited(blk)          # так помечает жест двери (сдвиг бокса)
 
     g = _tab_edit(g, move)
     tb.merge_run(g, list(reversed(copy.deepcopy(RUN1))))
@@ -152,6 +154,10 @@ def test_edit_mark_does_not_change_canvas_text_hash():
 SPLIT = [RUN1[0], RUN1[2], RUN1[3],
          {"bbox": [300, 200, 345, 214], "text": "10LAB20", "confidence": 0.8},
          {"bbox": [352, 200, 400, 214], "text": "AA101", "confidence": 0.8}]
+# Тот же разрез, но куски прочитаны иначе, чем выбрал оператор.
+SPLIT_MISREAD = SPLIT[:3] + [
+    {"bbox": [300, 200, 345, 214], "text": "10LAB2O", "confidence": 0.5},
+    {"bbox": [352, 200, 400, 214], "text": "AA1O1", "confidence": 0.5}]
 
 
 def _bound_sheet():
@@ -175,13 +181,21 @@ def test_split_by_rerun_keeps_operator_kks_in_fxml():
     assert "10LAB20" not in live and "AA101" not in live   # без дублей
 
 
+def test_split_read_the_same_is_a_confirmation_not_an_alarm():
+    """Куски подряд дают ровно текст оператора — прогон его подтвердил."""
+    g, bid = _bound_sheet()
+    tb.merge_run(g, copy.deepcopy(SPLIT))
+    assert tb.attention(g) == []
+    assert build_node_kks_map(g) == {"valve_2": "10LAB20AA101"}
+
+
 def test_split_by_rerun_is_visible_to_operator():
     g, bid = _bound_sheet()
-    stats = tb.merge_run(g, copy.deepcopy(SPLIT))
+    stats = tb.merge_run(g, copy.deepcopy(SPLIT_MISREAD))
     att = tb.attention(g)
     assert [a["block_id"] for a in att] == [bid]
     assert att[0]["reason"] == tb.ATTN_NOT_CONFIRMED
-    assert sorted(att[0]["absorbed"]) == ["10LAB20", "AA101"]
+    assert sorted(att[0]["absorbed"]) == ["10LAB2O", "AA1O1"]
     assert stats["operator_kept"] == 1
     msg = tb.attention_message(g)
     assert "10LAB20 AA101" in msg and "valve_2" in msg
@@ -197,7 +211,7 @@ def test_operator_block_not_seen_at_all_is_kept_and_reported():
 
 def test_attention_is_replaced_by_the_next_run():
     g, bid = _bound_sheet()
-    tb.merge_run(g, copy.deepcopy(SPLIT))
+    tb.merge_run(g, copy.deepcopy(SPLIT_MISREAD))
     assert tb.attention(g)
     tb.merge_run(g, copy.deepcopy(RUN1))           # подпись снова цела
     assert tb.attention(g) == []
@@ -222,3 +236,55 @@ def test_unprotected_block_split_still_follows_ocr():
     live = [b["text"] for b in g["text_blocks"] if not tb.is_deleted(b)]
     assert "10LAB20" in live and "AA101" in live
     assert tb.attention(g) == []
+
+
+# ───────────────────── red-team 07.12 ─────────────────────
+
+def test_binding_moved_frame_does_not_swallow_a_new_label():
+    """Привязка увела рамку к узлу; новый прогон нашёл под ней НОВУЮ подпись
+    (DN100). Её нельзя глотать молча: она — не кусок подписи оператора."""
+    g = {"nodes": [{"id": "n1"}], "links": [], "bindings": []}
+    run1 = [{"bbox": [20.0, 20.0, 120.0, 32.0], "text": "10LAB20AA101",
+             "confidence": .9}]
+    tb.merge_run(g, copy.deepcopy(run1))
+    a = g["text_blocks"][0]
+    a["bbox"] = [300.0, 90.0, 400.0, 102.0]          # сдвинута привязкой
+    g["bindings"] = [tb.make_binding(a["id"], node_id="n1", text=a["text"])]
+    x = {"bbox": [310.0, 91.0, 360.0, 101.0], "text": "DN100",
+         "confidence": .9}
+    tb.merge_run(g, copy.deepcopy(run1) + [x])
+    live = [b["text"] for b in g["text_blocks"] if not tb.is_deleted(b)]
+    assert "DN100" in live
+
+
+def test_bind_moved_frame_is_not_an_operator_edit():
+    """Рамку двигает привязка — это не правка: снятая потом привязка не
+    должна навсегда исключить блок из обновлений OCR."""
+    g = _sheet()
+    bid = _by_text(g, "10LAC1OAP001")["id"]
+
+    def bind_then_unbind(blocks, _b):
+        blocks[_idx(blocks, "10LAC1OAP001")]["bbox"] = [92, 74, 172, 88]
+
+    g = _tab_edit(g, bind_then_unbind)
+    assert tb.EDITED_KEY not in _by_id(g, bid)
+    run2 = copy.deepcopy(RUN1)
+    run2[0]["text"] = "10LAC10AP001"
+    tb.merge_run(g, run2)
+    assert _by_id(g, bid)["text"] == "10LAC10AP001"
+
+
+def test_rerun_reading_exactly_the_operator_merge_raises_no_alarm():
+    g = {"nodes": [], "links": [], "bindings": []}
+    run1 = [{"bbox": [20.0, 20.0, 50.0, 32.0], "text": "AAA", "confidence": .9},
+            {"bbox": [56.0, 20.0, 90.0, 32.0], "text": "BBB", "confidence": .9}]
+    tb.merge_run(g, copy.deepcopy(run1))
+    a = _by_text(g, "AAA")
+    tb.tombstone(_by_text(g, "BBB"), tb.DELETED_BY_OPERATOR, 1)
+    a.update(bbox=[20.0, 20.0, 90.0, 32.0], text="AAA BBB")
+    tb.mark_edited(a)
+    tb.merge_run(g, [{"bbox": [20.0, 20.0, 90.0, 32.0], "text": "AAA BBB",
+                      "confidence": .9}])
+    assert tb.attention(g) == []
+    live = [b["text"] for b in g["text_blocks"] if not tb.is_deleted(b)]
+    assert live == ["AAA BBB"]                      # без дубля склейки
