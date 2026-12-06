@@ -1,0 +1,555 @@
+# -*- coding: utf-8 -*-
+"""text_binding.py — привязка подписей v3: устойчивые id текстовых блоков.
+
+Зачем (п. 23 плана работ, Ф1-Д.2). До v3 id блока был ПОЗИЦИОННЫМ: `block_N`
+— номер блока в выдаче OCR (`app/services/ocr_graph_merge.py`), а вкладка
+«Привязка подписей» при каждом сохранении перенумеровывала блоки заново.
+Повторный прогон OCR отдаёт блоки в другом порядке, и привязка оператора
+`{block_id: "block_7", node_id: ...}` молча начинала указывать на ЧУЖУЮ
+подпись. Ошибку не видно ни в логе, ни на экране — KKS просто уезжает.
+
+Что в v3:
+
+* **id = место на листе + номер прогона OCR.** `r{run}_{x1}_{y1}_{x2}_{y2}`,
+  рамка округлена до пикселя. Блок получает id ОДИН раз — в прогоне, где его
+  впервые увидели, — и больше его не меняет: следующий прогон сопоставляет
+  свои блоки со старыми ПО МЕСТУ (перекрытие рамок), а не по порядку. Место
+  берётся из самого id, а не из текущего `bbox`: привязка двигает рамку к
+  цели, и по `bbox` привязанный блок уже не нашёлся бы.
+  Две рамки, совпавшие после округления, различаются суффиксом `_2`, `_3`;
+  суффиксы раздаются по содержимому, а не по порядку выдачи OCR.
+* **Ручные блоки** (нарисованные оператором): `m_{x1}_{y1}_{x2}_{y2}` — OCR о
+  них ничего не знает и повторный прогон их не трогает.
+* **У привязки есть `origin`: `auto | operator`.** Повторный прогон снимает
+  только авто-привязки удалённых блоков; привязку оператора не трогает никто,
+  кроме оператора.
+* **Удалённые блоки помечаются, а не выбрасываются**: `merged_into = -1`
+  (давнее соглашение редактора привязки — его фильтруют ВСЕ читатели) плюс
+  `deleted = {"by": "ocr"|"operator", "run": N}`. Надгробие нужно для
+  повторного прогона: блок, удалённый оператором, при следующем OCR снова
+  найдётся на том же месте и без надгробия воскрес бы дублем.
+* **Заголовок формата** — `graph["text_binding"] = {"version": 3,
+  "ocr_run": N, "ocr_sha": ...}`. Файл без заголовка, но с блоками — старый
+  (позиционные id). Он читается как есть, id в нём не переписываются: место
+  блока по старому id не восстановить, поэтому повторный OCR на таком листе
+  с правками оператора ЗАПРЕЩЁН (`legacy_rerun_blocked`) — и на сервере, и
+  кнопкой клиента.
+
+Модуль без Qt и без numpy: его импортируют и сервер (слияние OCR), и клиент
+(обе «двери» записи привязки — вкладка привязки и OCR-слой ручной правки).
+Две реализации одного правила разъехались бы — ровно это и было с `block_N`.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+
+logger = logging.getLogger(__name__)
+
+FORMAT_VERSION = 3
+HEADER_KEY = "text_binding"
+
+ORIGIN_AUTO = "auto"
+ORIGIN_OPERATOR = "operator"
+ORIGINS = (ORIGIN_AUTO, ORIGIN_OPERATOR)
+
+DELETED_BY_OCR = "ocr"
+DELETED_BY_OPERATOR = "operator"
+
+# Порог сопоставления блоков двух прогонов по перекрытию рамок. Подпись
+# высотой 12 px при сдвиге на 3 px сохраняет IoU ~0.6; соседние подписи
+# одной строки не перекрываются вовсе.
+MATCH_IOU = 0.5
+
+_OCR_ID_RE = re.compile(r"^r(\d+)_(-?\d+)_(-?\d+)_(-?\d+)_(-?\d+)(?:_(\d+))?$")
+_MANUAL_ID_RE = re.compile(r"^m_(-?\d+)_(-?\d+)_(-?\d+)_(-?\d+)(?:_(\d+))?$")
+_LEGACY_ID_RE = re.compile(r"^block_\d+$")
+
+
+class LegacyRerunBlocked(RuntimeError):
+    """Повторный OCR на листе старого формата с правками оператора."""
+
+
+# ───────────────────────── формат листа ─────────────────────────
+
+def header(graph: dict) -> dict:
+    h = graph.get(HEADER_KEY)
+    return h if isinstance(h, dict) else {}
+
+
+def is_v3(graph: dict) -> bool:
+    return header(graph).get("version") == FORMAT_VERSION
+
+
+def format_of(graph: dict) -> str:
+    """'v3' | 'legacy' | 'empty' (блоков нет — формат ещё не выбран)."""
+    if is_v3(graph):
+        return "v3"
+    return "legacy" if (graph.get("text_blocks") or []) else "empty"
+
+
+def current_run(graph: dict) -> int:
+    try:
+        return int(header(graph).get("ocr_run") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def legacy_rerun_blocked(graph: dict) -> str | None:
+    """Причина запрета повторного OCR (по-русски, для оператора) или None.
+
+    Запрет — только на листе старого формата и только при правках оператора:
+    привязках (до v3 их писал лишь оператор — авто-привязок в графе не было)
+    или блоках, нарисованных руками. Без правок повторный прогон законно
+    переводит лист в v3: терять нечего.
+    """
+    if format_of(graph) != "legacy":
+        return None
+    n_bind = len(graph.get("bindings") or [])
+    n_manual = sum(1 for b in graph.get("text_blocks") or []
+                   if (b.get("source") or "") == "manual")
+    if not n_bind and not n_manual:
+        return None
+    what = []
+    if n_bind:
+        what.append(f"привязок: {n_bind}")
+    if n_manual:
+        what.append(f"ручных блоков: {n_manual}")
+    return ("Повторное распознавание недоступно: привязка подписей на этом "
+            "листе сделана в старом формате (" + ", ".join(what) + "). "
+            "Новый прогон OCR переставил бы блоки, и правки оператора "
+            "уехали бы на чужие подписи.")
+
+
+# ───────────────────────── id блоков ─────────────────────────
+
+def _round_box(bbox) -> tuple[int, int, int, int]:
+    return tuple(int(round(float(v))) for v in bbox)  # type: ignore[return-value]
+
+
+def _with_suffix(base: str, taken: set) -> str:
+    if base not in taken:
+        return base
+    k = 2
+    while f"{base}_{k}" in taken:
+        k += 1
+    return f"{base}_{k}"
+
+
+def ocr_block_id(bbox, run: int, taken: set | None = None) -> str:
+    x1, y1, x2, y2 = _round_box(bbox)
+    return _with_suffix(f"r{int(run)}_{x1}_{y1}_{x2}_{y2}", taken or set())
+
+
+def manual_block_id(bbox, taken: set | None = None) -> str:
+    x1, y1, x2, y2 = _round_box(bbox)
+    return _with_suffix(f"m_{x1}_{y1}_{x2}_{y2}", taken or set())
+
+
+def is_ocr_id(block_id) -> bool:
+    return bool(_OCR_ID_RE.match(str(block_id or "")))
+
+
+def is_legacy_id(block_id) -> bool:
+    return bool(_LEGACY_ID_RE.match(str(block_id or "")))
+
+
+def sheet_place(block: dict):
+    """Место блока на листе — из его id (v3 OCR). None у прочих блоков."""
+    m = _OCR_ID_RE.match(str(block.get("id") or ""))
+    if not m:
+        return None
+    return [float(m.group(i)) for i in (2, 3, 4, 5)]
+
+
+def is_deleted(block: dict) -> bool:
+    return bool(block.get("deleted"))
+
+
+def tombstone(block: dict, by: str, run: int | None = None) -> dict:
+    """Пометить блок удалённым на месте (не выбрасывать)."""
+    block["merged_into"] = -1
+    mark = {"by": by}
+    if run is not None:
+        mark["run"] = int(run)
+    block["deleted"] = mark
+    return block
+
+
+def keeps_tombstone(block: dict) -> bool:
+    """Удаление такого блока — надгробием, а не выбросом.
+
+    Только блоки с OCR-id v3: их место повторный прогон найдёт снова. Ручной
+    и старый (`block_N`) блок повторный прогон не сопоставляет — им надгробие
+    ни к чему, они удаляются как раньше.
+    """
+    return is_ocr_id(block.get("id"))
+
+
+# ───────────────────────── привязки ─────────────────────────
+
+def make_binding(block_id: str, *, node_id=None, edge_key=None, text="",
+                 origin: str = ORIGIN_OPERATOR, **extra) -> dict:
+    """Запись привязки — ОДНА на обе двери (вкладка привязки и OCR-слой).
+
+    Ключи и их порядок общие, иначе «одно и то же действие» давало бы два
+    разных файла, а сверка двух дверей — ложные расхождения.
+    """
+    if origin not in ORIGINS:
+        raise ValueError(f"origin привязки: {origin!r} (ожидалось {ORIGINS})")
+    if node_id:
+        b = {"block_id": block_id, "node_id": node_id, "kind": "node",
+             "text": text or ""}
+    elif edge_key:
+        b = {"block_id": block_id, "edge_key": str(edge_key), "kind": "edge",
+             "text": text or ""}
+    else:
+        raise ValueError("привязка без цели: нужен node_id или edge_key")
+    b.update(extra)
+    b["origin"] = origin
+    return b
+
+
+def binding_origin(binding: dict) -> str:
+    """origin привязки; у старых записей без поля — operator.
+
+    До v3 в граф привязки писал только оператор (обе двери — его жесты),
+    поэтому прочитать отсутствие поля как «авто» значило бы разрешить
+    повторному прогону их снять.
+    """
+    o = binding.get("origin")
+    return o if o in ORIGINS else ORIGIN_OPERATOR
+
+
+def live_bindings(graph: dict) -> list[dict]:
+    """Привязки, чей блок не помечен удалённым (для потребителей текста)."""
+    dead = {b.get("id") for b in graph.get("text_blocks") or []
+            if is_deleted(b)}
+    return [b for b in graph.get("bindings") or []
+            if b.get("block_id") not in dead]
+
+
+# ───────────────────────── повторный прогон ─────────────────────────
+
+def _iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    if inter <= 0:
+        return 0.0
+    area = ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1])
+            - inter)
+    return inter / area if area > 0 else 0.0
+
+
+def _norm_text(t) -> str:
+    return "".join(str(t or "").split()).upper()
+
+
+def _content_key(blk: dict):
+    """Порядок, не зависящий от порядка выдачи OCR (для суффиксов id)."""
+    return (_round_box(blk["bbox"]), _norm_text(blk.get("text")),
+            -float(blk.get("confidence") or 0), tuple(blk["bbox"]),
+            str(blk.get("text") or ""))
+
+
+def ocr_fingerprint(ocr_blocks: list[dict]) -> str:
+    payload = json.dumps(sorted(json.dumps(
+        [[float(v) for v in b["bbox"]], b.get("text") or "",
+         float(b.get("confidence") or 0)], ensure_ascii=True)
+        for b in ocr_blocks), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _fresh_block(src: dict, block_id: str) -> dict:
+    return {
+        "id": block_id,
+        "bbox": [float(v) for v in src["bbox"]],
+        "text": src.get("text", "") or "",
+        "confidence": float(src.get("confidence", 0) or 0),
+        "source": src.get("source") or "target",
+        "merged_into": None,
+    }
+
+
+def merge_run(graph: dict, ocr_blocks: list[dict]) -> dict:
+    """Влить блоки нового прогона OCR в граф. Мутирует `graph`, -> статистика.
+
+    `ocr_blocks` — `[{bbox, text, confidence, source}]` в координатах листа.
+    Лист старого формата с правками оператора -> `LegacyRerunBlocked`.
+
+    Правила v3:
+      * новый блок, совпавший по месту со старым, получает СТАРЫЙ id —
+        привязки на нём остаются на месте без всякого переноса;
+      * у совпавшего блока, к которому есть привязка оператора, не меняется
+        ничего: и текст, и рамку уже выбрал оператор;
+      * блок, удалённый оператором, остаётся удалённым; блок, удалённый
+        прошлым прогоном, воскресает, если OCR снова его видит;
+      * старый OCR-блок без пары — надгробие `deleted.by = "ocr"`; его
+        авто-привязки снимаются, привязки оператора остаются в файле;
+      * ручные блоки оператора прогон не трогает.
+    """
+    reason = legacy_rerun_blocked(graph)
+    if reason:
+        raise LegacyRerunBlocked(reason)
+
+    fmt = format_of(graph)
+    run = current_run(graph) + 1 if fmt == "v3" else 1
+    new = [b for b in ocr_blocks if b.get("bbox") and len(b["bbox"]) == 4]
+    new.sort(key=_content_key)
+
+    if fmt != "v3":
+        # Пустой лист или старый формат без правок: терять нечего.
+        blocks = [_fresh_block(src, bid)
+                  for src, bid in zip(new, assign_ocr_ids(new, run))]
+        graph["text_blocks"] = blocks
+        graph.setdefault("bindings", [])
+        graph[HEADER_KEY] = {"version": FORMAT_VERSION, "ocr_run": run,
+                             "ocr_sha": ocr_fingerprint(new)}
+        return {"run": run, "kept": 0, "added": len(blocks), "deleted": 0,
+                "resurrected": 0, "orphaned_operator": 0,
+                "dropped_auto": 0, "migrated_from": fmt}
+
+    old = list(graph.get("text_blocks") or [])
+    bindings = list(graph.get("bindings") or [])
+    operator_bound = {b.get("block_id") for b in bindings
+                      if binding_origin(b) == ORIGIN_OPERATOR}
+
+    cands = [(i, sheet_place(b)) for i, b in enumerate(old)]
+    cands = [(i, p) for i, p in cands if p is not None]
+    pairs = []
+    for j, src in enumerate(new):
+        nb = [float(v) for v in src["bbox"]]
+        nt = _norm_text(src.get("text"))
+        for i, place in cands:
+            iou = _iou(nb, place)
+            if iou >= MATCH_IOU:
+                same = nt == _norm_text(old[i].get("text"))
+                # Совпавший текст — первым: две рамки, совпавшие после
+                # округления, иначе разошлись бы по порядку списка.
+                pairs.append((-int(same), -iou, i, j))
+    pairs.sort()
+    match_old: dict[int, int] = {}
+    used_new: set = set()
+    for _s, _iou_neg, i, j in pairs:
+        if i in match_old or j in used_new:
+            continue
+        match_old[i] = j
+        used_new.add(j)
+
+    stats = {"run": run, "kept": 0, "added": 0, "deleted": 0,
+             "resurrected": 0, "orphaned_operator": 0, "dropped_auto": 0,
+             "migrated_from": None}
+    out = []
+    for i, blk in enumerate(old):
+        blk = dict(blk)
+        if i in match_old:
+            src = new[match_old[i]]
+            deleted = blk.get("deleted") or {}
+            if deleted.get("by") == DELETED_BY_OPERATOR:
+                pass                                   # удалён оператором
+            elif blk.get("id") in operator_bound:
+                # Выбор оператора: текст и рамку не трогаем. Надгробие
+                # прошлого прогона снимаем — OCR снова видит блок.
+                if deleted:
+                    stats["resurrected"] += 1
+                    blk.pop("deleted", None)
+                    blk["merged_into"] = None
+                else:
+                    stats["kept"] += 1
+            else:
+                if deleted:
+                    stats["resurrected"] += 1
+                else:
+                    stats["kept"] += 1
+                blk.pop("deleted", None)
+                blk.update({
+                    "bbox": [float(v) for v in src["bbox"]],
+                    "text": src.get("text", "") or "",
+                    "confidence": float(src.get("confidence", 0) or 0),
+                    "merged_into": None,
+                })
+        elif sheet_place(blk) is not None and not is_deleted(blk):
+            tombstone(blk, DELETED_BY_OCR, run)
+            stats["deleted"] += 1
+        out.append(blk)
+
+    fresh = [src for j, src in enumerate(new) if j not in used_new]
+    for src, bid in zip(fresh, assign_ocr_ids(
+            fresh, run, {b.get("id") for b in out})):
+        out.append(_fresh_block(src, bid))
+        stats["added"] += 1
+
+    dead = {b.get("id") for b in out if is_deleted(b)}
+    kept_bindings = []
+    for b in bindings:
+        if b.get("block_id") in dead:
+            if binding_origin(b) == ORIGIN_AUTO:
+                stats["dropped_auto"] += 1
+                continue
+            stats["orphaned_operator"] += 1
+        kept_bindings.append(b)
+    if stats["orphaned_operator"]:
+        logger.warning(
+            "OCR прогон %d: %d привязок оператора указывают на блоки, которых "
+            "новый OCR не нашёл; блоки помечены удалёнными, привязки "
+            "сохранены в файле", run, stats["orphaned_operator"])
+
+    graph["text_blocks"] = out
+    graph["bindings"] = kept_bindings
+    graph[HEADER_KEY] = {"version": FORMAT_VERSION, "ocr_run": run,
+                         "ocr_sha": ocr_fingerprint(new)}
+    return stats
+
+
+# ───────────────────── вкладка «Привязка подписей» ─────────────────────
+#
+# Редактор вкладки живёт индексами (`ocr_block_idx`), граф — id. Перевод в
+# обе стороны — здесь, рядом с правилами id: раньше он был размазан по
+# `_load_data`/`_save_binding` и при каждом сохранении перенумеровывал блоки
+# в `block_{i+1}` — это и есть «привязки молча уезжают».
+
+def assign_ocr_ids(blocks: list[dict], run: int, taken: set | None = None
+                   ) -> list[str]:
+    """id прогона `run` для блоков, в ПОРЯДКЕ ВХОДА (индексы не трогаются).
+
+    Суффиксы совпавших рамок раздаются по содержимому, а не по порядку
+    выдачи OCR — тот же порядок, что у `merge_run`.
+    """
+    taken = set(taken or ())
+    order = sorted(range(len(blocks)), key=lambda i: _content_key(blocks[i]))
+    ids: list = [None] * len(blocks)
+    for i in order:
+        ids[i] = ocr_block_id(blocks[i]["bbox"], run, taken)
+        taken.add(ids[i])
+    return ids
+
+
+def editor_view(graph: dict) -> tuple[list[dict], list[dict], list[dict]]:
+    """Граф -> (блоки редактора, привязки редактора, отложенные привязки).
+
+    Блоки несут свой `id` — сохранение вернёт его как есть. Надгробия едут в
+    редактор удалёнными (`merged_into = -1`: редактор их не рисует), чтобы
+    сохранение не потеряло их. Привязки на надгробиях в редактор НЕ идут
+    (узел выглядел бы привязанным к невидимой подписи) — они откладываются и
+    возвращаются в граф при сохранении без изменений.
+    """
+    blocks: list[dict] = []
+    id_to_idx: dict = {}
+    for i, tb in enumerate(graph.get("text_blocks") or []):
+        id_to_idx[tb.get("id")] = i
+        blk = {
+            "id": tb.get("id"),
+            "bbox": tb.get("bbox"),
+            "text": tb.get("text", ""),
+            "confidence": tb.get("confidence", 0),
+            "source": tb.get("source", "graph"),
+        }
+        if is_deleted(tb):
+            blk["merged_into"] = -1
+            blk["deleted"] = dict(tb.get("deleted") or {})
+        blocks.append(blk)
+    bindings: list[dict] = []
+    deferred: list[dict] = []
+    for gb in graph.get("bindings") or []:
+        idx = id_to_idx.get(gb.get("block_id"))
+        if idx is None:
+            continue
+        if blocks[idx].get("merged_into") is not None:
+            deferred.append(dict(gb))
+            continue
+        nb = {"ocr_block_idx": idx, "text": gb.get("text", ""),
+              "bbox": blocks[idx]["bbox"], "origin": binding_origin(gb)}
+        if gb.get("node_id"):
+            nb["node_id"] = gb["node_id"]
+        elif gb.get("edge_key"):
+            nb["edge_key"] = gb["edge_key"]
+        else:
+            continue
+        bindings.append(nb)
+    return blocks, bindings, deferred
+
+
+def graph_text_layer(blocks: list[dict], bindings: list[dict], *,
+                     deferred: list[dict] | None = None,
+                     legacy: bool = False):
+    """Редактор -> (text_blocks, bindings графа, active_blocks, idx_map).
+
+    * Активный блок (не удалён и с текстом) сохраняет свой id; блок без id
+      (нарисован/разрезан оператором) получает ручной id по месту. Режим
+      `legacy` (лист без заголовка v3 и без id у блоков) — прежняя
+      нумерация `block_{i+1}`: такой лист повторный OCR не переживёт
+      всё равно (`legacy_rerun_blocked`), а id старых привязок сохранятся.
+    * Удалённый блок прогона OCR — надгробие (`deleted.by = operator`, если
+      метки ещё нет); прочие удалённые и пустые блоки выбрасываются, как и
+      раньше.
+    * Привязка — `make_binding` (одна запись на обе двери); `origin`
+      сохраняется, у новой привязки — operator.
+    """
+    active: list[dict] = []
+    text_blocks: list[dict] = []
+    tomb: list[dict] = []
+    idx_map: dict = {}
+    taken = {b.get("id") for b in blocks if b.get("id")}
+    for i, block in enumerate(blocks):
+        bid = block.get("id")
+        alive = (block.get("merged_into") is None
+                 and (block.get("text") or "").strip())
+        if not alive:
+            if bid and keeps_tombstone(block):
+                t = {"id": bid, "bbox": block.get("bbox"),
+                     "text": block.get("text", ""),
+                     "confidence": block.get("confidence", 0),
+                     "source": block.get("source", "unknown"),
+                     "merged_into": -1}
+                if block.get("deleted"):
+                    t["deleted"] = dict(block["deleted"])
+                else:
+                    tombstone(t, DELETED_BY_OPERATOR)
+                tomb.append(t)
+            continue
+        if legacy and not bid and f"block_{len(active) + 1}" not in taken:
+            bid = f"block_{len(active) + 1}"
+            taken.add(bid)
+        elif not bid:
+            bid = manual_block_id(block.get("bbox") or [0, 0, 0, 0], taken)
+            taken.add(bid)
+        idx_map[i] = len(active)
+        active.append({
+            "id": bid,
+            "bbox": block.get("bbox"),
+            "text": block.get("text", ""),
+            "confidence": block.get("confidence", 0),
+            "source": block.get("source", "unknown"),
+            "origin": block.get("origin", "unknown"),
+        })
+        text_blocks.append({
+            "id": bid,
+            "bbox": block.get("bbox"),
+            "text": block.get("text", ""),
+            "confidence": block.get("confidence", 0),
+            "source": block.get("source", "unknown"),
+            "merged_into": None,
+        })
+    out_bindings: list[dict] = []
+    for b in bindings:
+        old_idx = b.get("ocr_block_idx")
+        if old_idx is None or old_idx not in idx_map:
+            continue
+        a = active[idx_map[old_idx]]
+        origin = b.get("origin") if b.get("origin") in ORIGINS \
+            else ORIGIN_OPERATOR
+        if b.get("node_id"):
+            out_bindings.append(make_binding(
+                a["id"], node_id=b["node_id"], text=a["text"], origin=origin))
+        elif b.get("edge_key"):
+            out_bindings.append(make_binding(
+                a["id"], edge_key=b["edge_key"], text=a["text"],
+                origin=origin))
+    tomb_ids = {t["id"] for t in tomb}
+    for d in deferred or []:
+        if d.get("block_id") in tomb_ids:
+            out_bindings.append(dict(d))
+    return text_blocks + tomb, out_bindings, active, idx_map

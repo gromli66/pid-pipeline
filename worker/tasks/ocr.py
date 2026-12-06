@@ -207,8 +207,11 @@ def task_run_ocr(self, diagram_uid: str):
             from app.services.ocr_graph_merge import merge_ocr_result_into_graph
             graph_art = pick_graph_artifact(db, diagram_uid)
             if graph_art:
+                # `new_run=True`: результат свежий — повторный прогон
+                # сопоставляется со старым по месту (привязка v3, п. 23).
                 n_merged = merge_ocr_result_into_graph(
                     storage_path / graph_art.file_path, ocr_result_path,
+                    new_run=True,
                 )
                 if n_merged:
                     logger.info("[%s] merged %d OCR blocks into graph", diagram_uid, n_merged)

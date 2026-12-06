@@ -1,0 +1,134 @@
+# -*- coding: utf-8 -*-
+"""Две двери записи привязки пишут одинаково (п. 23 плана, Ф1-Д.2).
+
+Дверь 1 — вкладка «Привязка подписей» (`OcrBindingTab._save_binding`, живой
+путь сохранения с подставным сервером). Дверь 2 — OCR-слой «Ручной правки»
+(`GraphDataModel`, через который пишет `OcrLayerMixin`). Одно и то же
+действие оператора — привязать подпись к узлу и удалить другую подпись — на
+одном и том же листе v3 обязано дать один и тот же граф.
+
+До правки вкладка перенумеровывала блоки в `block_{i+1}` (id переставали
+совпадать с id листа) и выбрасывала удалённый блок, а OCR-слой выбрасывал
+его тоже — следующий прогон OCR вернул бы его дублем.
+"""
+import copy
+import json
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest                                              # noqa: E402
+
+pytest.importorskip("PySide6")
+
+from modules.graph.core import canvas_state, text_binding as tb  # noqa: E402
+from tests.ui.test_ocr_save_failure_is_visible import (    # noqa: E402,F401
+    FakeAPI, qapp, dialogs,
+)
+
+UID = "0d000000-1111-2222-3333-444455556666"
+
+RUN1 = [
+    {"bbox": [100, 100, 180, 114], "text": "10LAC10AP001", "confidence": 0.9},
+    {"bbox": [300, 200, 380, 214], "text": "10LAC20AA101", "confidence": 0.8},
+    {"bbox": [500, 300, 560, 314], "text": "10LAC30BB001", "confidence": 0.7},
+]
+
+
+def _sheet():
+    g = {"nodes": [{"id": "pump_1", "class_name": "nasos",
+                    "centroid": [107.0, 140.0],
+                    "bbox": [120.0, 90.0, 160.0, 125.0]}],
+         "links": [], "bindings": []}
+    tb.merge_run(g, RUN1)
+    return g
+
+
+def _ids(g):
+    return {b["text"]: b["id"] for b in g["text_blocks"]}
+
+
+@pytest.fixture
+def tab(qapp, monkeypatch):
+    from ui.tabs.ocr_binding_tab import OcrBindingTab
+
+    monkeypatch.setattr(OcrBindingTab, "_start_download", lambda self: None)
+    api = FakeAPI()
+    t = OcrBindingTab(UID, "двери", api)
+    yield t, api
+    t.cleanup()
+
+
+def _load_like_the_tab(t, graph):
+    """Состояние после боевой загрузки из графа (`_on_artifacts_ready`)."""
+    t._graph_data = copy.deepcopy(graph)
+    blocks, bindings, deferred = tb.editor_view(t._graph_data)
+    t._deferred_bindings = deferred
+    t._text_legacy = not tb.is_v3(t._graph_data)
+    ed = t.editor
+    ed._ocr_blocks = blocks
+    ed._bindings = bindings
+    ed._diameter_marks = []
+    ed._kks_bindings = []
+    ed._validation_results = []
+    t._classifications = []
+    t._saved = False
+
+
+def test_tab_and_ocr_layer_write_the_same_graph(tab, dialogs):
+    from ui.editors.graph_data import GraphDataModel
+
+    t, api = tab
+    g = _sheet()
+    ids = _ids(g)
+    a_id, c_id = ids["10LAC10AP001"], ids["10LAC30BB001"]
+
+    # Дверь 1: вкладка.
+    _load_like_the_tab(t, g)
+    ed = t.editor
+    ia = next(i for i, b in enumerate(ed._ocr_blocks) if b["id"] == a_id)
+    ic = next(i for i, b in enumerate(ed._ocr_blocks) if b["id"] == c_id)
+    ed._bindings.append({"ocr_block_idx": ia, "node_id": "pump_1",
+                         "text": "10LAC10AP001",
+                         "bbox": ed._ocr_blocks[ia]["bbox"]})
+    ed._ocr_blocks[ic]["merged_into"] = -1
+    assert t._save_binding() is True
+    door1 = api.uploads["graph"]
+
+    # Дверь 2: OCR-слой ручной правки.
+    m = GraphDataModel()
+    m.text_blocks = copy.deepcopy(g["text_blocks"])
+    m.bindings = copy.deepcopy(g["bindings"])
+    m.set_binding(tb.make_binding(a_id, node_id="pump_1",
+                                  text="10LAC10AP001"))
+    m.remove_text_block(c_id)
+
+    norm = (lambda bl: sorted(json.dumps(b, sort_keys=True) for b in bl))
+    assert norm(door1["bindings"]) == norm(m.bindings)
+    assert norm(door1["text_blocks"]) == norm(m.text_blocks)
+    assert _ids(door1) == ids                       # без перенумерации
+    assert door1["text_binding"]["version"] == 3    # формат не потерян
+    gone = next(b for b in door1["text_blocks"] if b["id"] == c_id)
+    assert gone["deleted"] == {"by": "operator"}
+    assert canvas_state.text_projection_sha(door1) == \
+        canvas_state.text_projection_sha(
+            dict(g, text_blocks=m.text_blocks, bindings=m.bindings))
+
+
+def test_tab_keeps_operator_binding_on_ocr_deleted_block(tab, dialogs):
+    """Привязка оператора на блоке, которого не нашёл новый OCR, в редактор
+    не идёт (узел не должен выглядеть привязанным к невидимой подписи), но
+    из графа сохранением вкладки не пропадает."""
+    t, api = tab
+    g = _sheet()
+    a_id = _ids(g)["10LAC10AP001"]
+    g["bindings"] = [tb.make_binding(a_id, node_id="pump_1",
+                                     text="10LAC10AP001")]
+    tb.merge_run(g, RUN1[1:])                       # блок пропал
+    _load_like_the_tab(t, g)
+    assert t.editor._bindings == []
+    assert t._save_binding() is True
+    out = api.uploads["graph"]
+    assert out["bindings"] == g["bindings"]
+    assert next(b for b in out["text_blocks"]
+                if b["id"] == a_id)["deleted"]["by"] == "ocr"

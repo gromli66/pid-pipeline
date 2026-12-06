@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.editors.mode_handlers.base_handler import ModeHandler
+from modules.graph.core import text_binding
 
 
 # ── Цвета блоков — РОВНО как в «бусине» (_ocr_pen): цвет = состояние
@@ -765,10 +766,8 @@ class OcrLayerMixin:
 
         node_id = self.find_node_at(x, y)
         if node_id:
-            binding = {
-                "block_id": block_id, "node_id": node_id,
-                "kind": "node", "text": text,
-            }
+            binding = text_binding.make_binding(
+                block_id, node_id=node_id, text=text)
             if not self._attach_binding_position(binding, blk, origin) \
                     and origin is not None:
                 blk["bbox"] = list(origin)      # fallback: цель без геометрии
@@ -780,11 +779,8 @@ class OcrLayerMixin:
 
         edge_key, _pt = self.find_nearest_edge(x, y, threshold=20.0)
         if edge_key:
-            binding = {
-                "block_id": block_id,
-                "edge_key": f"{edge_key[0]}|{edge_key[1]}",
-                "kind": "edge", "text": text,
-            }
+            binding = text_binding.make_binding(
+                block_id, edge_key=f"{edge_key[0]}|{edge_key[1]}", text=text)
             if not self._attach_binding_position(binding, blk, origin) \
                     and origin is not None:
                 blk["bbox"] = list(origin)

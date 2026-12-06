@@ -194,7 +194,7 @@ def bench(tmp_path, monkeypatch):
 
 
 def _ok_merge(calls):
-    def _merge(graph_path, ocr_path):
+    def _merge(graph_path, ocr_path, **_kw):
         calls.append("merge")
         return 1
     return _merge

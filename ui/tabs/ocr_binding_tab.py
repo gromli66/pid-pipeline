@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Slot, Qt, QThread, QTimer
 from PySide6.QtGui import QColor
 from ui.tabs.blind_overwrite import BlindOverwriteGuard
+from modules.graph.core import text_binding
 from ui.tabs.save_mode import NonInteractiveSaveMixin
 from ui.widgets.appearance_panel import AppearanceMixin
 
@@ -274,6 +275,14 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         self._graph_data = {}
         self._bindings = []
         self._saved = True
+        # Привязка v3 (п. 23): формат листа и привязки оператора на блоках,
+        # помеченных удалёнными (в редактор не идут, в граф возвращаются).
+        self._text_legacy = False
+        self._deferred_bindings: list[dict] = []
+        # Отпечаток сырого OCR, из которого вкладка сама раздала id (лист без
+        # текста в графе): с ним серверное слияние того же результата —
+        # no-op, а не повторный прогон поверх правок оператора.
+        self._raw_ocr_sha: Optional[str] = None
 
         # Classification / validation
         self._classifications = []       # list[BlockClassification]
@@ -834,32 +843,35 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
 
             # Единый граф-JSON: если граф несёт text_blocks/bindings (сделано в
             # ручной правке или ранее здесь) — берём их как источник правды.
+            # Привязка v3 (п. 23): блоки несут устойчивые `id` графа, и
+            # сохранение возвращает их как есть — ни перенумерации, ни
+            # «привязка уехала на соседнюю подпись» после повторного OCR.
             _gtb = self._graph_data.get("text_blocks") or []
+            self._deferred_bindings = []
             if _gtb:
-                _id_to_idx = {}
-                self._ocr_blocks = []
-                for _i, _tb in enumerate(_gtb):
-                    _id_to_idx[_tb.get("id")] = _i
-                    self._ocr_blocks.append({
-                        "bbox": _tb.get("bbox"),
-                        "text": _tb.get("text", ""),
-                        "confidence": _tb.get("confidence", 0),
-                        "source": _tb.get("source", "graph"),
-                    })
-                self._bindings = []
-                for _gb in (self._graph_data.get("bindings") or []):
-                    _idx = _id_to_idx.get(_gb.get("block_id"))
-                    if _idx is None:
-                        continue
-                    _nb = {"ocr_block_idx": _idx, "text": _gb.get("text", ""),
-                           "bbox": self._ocr_blocks[_idx]["bbox"]}
-                    if _gb.get("node_id"):
-                        _nb["node_id"] = _gb["node_id"]
-                    elif _gb.get("edge_key"):
-                        _nb["edge_key"] = _gb["edge_key"]
-                    self._bindings.append(_nb)
-                logger.info("Загружено из графа (единый источник): %d блоков / %d привязок",
-                            len(self._ocr_blocks), len(self._bindings))
+                (self._ocr_blocks, self._bindings,
+                 self._deferred_bindings) = text_binding.editor_view(
+                    self._graph_data)
+                self._text_legacy = not text_binding.is_v3(self._graph_data)
+                logger.info("Загружено из графа (единый источник): %d блоков / "
+                            "%d привязок (+%d на удалённых блоках), формат %s",
+                            len(self._ocr_blocks), len(self._bindings),
+                            len(self._deferred_bindings),
+                            text_binding.format_of(self._graph_data))
+            elif self._bindings:
+                # Граф без текста, привязки — из старого ocr_binding.json:
+                # индексы привязок позиционные, лист остаётся старого формата.
+                self._text_legacy = True
+            else:
+                # Граф без текста, сырой OCR: блоки получают id первого
+                # прогона по месту на листе — тем же правилом, что у сервера.
+                self._text_legacy = False
+                _boxed = [b for b in self._ocr_blocks
+                          if b.get("bbox") and len(b["bbox"]) == 4]
+                for _blk, _bid in zip(_boxed,
+                                      text_binding.assign_ocr_ids(_boxed, 1)):
+                    _blk["id"] = _bid
+                self._raw_ocr_sha = text_binding.ocr_fingerprint(_boxed)
 
             # COCO
             coco_data = {}
@@ -1577,33 +1589,22 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self._bindings = self.editor.get_bindings()
             ocr_blocks = self.editor._ocr_blocks
 
-            # === 1. Подготовить активные блоки и idx_map ===
-            active_blocks = []
-            idx_map = {}
-            for i, block in enumerate(ocr_blocks):
-                if block.get("merged_into") is not None:
-                    continue
-                # П3: пустые боксы (без текста) не сохраняем
-                if not (block.get("text") or "").strip():
-                    continue
-                idx_map[i] = len(active_blocks)
-                active_blocks.append({
-                    "bbox": block.get("bbox"),
-                    "text": block.get("text", ""),
-                    "confidence": block.get("confidence", 0),
-                    "source": block.get("source", "unknown"),
-                    "origin": block.get("origin", "unknown"),
-                })
-
-            # === 2. Сохранить привязки с пересчитанными индексами ===
+            # === 1-2. Блоки и привязки: один перевод на обе двери ===
+            # Привязка v3 (п. 23): id блоков не перенумеровываются, удалённый
+            # блок прогона OCR остаётся надгробием, у привязки есть `origin`.
+            # П3: пустые боксы (без текста) не сохраняем — как и раньше.
+            (graph_text_blocks, graph_bindings, active_blocks,
+             idx_map) = text_binding.graph_text_layer(
+                ocr_blocks, self._bindings,
+                deferred=self._deferred_bindings, legacy=self._text_legacy)
             clean_bindings = []
             for b in self._bindings:
                 old_idx = b.get("ocr_block_idx")
                 if old_idx is None or old_idx not in idx_map:
                     continue
                 cb = dict(b)
-                cb["ocr_block_idx"] = idx_map[old_idx]
                 new_idx = idx_map[old_idx]
+                cb["ocr_block_idx"] = new_idx
                 cb["text"] = active_blocks[new_idx]["text"]
                 cb["bbox"] = active_blocks[new_idx]["bbox"]
                 clean_bindings.append(cb)
@@ -1645,27 +1646,12 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             # === Единый граф-JSON: text_blocks + bindings (общий источник) ===
             # Ручная правка читает эти ключи → её «ОКР привязка» увидит то,
             # что сделано здесь, в «бусине».
-            self._graph_data["text_blocks"] = [
-                {
-                    "id": f"block_{i + 1}",
-                    "bbox": b.get("bbox"),
-                    "text": b.get("text", ""),
-                    "confidence": b.get("confidence", 0),
-                    "source": b.get("source", "unknown"),
-                    "merged_into": None,
-                }
-                for i, b in enumerate(active_blocks)
-            ]
-            _g_bindings = []
-            for cb in clean_bindings:
-                _bid = f"block_{cb.get('ocr_block_idx', -1) + 1}"
-                if cb.get("node_id"):
-                    _g_bindings.append({"block_id": _bid, "node_id": cb["node_id"],
-                                        "kind": "node", "text": cb.get("text", "")})
-                elif cb.get("edge_key"):
-                    _g_bindings.append({"block_id": _bid, "edge_key": cb["edge_key"],
-                                        "kind": "edge", "text": cb.get("text", "")})
-            self._graph_data["bindings"] = _g_bindings
+            self._graph_data["text_blocks"] = graph_text_blocks
+            self._graph_data["bindings"] = graph_bindings
+            if not self._text_legacy and not text_binding.is_v3(self._graph_data):
+                self._graph_data[text_binding.HEADER_KEY] = {
+                    "version": text_binding.FORMAT_VERSION, "ocr_run": 1,
+                    "ocr_sha": self._raw_ocr_sha}
 
             # === 5. Сохранить обновлённый граф ===
             if self._graph_data.get("links") or kks_count or active_blocks:

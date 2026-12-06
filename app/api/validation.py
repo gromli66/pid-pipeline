@@ -898,8 +898,11 @@ async def complete_simple_graph_validation(
                 str(_storage.base_path / gv_art.file_path),
                 str(_storage.base_path / ocr_art.file_path),
             )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001 — страховка, не основной путь
+        # Основное слияние — в конце OCR-таска; провал страховки не должен
+        # ронять подтверждение схемы, но и молчать ему нельзя.
+        logger.warning("[%s] safety-net слияния OCR -> граф не прошло: %s",
+                       uid, exc, exc_info=True)
 
     # Статус → VALIDATED_GRAPH. Контуры идут СЛЕДУЮЩИМ шагом; авто-пропуск
     # OCR (если отключён) происходит ПОСЛЕ контуров — в complete_contour_validation.

@@ -12,6 +12,7 @@ Endpoints:
 
 import asyncio
 import json
+import logging
 import os
 from uuid import UUID
 
@@ -24,8 +25,48 @@ from app.api.build_gate import require_graph_ready
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.storage import StorageService
+from modules.graph.core import text_binding
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+async def _rerun_blocked_reason(uid: UUID, db: AsyncSession) -> str | None:
+    """Почему повторный OCR на листе запрещён (привязка v3, п. 23), или None.
+
+    Граф — тот же, куда воркер будет сливать текст (`pick_graph_artifact`):
+    правленый оператором вперёд сырого. Запрет — только у листа старого
+    формата (позиционные `block_N`) с правками оператора: новый прогон
+    переставил бы блоки, и привязки уехали бы на чужие подписи.
+    """
+    art = None
+    for kind in (ArtifactType.GRAPH_VALIDATED, ArtifactType.GRAPH_JSON):
+        res = await db.execute(
+            select(Artifact).where(
+                Artifact.diagram_uid == uid,
+                Artifact.artifact_type == kind,
+            )
+        )
+        art = res.scalar_one_or_none()
+        if art is not None:
+            break
+    if art is None:
+        return None
+    path = StorageService().base_path / art.file_path
+    if not path.exists():
+        return None
+    try:
+        graph = json.loads(await asyncio.to_thread(path.read_text, "utf-8"))
+    except (OSError, ValueError) as exc:
+        # Нечитаемый граф воркер всё равно не перепишет (слияние пропустит
+        # его с предупреждением) — запрет тут ничего не защищает.
+        logger.warning("[%s] формат привязки не определён: граф %s не "
+                       "прочитан: %s", uid, path, exc)
+        return None
+    if not isinstance(graph, dict):
+        return None
+    return text_binding.legacy_rerun_blocked(graph)
 
 # Статусы, при которых у привязки подписей есть что сохранять: граф уже
 # проверен, `graph_validated.json` существует. Набор — весь «хвост» конвейера
@@ -113,6 +154,12 @@ async def start_ocr(
             ),
         )
 
+    # Привязка v3 (п. 23): на листе старого формата с правками оператора
+    # повторный прогон запрещён. ДО сноса OCR_RESULT — отказ ничего не ломает.
+    blocked = await _rerun_blocked_reason(uid, db)
+    if blocked:
+        raise HTTPException(status_code=409, detail=blocked)
+
     # Удалить существующий OCR результат (retry case),
     # чтобы worker не пропустил из-за idempotency check
     old_result = await db.execute(
@@ -184,6 +231,9 @@ async def get_ocr_status(
         "status": diagram.status.value,
         "has_ocr_result": has_result,
         "has_binding": has_binding,
+        # Причина запрета повторного OCR (None — можно). Клиент гасит по ней
+        # кнопку распознавания с пояснением; `POST /start` — страховка.
+        "rerun_blocked": await _rerun_blocked_reason(uid, db),
         "error_message": diagram.error_message,
         "error_stage": diagram.error_stage,
     }
