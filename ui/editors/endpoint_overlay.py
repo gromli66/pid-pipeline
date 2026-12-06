@@ -290,13 +290,24 @@ class EndpointOverlay:
     def refresh(self, mask_qimage, rect=None, extra_strokes=None):
         if mask_qimage is None:
             return
+        zone = self.compute_zone(mask_qimage, rect, extra_strokes)
+        if zone is None:
+            return
+        self.apply_zone(*zone)
+
+    def compute_zone(self, mask_qimage, rect=None, extra_strokes=None):
+        """Расчёт маркеров зоны без сцены: ((ix1, iy1, ix2, iy2), {(gx, gy)}) или None.
+
+        Без `extra_strokes` трогает только `QImage` и numpy — годится для
+        потока загрузчика (пункт 48): первый полный проход листа уходит туда.
+        """
         if rect is None:
             ix1, iy1, ix2, iy2 = 0, 0, self.w, self.h
         else:
             ix1 = max(0, int(rect[0])); iy1 = max(0, int(rect[1]))
             ix2 = min(self.w, int(rect[2])); iy2 = min(self.h, int(rect[3]))
         if ix2 <= ix1 or iy2 <= iy1:
-            return
+            return None
         m = ENDPOINT_MARGIN_PX
         cx1 = max(0, ix1 - m); cy1 = max(0, iy1 - m)
         cx2 = min(self.w, ix2 + m); cy2 = min(self.h, iy2 + m)
@@ -316,6 +327,11 @@ class EndpointOverlay:
             if self._filtered(gx, gy):
                 continue
             new_in_zone.add((gx, gy))
+        return (ix1, iy1, ix2, iy2), new_in_zone
+
+    def apply_zone(self, bounds, new_in_zone):
+        """Привести маркеры зоны к рассчитанному набору — только GUI-поток."""
+        ix1, iy1, ix2, iy2 = bounds
         for key in [k for k in self.items if ix1 <= k[0] < ix2 and iy1 <= k[1] < iy2]:
             if key not in new_in_zone:
                 self._remove_marker(key)

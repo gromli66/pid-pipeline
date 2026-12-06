@@ -25,6 +25,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import Qt, QRectF
 
+from ui.editors.mask_prep import (
+    qimage_to_bgra, bgra_to_qimage, mask_to_rgba,
+    gray_f32, darken_gray8, gray8_to_qimage, gray8_to_bgra,
+    read_coco, render_bbox_frames,
+)
+
 # Значение по умолчанию. Держится в связке с растеризацией конвейера
 # (configs/projects/*/thermohydraulics.yaml → junction.square_size, дефолты 15
 # в трёх местах): «фикс 15» здесь верен, пока конфиг 15.
@@ -38,42 +44,16 @@ _CLASS_BGRA = {
 }
 
 
-def _qimage_to_numpy(qimg: QImage) -> np.ndarray:
-    """QImage (любой формат) → numpy array (H, W, 4) BGRA."""
-    qimg = qimg.convertToFormat(QImage.Format.Format_ARGB32)
-    w, h = qimg.width(), qimg.height()
-    ptr = qimg.bits()
-    arr = np.frombuffer(ptr, dtype=np.uint8).reshape((h, w, 4)).copy()
-    return arr  # BGRA
-
-
-def _numpy_to_qimage(arr: np.ndarray) -> QImage:
-    """numpy array (H, W, 4) BGRA → QImage ARGB32."""
-    h, w = arr.shape[:2]
-    return QImage(arr.data, w, h, w * 4, QImage.Format.Format_ARGB32).copy()
+_qimage_to_numpy = qimage_to_bgra
+_numpy_to_qimage = bgra_to_qimage
 
 
 def _make_mask_rgba_fast(mask_qimage: QImage, color: QColor) -> QImage:
     """
     Бинарная маска → RGBA: чёрный→прозрачный, белый→color.
-    Numpy vectorized: <0.1 сек на 7000×4000 (vs 35 сек в прототипе).
+    Порог `mean>=128` считается как `B+G+R>=384` в uint16 (побайтно, п. 48).
     """
-    arr = _qimage_to_numpy(mask_qimage)  # (H, W, 4) BGRA
-
-    # Средняя яркость по BGR каналам
-    brightness = arr[:, :, :3].mean(axis=2)
-
-    # Результат: прозрачный фон
-    result = np.zeros_like(arr)
-
-    # Белые пиксели → color
-    mask = brightness >= 128
-    result[mask, 0] = color.blue()
-    result[mask, 1] = color.green()
-    result[mask, 2] = color.red()
-    result[mask, 3] = 255
-
-    return _numpy_to_qimage(result)
+    return mask_to_rgba(mask_qimage, color.blue(), color.green(), color.red())
 
 
 def _save_binary_mask_fast(mask_qimage: QImage, path: str):
@@ -100,29 +80,84 @@ def _save_binary_mask_fast(mask_qimage: QImage, path: str):
 
 def _make_grayscale_darkened(original: QImage, brightness: float = 0.4) -> QImage:
     """
-    Original → grayscale 8-bit → затемнение.
-    28 MB вместо 112 MB на 7000×4000.
+    Original → grayscale → затемнение, ARGB32 (g, g, g, 255).
+
+    Редактор сам этим больше не пользуется (подложка — `Format_Grayscale8`
+    из кэша серого, п. 48); функция оставлена для `tools/` и тестов.
     """
-    arr = _qimage_to_numpy(original)  # (H, W, 4) BGRA
+    return bgra_to_qimage(gray8_to_bgra(darken_gray8(gray_f32(original), brightness)))
 
-    # Grayscale: weighted average
-    gray = (
-        0.114 * arr[:, :, 0].astype(np.float32) +  # B
-        0.587 * arr[:, :, 1].astype(np.float32) +  # G
-        0.299 * arr[:, :, 2].astype(np.float32)     # R
-    )
 
-    # Затемнение
-    gray = (gray * brightness).clip(0, 255).astype(np.uint8)
+def _blob_boxes(mask_rgba: QImage) -> list[tuple]:
+    """Рамки пятен маски (alpha > 128) — то же, что `_detect_blobs`."""
+    arr = qimage_to_bgra(mask_rgba)
+    binary = (arr[:, :, 3] > 128).astype(np.uint8)
+    del arr
+    return SquareMaskEditor._find_connected_components(binary)
 
-    # → BGRA
-    result = np.zeros((arr.shape[0], arr.shape[1], 4), dtype=np.uint8)
-    result[:, :, 0] = gray
-    result[:, :, 1] = gray
-    result[:, :, 2] = gray
-    result[:, :, 3] = 255
 
-    return _numpy_to_qimage(result)
+def prepare_junction_load(
+    original_path: str,
+    mask1_path: str,
+    mask2_path: str = "",
+    skeleton_path: str = "",
+    coco_path: str = "",
+    brightness: float = 0.4,
+    skeleton_color: QColor | None = None,
+) -> dict | None:
+    """Вся тяжёлая подготовка вкладки «Перекрёстки» — без виджетов и `QPixmap`.
+
+    Можно звать из потока загрузчика (п. 48): только `QImage`, `QPainter` по
+    `QImage` и numpy; картинки — со своими буферами (`.copy()`).
+    None — оригинал или маска перекрёстков не читаются (прежнее False).
+    """
+    original = QImage(original_path)
+    if original.isNull():
+        return None
+    w, h = original.width(), original.height()
+    skeleton_color = QColor(0, 255, 0) if skeleton_color is None else QColor(skeleton_color)
+    data: dict = {"original_image": original, "img_width": w, "img_height": h,
+                  "skeleton_color": skeleton_color}
+
+    if coco_path and Path(coco_path).exists():
+        coco = read_coco(coco_path)
+        data["coco_annotations"] = coco.get("annotations", []) if coco else []
+    else:
+        data["coco_annotations"] = []
+
+    if skeleton_path and Path(skeleton_path).exists():
+        data["skel_raw"] = QImage(skeleton_path)
+        data["skeleton_image"] = _make_mask_rgba_fast(data["skel_raw"], skeleton_color)
+    else:
+        data["skel_raw"] = None
+        data["skeleton_image"] = None
+
+    mask1_raw = QImage(mask1_path)
+    if mask1_raw.isNull():
+        return None
+    data["mask1_image"] = _make_mask_rgba_fast(mask1_raw, QColor(255, 255, 255))
+    del mask1_raw
+
+    if mask2_path and Path(mask2_path).exists():
+        mask2_raw = QImage(mask2_path)
+        data["mask2_image"] = _make_mask_rgba_fast(mask2_raw, QColor(255, 0, 0))
+        del mask2_raw
+    else:
+        mask2 = QImage(w, h, QImage.Format.Format_ARGB32)
+        mask2.fill(QColor(0, 0, 0, 0))
+        data["mask2_image"] = mask2
+
+    gray = gray_f32(original)
+    data["gray"] = gray
+    data["bg_brightness"] = brightness
+    data["bg_image"] = gray8_to_qimage(darken_gray8(gray, brightness))
+
+    if data["coco_annotations"]:
+        data["bbox_frames"] = render_bbox_frames(w, h, data["coco_annotations"])
+
+    data["blob_boxes"] = [(cls, _blob_boxes(data[key]))
+                          for cls, key in ((1, "mask1_image"), (2, "mask2_image"))]
+    return data
 
 
 def _scanline_components(binary: np.ndarray, min_size: int = 3) -> list[tuple]:
@@ -184,6 +219,10 @@ class SquareMaskEditor(QGraphicsView):
         self.skeleton_image: QImage | None = None
         self.mask1_image: QImage | None = None
         self.mask2_image: QImage | None = None
+        # Кэш серого float32 и текущая затемнённость подложки (п. 48)
+        self._gray: np.ndarray | None = None
+        self._bg_brightness: float | None = None
+        self._prepared: dict | None = None
         self.img_width = 0
         self.img_height = 0
 
@@ -277,44 +316,31 @@ class SquareMaskEditor(QGraphicsView):
             skeleton_path: skeleton.png (зелёный, опционально)
             coco_path: coco_validated.json (рамки узлов, опционально)
         """
-        self.original_image = QImage(original_path)
-        if self.original_image.isNull():
+        return self.load_prepared(prepare_junction_load(
+            original_path, mask1_path, mask2_path, skeleton_path, coco_path,
+            skeleton_color=self._skeleton_color))
+
+    def load_prepared(self, data: dict | None) -> bool:
+        """Собрать сцену из `prepare_junction_load` — только GUI-поток (п. 48)."""
+        if data is None:
             return False
-
-        self.img_width = self.original_image.width()
-        self.img_height = self.original_image.height()
-
-        # COCO annotations (рамки узлов оборудования)
-        if coco_path and Path(coco_path).exists():
-            self._load_coco(coco_path)
-        else:
-            self.coco_annotations = []
-
-        # Skeleton — GREEN (optional)
-        if skeleton_path and Path(skeleton_path).exists():
-            self._skel_raw = QImage(skeleton_path)
+        self.original_image = data["original_image"]
+        self.img_width = data["img_width"]
+        self.img_height = data["img_height"]
+        self.coco_annotations = data["coco_annotations"]
+        self._skel_raw = data["skel_raw"]
+        self.skeleton_image = data["skeleton_image"]
+        if self._skel_raw is not None and data["skeleton_color"] != self._skeleton_color:
+            # цвет скелета сменили, пока лист готовился в потоке
             self.skeleton_image = _make_mask_rgba_fast(self._skel_raw, self._skeleton_color)
-        else:
-            self._skel_raw = None
-            self.skeleton_image = None
-
-        # Mask1 — WHITE (junction)
-        mask1_raw = QImage(mask1_path)
-        if mask1_raw.isNull():
-            return False
-        self.mask1_image = _make_mask_rgba_fast(mask1_raw, QColor(255, 255, 255))
-
-        # Mask2 — RED (bridge)
-        if mask2_path and Path(mask2_path).exists():
-            mask2_raw = QImage(mask2_path)
-            self.mask2_image = _make_mask_rgba_fast(mask2_raw, QColor(255, 0, 0))
-        else:
-            self.mask2_image = QImage(
-                self.img_width, self.img_height, QImage.Format.Format_ARGB32
-            )
-            self.mask2_image.fill(QColor(0, 0, 0, 0))
-
-        self._setup_scene()
+        self.mask1_image = data["mask1_image"]
+        self.mask2_image = data["mask2_image"]
+        self._gray = data["gray"]
+        self._prepared = data
+        try:
+            self._setup_scene()
+        finally:
+            self._prepared = None
         return True
 
     def _load_coco(self, path: str) -> bool:
@@ -329,47 +355,7 @@ class SquareMaskEditor(QGraphicsView):
 
     def _render_bbox_frames(self) -> QImage:
         """Отрисовать рамки узлов из COCO (bbox/полигоны) красным контуром."""
-        frames = QImage(
-            self.img_width, self.img_height, QImage.Format.Format_ARGB32
-        )
-        frames.fill(QColor(0, 0, 0, 0))
-
-        if not self.coco_annotations:
-            return frames
-
-        painter = QPainter(frames)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-
-        pen = QPen(QColor(255, 0, 0, 255))
-        pen.setWidth(2)
-        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        for ann in self.coco_annotations:
-            drawn = False
-
-            # Сегментация-полигон (приоритет).
-            # Рисуем только список полигонов [[x,y,...]]; RLE-словарь и прочее -> bbox.
-            seg = ann.get("segmentation")
-            if isinstance(seg, list):
-                for poly_coords in seg:
-                    if isinstance(poly_coords, (list, tuple)) and len(poly_coords) >= 6:
-                        path = QPainterPath()
-                        path.moveTo(poly_coords[0], poly_coords[1])
-                        for i in range(2, len(poly_coords) - 1, 2):
-                            path.lineTo(poly_coords[i], poly_coords[i + 1])
-                        path.closeSubpath()
-                        painter.drawPath(path)
-                        drawn = True
-
-            # Fallback на bbox
-            if not drawn and "bbox" in ann and ann["bbox"]:
-                x, y, w, h = ann["bbox"]
-                painter.drawRect(round(x), round(y), round(w), round(h))
-
-        painter.end()
-        return frames
+        return render_bbox_frames(self.img_width, self.img_height, self.coco_annotations)
 
     def _setup_scene(self):
         self.scene.clear()
@@ -377,15 +363,22 @@ class SquareMaskEditor(QGraphicsView):
         self.squares_red.clear()
         self.undo_stack.clear()
 
-        # Z=0: Grayscale darkened background
-        darkened = _make_grayscale_darkened(self.original_image, brightness=0.4)
-        self.bg_item = QGraphicsPixmapItem(QPixmap.fromImage(darkened))
+        prep = self._prepared or {}
+
+        # Z=0: Grayscale darkened background (Format_Grayscale8 — те же пиксели, п. 48)
+        if "bg_image" in prep:
+            bg = prep["bg_image"]
+            self._bg_brightness = prep["bg_brightness"]
+        else:
+            bg = self._gray8_image(0.4)
+        self.bg_item = QGraphicsPixmapItem(QPixmap.fromImage(bg))
         self.bg_item.setZValue(0)
         self.scene.addItem(self.bg_item)
 
         # Z=0.5: рамки узлов из COCO (красные контуры)
         if self.coco_annotations:
-            bbox_img = self._render_bbox_frames()
+            bbox_img = (prep["bbox_frames"] if "bbox_frames" in prep
+                        else self._render_bbox_frames())
             self.bbox_frames_item = QGraphicsPixmapItem(QPixmap.fromImage(bbox_img))
             self.bbox_frames_item.setZValue(0.5)
             self.scene.addItem(self.bbox_frames_item)
@@ -416,8 +409,8 @@ class SquareMaskEditor(QGraphicsView):
         self.setSceneRect(QRectF(0, 0, self.img_width, self.img_height))
         self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
-        # Найти пятна (blobs) на масках
-        self._detect_blobs()
+        # Найти пятна (blobs) на масках — посчитанные в потоке, если есть
+        self._detect_blobs(prep.get("blob_boxes"))
 
     # ==================== EDITING ====================
 
@@ -429,13 +422,21 @@ class SquareMaskEditor(QGraphicsView):
         if self.mask2_item:
             self.mask2_item.setPixmap(QPixmap.fromImage(self.mask2_image))
 
+    def _gray8_image(self, brightness: float) -> QImage:
+        """Затемнённая подложка `Format_Grayscale8` из кэша серого (считается раз)."""
+        if self._gray is None:
+            self._gray = gray_f32(self.original_image)
+        self._bg_brightness = brightness
+        return gray8_to_qimage(darken_gray8(self._gray, brightness))
+
     def set_background_darkness(self, darkness: float):
         """Затемнение фоновой подложки. darkness 0..1 (0 — оригинал, 1 — чёрный)."""
         if self.original_image is None or self.bg_item is None:
             return
         brightness = max(0.05, min(1.0, 1.0 - float(darkness)))
-        darkened = _make_grayscale_darkened(self.original_image, brightness=brightness)
-        self.bg_item.setPixmap(QPixmap.fromImage(darkened))
+        if brightness == self._bg_brightness:
+            return  # та же затемнённость — подложка уже такая (п. 48)
+        self.bg_item.setPixmap(QPixmap.fromImage(self._gray8_image(brightness)))
 
     def set_skeleton_color(self, color: QColor):
         """Цвет отображения скелета труб."""
@@ -777,18 +778,18 @@ class SquareMaskEditor(QGraphicsView):
 
     # ==================== BLOB DETECTION ====================
 
-    def _detect_blobs(self):
-        """Найти связные компоненты (пятна) на масках, создать bbox'ы."""
-        self._blobs.clear()
-        for cls, mask in [(1, self.mask1_image), (2, self.mask2_image)]:
-            if mask is None:
-                continue
-            arr = _qimage_to_numpy(mask)  # BGRA
-            alpha = arr[:, :, 3]
-            binary = (alpha > 128).astype(np.uint8)
+    def _detect_blobs(self, boxes_by_cls=None):
+        """Найти связные компоненты (пятна) на масках, создать bbox'ы.
 
-            # Найти connected components
-            blobs = self._find_connected_components(binary)
+        `boxes_by_cls` — [(cls, рамки)], посчитанные `prepare_junction_load`
+        в потоке загрузчика по тем же маскам (п. 48); без них — счёт здесь.
+        """
+        self._blobs.clear()
+        if boxes_by_cls is None:
+            boxes_by_cls = [(cls, _blob_boxes(mask))
+                            for cls, mask in [(1, self.mask1_image), (2, self.mask2_image)]
+                            if mask is not None]
+        for cls, blobs in boxes_by_cls:
             for x1, y1, x2, y2 in blobs:
                 # Минимальный размер
                 if (x2 - x1) < 3 or (y2 - y1) < 3:

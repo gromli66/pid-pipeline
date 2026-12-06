@@ -20,6 +20,7 @@ from ui.services.thread_lifetime import hand_over
 from ui.services.artifact_downloader import (
     ArtifactDownloader, Job, artifact, one,
 )
+from ui.editors.mask_prep import PREPARED_KEY
 from ui.tabs.blind_overwrite import BlindOverwriteGuard
 from ui.tabs.save_mode import NonInteractiveSaveMixin
 from ui.widgets.appearance_panel import AppearanceMixin
@@ -66,6 +67,25 @@ _ARTIFACTS = (
         swallow=(APIError,), failure_key="points_download_failed"),
 )
 
+
+
+def _editor_paths(artifacts: dict) -> dict:
+    """Аргументы `load_images`/`prepare_junction_load` из словаря артефактов."""
+    return dict(
+        original_path=str(artifacts["original_image"]),
+        mask1_path=str(artifacts["junction_mask"]),
+        mask2_path=str(artifacts.get("bridge_mask", "")),
+        skeleton_path=str(artifacts.get("skeleton", "")),
+        coco_path=str(artifacts.get("coco_validated", "")),
+    )
+
+
+def _make_prepare(brightness: float):
+    """Подготовка листа для потока загрузчика (п. 48): только QImage/numpy."""
+    def prepare(artifacts: dict):
+        from ui.editors.square_mask_editor import prepare_junction_load
+        return prepare_junction_load(**_editor_paths(artifacts), brightness=brightness)
+    return prepare
 
 class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                   AppearanceMixin, QWidget):
@@ -275,7 +295,8 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
     def _download_artifacts(self):
         self._download_thread = QThread()
         self._downloader = ArtifactDownloader(
-            self.api_client, self.uid, self.temp_dir, _ARTIFACTS
+            self.api_client, self.uid, self.temp_dir, _ARTIFACTS,
+            prepare=_make_prepare(self._saved_bg_brightness()),
         )
         self._downloader.moveToThread(self._download_thread)
         self._download_thread.started.connect(self._downloader.run)
@@ -365,13 +386,11 @@ class JunctionTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             # Ctrl+S в редакторе раньше звал save_masks() без путей — PNG падали
             # в CWD процесса и на сервер не уходили. Теперь шорткат идёт сюда.
             self._editor.save_requested_callback = self._save_masks
-            self._editor.load_images(
-                original_path=str(artifacts["original_image"]),
-                mask1_path=str(artifacts["junction_mask"]),
-                mask2_path=str(artifacts.get("bridge_mask", "")),
-                skeleton_path=str(artifacts.get("skeleton", "")),
-                coco_path=str(artifacts.get("coco_validated", "")),
-            )
+            # Тяжёлое посчитано в потоке загрузчика (п. 48); нет — считаем здесь.
+            if PREPARED_KEY in artifacts:
+                self._editor.load_prepared(artifacts[PREPARED_KEY])
+            else:
+                self._editor.load_images(**_editor_paths(artifacts))
             self._load_points(artifacts.get("points"))
             # Вставляем перед status_label (последний виджет)
             self._editor_layout.insertWidget(

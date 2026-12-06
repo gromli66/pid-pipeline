@@ -20,6 +20,7 @@ from ui.services.thread_lifetime import hand_over
 from ui.services.artifact_downloader import (
     ArtifactDownloader, Job, artifact, one,
 )
+from ui.editors.mask_prep import PREPARED_KEY
 from ui.tabs.blind_overwrite import BlindOverwriteGuard
 from ui.tabs.save_mode import NonInteractiveSaveMixin
 from ui.widgets.appearance_panel import AppearanceMixin
@@ -60,6 +61,27 @@ _ARTIFACTS = (
         silent_ok="маска сегментации обратно на сервер не уходит: по ней "
                   "считается стартовая ширина кисти, и только"),
 )
+
+
+
+def _editor_paths(artifacts: dict) -> dict:
+    """Аргументы `load_images`/`prepare_pipe_load` из словаря артефактов."""
+    # pipe_mask_validated (если ранее сохранена) → fallback skeleton_mask
+    mask_path = artifacts.get("pipe_mask_validated") or artifacts.get("skeleton_mask")
+    return dict(
+        original_path=str(artifacts["original_image"]),
+        mask_path=str(mask_path),
+        coco_path=str(artifacts.get("coco_validated", "")),
+        pipe_mask_path=str(artifacts.get("pipe_mask", "")),
+    )
+
+
+def _make_prepare(brightness: float):
+    """Подготовка листа для потока загрузчика (п. 48): только QImage/numpy."""
+    def prepare(artifacts: dict):
+        from ui.editors.polyline_mask_editor import prepare_pipe_load
+        return prepare_pipe_load(**_editor_paths(artifacts), brightness=brightness)
+    return prepare
 
 
 class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
@@ -279,7 +301,8 @@ class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
     def _download_artifacts(self):
         self._download_thread = QThread()
         self._downloader = ArtifactDownloader(
-            self.api_client, self.uid, self.temp_dir, _ARTIFACTS
+            self.api_client, self.uid, self.temp_dir, _ARTIFACTS,
+            prepare=_make_prepare(self._saved_bg_brightness()),
         )
         self._downloader.moveToThread(self._download_thread)
         self._download_thread.started.connect(self._downloader.run)
@@ -343,15 +366,11 @@ class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             # Хоткей жмёт саму кнопку: у этой вкладки она одна и всегда живая.
             self._editor.save_requested_callback = self.btn_save.click
 
-            # pipe_mask_validated (если ранее сохранена) → fallback skeleton_mask
-            mask_path = artifacts.get("pipe_mask_validated") or artifacts.get("skeleton_mask")
-
-            self._editor.load_images(
-                original_path=str(artifacts["original_image"]),
-                mask_path=str(mask_path),
-                coco_path=str(artifacts.get("coco_validated", "")),
-                pipe_mask_path=str(artifacts.get("pipe_mask", "")),
-            )
+            # Тяжёлое посчитано в потоке загрузчика (п. 48); нет — считаем здесь.
+            if PREPARED_KEY in artifacts:
+                self._editor.load_prepared(artifacts[PREPARED_KEY])
+            else:
+                self._editor.load_images(**_editor_paths(artifacts))
             self._editor_layout.insertWidget(
                 self._editor_layout.count() - 1, self._editor
             )

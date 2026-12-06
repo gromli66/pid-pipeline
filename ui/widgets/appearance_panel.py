@@ -15,9 +15,12 @@ from PySide6.QtWidgets import (
     QColorDialog, QCheckBox,
 )
 from PySide6.QtGui import QColor
-from PySide6.QtCore import Qt, QPropertyAnimation, QRect, QEasingCurve
+from PySide6.QtCore import Qt, QPropertyAnimation, QRect, QEasingCurve, QTimer
 
 from ui.services.ui_settings import UISettings
+
+#: пауза ползунка «Затемнение фона» до пересчёта подложки (пункт 48)
+BG_DARKNESS_DEBOUNCE_MS = 80
 
 PANEL_WIDTH = 280
 
@@ -259,11 +262,26 @@ class AppearanceMixin:
         s = UISettings.instance()
         cur = int(round(s.get_appearance(self.uid, "bg_darkness", 60.0)))
 
-        def on_change(v: int):
-            s.set_appearance(self.uid, "bg_darkness", float(v))
+        # Debounce (пункт 48): каждый тик ползунка перегонял подложку листа
+        # (0.15–0.6 с на 26 Мп) — при протяжке они копились очередью. Значение
+        # сохраняется сразу, к редактору уходит последнее — после паузы.
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(BG_DARKNESS_DEBOUNCE_MS)
+        pending = {"v": cur}
+
+        def apply_pending():
             ed = self._appearance_editor()
             if ed is not None and hasattr(ed, "set_background_darkness"):
-                ed.set_background_darkness(v / 100.0)
+                ed.set_background_darkness(pending["v"] / 100.0)
+
+        timer.timeout.connect(apply_pending)
+        self._bg_darkness_timer = timer
+
+        def on_change(v: int):
+            s.set_appearance(self.uid, "bg_darkness", float(v))
+            pending["v"] = v
+            timer.start()
 
         panel.add_slider("Затемнение фона", 0, 95, cur, on_change)
 
@@ -345,6 +363,16 @@ class AppearanceMixin:
         """Применить сохранённый % , только если пользователь его задавал."""
         if UISettings.instance().has_appearance(self.uid, key):
             apply_fn(self._saved_pct(key, default_pct))
+
+    def _saved_bg_brightness(self) -> float:
+        """Яркость подложки, которую выставит `apply_saved_appearance`.
+
+        Та же формула, что в `set_background_darkness` редакторов масок: по ней
+        поток загрузчика сразу готовит подложку нужной затемнённости, и при
+        открытии лист не пересчитывается второй раз (пункт 48).
+        """
+        d = UISettings.instance().get_appearance(self.uid, "bg_darkness", 60.0)
+        return max(0.05, min(1.0, 1.0 - float(float(d) / 100.0)))
 
     def apply_saved_appearance(self):
         """Применить сохранённые настройки оформления к редактору при загрузке."""

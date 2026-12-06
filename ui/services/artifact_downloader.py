@@ -136,8 +136,13 @@ class ArtifactDownloader(QObject):
     progress = Signal(str)
 
     def __init__(self, api_client, uid: str, temp_dir: Path,
-                 jobs: Sequence[Job]):
+                 jobs: Sequence[Job], prepare=None):
         super().__init__()
+        #: Подготовка скачанного в ЭТОМ (рабочем) потоке, до `finished`
+        #: (пункт 48): `prepare(artifacts)` → объект под ключом `prepared_key`.
+        #: Только `QImage`/numpy — ни `QPixmap`, ни виджетов. Сбой подготовки
+        #: не валит загрузку: вкладка посчитает то же сама, в GUI-потоке.
+        self.prepare = prepare
         self.api_client = api_client
         self.uid = uid
         self.temp_dir = Path(temp_dir)
@@ -214,6 +219,20 @@ class ArtifactDownloader(QObject):
                     job.fetches[-1].source, last)
         return {}, None
 
+    # -- подготовка (пункт 48) -------------------------------------------
+
+    def _run_prepare(self, artifacts: dict) -> None:
+        from ui.editors.mask_prep import PREPARED_KEY
+        if self._stop.is_set():
+            raise Stopped("подготовка не нужна — вкладки больше нет")
+        self.progress.emit("Подготовка изображений...")
+        try:
+            artifacts[PREPARED_KEY] = self.prepare(artifacts)
+        except Exception as exc:  # noqa: BLE001 — вкладка повторит в GUI-потоке
+            logger.warning("подготовка изображений %s в потоке не удалась "
+                           "(вкладка посчитает сама): %s", self.uid[:8], exc,
+                           exc_info=True)
+
     # -- прогон -----------------------------------------------------------
 
     def run(self):
@@ -227,6 +246,8 @@ class ArtifactDownloader(QObject):
                     artifacts.update(found)
                     if done_key:
                         self.progress.emit(f"Загружен {done_key}")
+            if self.prepare is not None:
+                self._run_prepare(artifacts)
             self.finished.emit(artifacts)
         except Stopped as exc:
             # Ни `finished`, ни `error`: получателя нет — вкладку разрушили,
