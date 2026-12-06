@@ -32,6 +32,7 @@ ROADMAP: «провал OCR-merge неотличим от успеха»).
 import json
 import os
 import sys
+import types
 import uuid
 from unittest.mock import MagicMock
 
@@ -85,6 +86,14 @@ class FakeDB:
             return FakeQuery(self.diagram)
         # Прошлого результата OCR нет (задача идёт впервые); граф — есть.
         return FakeQuery(None, self.graph_artifact)
+
+    def execute(self, stmt):
+        """Сторож поколения листа (`worker/utils/generation_guard.py`, 0014) читает
+        `SELECT diagrams.generation` до старта задачи — у настоящей `Session` это
+        `execute`. Номер — с подделанного листа (нет атрибута — NULL, как у листа
+        до 0014)."""
+        gen = getattr(self.diagram, "generation", None)
+        return types.SimpleNamespace(first=lambda: (gen,))
 
     def add(self, obj):
         self.added.append(obj)
