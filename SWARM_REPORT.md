@@ -5,7 +5,7 @@
 - Добавил тесты: выкл = points.json побайтно (синтетика, т.к. лист R в облаке недоступен), граница по осям x/y (15 включительно сливается, 16 — нет), red-team.
 - Red-team: `nms_radius: .nan` гасил все точки кроме первой; `nms_radius: "15"` падал TypeError. Красный коммит → починка `normalize_radius` (NaN/inf/мусор → выкл с warning, строка → float).
 
-**Проверено.** `python -X utf8 -m pytest tests/test_junction_nms.py -q` → 9 passed, 3 skipped (skip: нет torch — `inference.apply_radius_nms` и лист R). Ветка воркера проверена только синтаксически. `suite_baseline --check --fast` НЕ прогнан — не успел к сроку.
+**Проверено.** `python -X utf8 -m pytest tests/test_junction_nms.py -q` → 9 passed, 3 skipped (skip: нет torch — `inference.apply_radius_nms` и лист R). Ветка воркера проверена только синтаксически. `suite_baseline --check --fast` запущен: «СУДИТЬ НЕЧЕМ — сбор pytest сломан (exit 2)» — в облаке не стоят torch/PySide6 и прочие зависимости, база не сверена.
 
 **Риск.** Низкий: при выключенном флаге код возвращает исходные списки (тот же объект), ключ `nms_radius` в points.json не пишется. Не проверено с torch — тесты на `apply_radius_nms` пропущены.
 
