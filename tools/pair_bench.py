@@ -1226,7 +1226,14 @@ def build_sheet(diagram: Path) -> dict:
     uid = diagram.name
 
     def fail(layer, path, exc):
-        broken[layer] = _err(exc)
+        # В meta — без путей машины: str(exc) у PIL/OSError несёт абсолютный
+        # путь, и выгрузки с двух машин разошлись бы (ревью Fable R4). Путь —
+        # относительно каталога листа; полный — только в логе.
+        reason = _err(exc)
+        for base in sorted({str(diagram.resolve()), str(diagram.absolute()),
+                            str(diagram)}, key=len, reverse=True):
+            reason = reason.replace(base + os.sep, "")
+        broken[layer] = reason
         log.warning("лист %s: слой %s битый (%s): %s", uid, layer, path,
                     _err(exc))
 

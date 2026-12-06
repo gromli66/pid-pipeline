@@ -691,3 +691,20 @@ def test_truncated_original_is_broken_even_with_a_good_raw(storage, tmp_path):
     assert not (out / UID_A / "original.png").exists()
     assert "original" in meta["broken"]
 
+
+def test_broken_reason_has_no_machine_paths(storage, tmp_path):
+    """R4: две машины (два пути хранилища) → побайтно одна выгрузка."""
+    import shutil
+
+    (storage / UID_A / "original" / "image_raw.png").write_bytes(b"not a png")
+    (storage / UID_A / "junction" / "bridge_mask.png").write_bytes(b"not a png")
+    other = tmp_path / "elsewhere" / "deeper" / "diagrams"
+    shutil.copytree(storage, other)
+
+    pair_bench.export_dataset(storage, tmp_path / "out1", code="c0ffee")
+    pair_bench.export_dataset(other, tmp_path / "out2", code="c0ffee")
+
+    meta_bytes = (tmp_path / "out1" / UID_A / "meta.json").read_text("utf-8")
+    assert str(tmp_path) not in meta_bytes
+    assert _meta(tmp_path / "out1", UID_A)["broken"]  # сравнивали не пустоту
+    assert _tree(tmp_path / "out1") == _tree(tmp_path / "out2")
