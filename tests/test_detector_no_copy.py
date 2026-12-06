@@ -131,11 +131,19 @@ def test_frame_not_mutated_and_same_detections(yd, monkeypatch):
 
     # кадр не тронут
     assert _sha(frame) == before
-    # один PIL-образ на все три модели (до правки — ndarray-копия в каждую)
     assert len(_CALLS) == 3
-    assert all(isinstance(c, Image.Image) for c in _CALLS)
-    assert _CALLS[0] is _CALLS[1] is _CALLS[2]
-    assert np.asarray(_CALLS[0]).tobytes() == frame.tobytes()
+    cv = sys.modules["sahi.utils.cv"]
+    if yd.ens._sahi_slices_ndarray_without_copy(cv.read_image_as_pil):
+        # sahi >= 0.12 режет ndarray без копии: каждой модели — read-only вид
+        # кадра вызывающего (ни байта копии; PIL здесь был бы +копией)
+        assert all(isinstance(c, np.ndarray) and c.base is frame
+                   and not c.flags.writeable for c in _CALLS)
+    else:
+        # sahi 0.11 (прод): один PIL-образ на все три модели
+        # (до правки — ndarray-копия в каждую, и свой PIL в каждой)
+        assert all(isinstance(c, Image.Image) for c in _CALLS)
+        assert _CALLS[0] is _CALLS[1] is _CALLS[2]
+        assert np.asarray(_CALLS[0]).tobytes() == frame.tobytes()
 
     # детекции = старый путь (ndarray → SAHI сам строит PIL) для каждой модели
     _CALLS.clear()
@@ -159,7 +167,13 @@ def test_node_detector_ndarray_sahi_no_copy(yd):
     d = yd.det.NodeDetector(weights="x.pt", device="cpu", use_sahi=True,
                             sahi_slice_size=128, apply_preprocessing=False)
     d.detect(frame)
-    assert _CALLS[-1] is frame
+    seen = _CALLS[-1]
+    # тот же буфер (ни байта копии), но read-only вид: sahi >= 0.12 режет
+    # ndarray без копии, и запись модели в срез испортила бы кадр вызывающего
+    assert isinstance(seen, np.ndarray) and seen.base is frame
+    assert np.shares_memory(seen, frame)
+    assert not seen.flags.writeable
+    assert frame.flags.writeable  # кадр вызывающего не тронут и флагом
     assert _sha(frame) == before
 
 

@@ -52,6 +52,22 @@ from app.core.errors import ConfigError, InferenceError, PipelineError
 logger = get_logger(__name__)
 
 
+def _sahi_slices_ndarray_without_copy(read_image_as_pil) -> bool:
+    """sahi >= 0.12: slice_image читает ndarray через ``return_arr=True`` — без копии.
+
+    В sahi 0.11.x (прод, worker.lock.txt) параметра нет: slice_image всегда
+    строит PIL-образ (``Image.fromarray`` — копия) и ``np.asarray`` от него.
+    """
+    import inspect
+
+    try:
+        return "return_arr" in inspect.signature(read_image_as_pil).parameters
+    except (TypeError, ValueError) as exc:
+        logger.warning("ensemble: сигнатура sahi read_image_as_pil не читается (%s) — "
+                       "считаем sahi 0.11 (общий PIL-образ)", exc)
+        return False
+
+
 class EnsembleDetector:
     """
     Ансамблевый детектор, объединяющий несколько YOLO моделей.
@@ -388,6 +404,52 @@ class EnsembleDetector:
                 det["class_name"] = self.class_names.get(class_id, f"class_{class_id}")
         return detections
 
+    def _shared_frame(self, img: np.ndarray, img_width: int, img_height: int):
+        """Один PIL-образ кадра на все модели ансамбля (п. 46 плана работ).
+
+        Раньше каждая модель делала ``.copy()`` кадра (NodeDetector.detect), а
+        SAHI — свой ``Image.fromarray`` (sahi 0.11.x, slice_image). Теперь образ
+        строится один раз ТОЙ ЖЕ функцией SAHI (``read_image_as_pil``), что и
+        внутри ``get_sliced_prediction`` → модели видят те же байты.
+
+        Возвращает ``img`` как есть (старый путь «ndarray в каждую модель»), если:
+        - не все детекторы — SAHI без предобработки (в ансамбле так не бывает,
+          но NodeDetector можно подменить);
+        - SAHI не смог собрать образ (float-кадр и т.п.) — тогда та же ошибка
+          случится внутри ``detector.detect`` и станет InferenceError, как было;
+        - размер образа не совпал с кадром (транспонирование CHW в новых sahi) —
+          нормировка координат шла по форме ndarray, её и держим;
+        - sahi >= 0.12 (``read_image_as_pil(..., return_arr=)``): там slice_image
+          режет ndarray БЕЗ копии, а PIL-образ, наоборот, заставил бы его
+          скопировать (+2 листа на модель, замер MEASUREMENTS §153). ndarray
+          уходит в NodeDetector, тот отдаёт SAHI read-only вид — 0 копий.
+        """
+        if not all(isinstance(d, NodeDetector) and d.use_sahi and not d.apply_preprocessing
+                   for d, _ in self._detectors):
+            return img
+        from sahi.utils.cv import read_image_as_pil
+
+        if _sahi_slices_ndarray_without_copy(read_image_as_pil):
+            return img
+
+        try:
+            frame = read_image_as_pil(img)
+        except Exception as exc:  # noqa: BLE001 — откат на старый путь, ошибка всплывёт в detect
+            logger.warning(
+                "ensemble: общий PIL-образ кадра не собран (shape=%s dtype=%s): %s — "
+                "кадр уходит в модели как ndarray (старый путь п. 46)",
+                getattr(img, "shape", None), getattr(img, "dtype", None), exc,
+            )
+            return img
+        if tuple(frame.size) != (img_width, img_height):
+            logger.warning(
+                "ensemble: PIL-образ %s не совпал с кадром %dx%d — кадр уходит в "
+                "модели как ndarray (старый путь п. 46)",
+                frame.size, img_width, img_height,
+            )
+            return img
+        return frame
+
     def detect(
         self,
         image: Union[str, Path, np.ndarray],
@@ -427,18 +489,10 @@ class EnsembleDetector:
             img = binarize_for_yolo(image) if apply_grayscale else image
 
         img_height, img_width = img.shape[:2]
-        # Один PIL-образ кадра на все модели (п. 46): раньше SAHI строил его
-        # заново в каждой модели (плюс .copy() кадра в NodeDetector.detect).
-        # Та же функция SAHI, что внутри get_sliced_prediction, → те же байты.
-        # Детекторы ансамбля — всегда SAHI без предобработки (_load_detectors).
-        frame = img
-        if all(isinstance(d, NodeDetector) and d.use_sahi and not d.apply_preprocessing
-               for d, _ in self._detectors):
-            from sahi.utils.cv import read_image_as_pil
-            frame = read_image_as_pil(img)
-            if img is not image:
-                # свой бинаризованный кадр дальше не нужен — только PIL-образ
-                del img
+        frame = self._shared_frame(img, img_width, img_height)
+        if frame is not img and img is not image:
+            # свой бинаризованный кадр дальше не нужен — только PIL-образ
+            del img
 
         # Собрать детекции от всех моделей
         all_model_detections = []

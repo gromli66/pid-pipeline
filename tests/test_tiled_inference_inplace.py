@@ -113,9 +113,10 @@ def _pipe_engine(eng, monkeypatch, h, w, ts, stride):
     return inst, positions, blend
 
 
-def _tile_preds(n, ts, seed):
+def _tile_preds(n, ts, seed, dtype=np.float32):
+    """dtype=float16 — выход модели под AMP (autocast) на GPU."""
     rng = np.random.default_rng(seed)
-    return [rng.random((1, 1, ts, ts), dtype=np.float32) for _ in range(n)]
+    return [rng.random((1, 1, ts, ts), dtype=np.float32).astype(dtype) for _ in range(n)]
 
 
 def _old_pipe(preds, positions, blend, h, w, ts, threshold, postprocess):
@@ -141,11 +142,12 @@ def _old_pipe(preds, positions, blend, h, w, ts, threshold, postprocess):
     }
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
 @pytest.mark.parametrize("postprocess", [False, True])
-def test_pipe_stitch_out_equal(eng, monkeypatch, postprocess):
+def test_pipe_stitch_out_equal(eng, monkeypatch, postprocess, dtype):
     h, w, ts, stride = 157, 233, 64, 48
     inst, positions, blend = _pipe_engine(eng, monkeypatch, h, w, ts, stride)
-    preds = _tile_preds(len(positions), ts, seed=46)
+    preds = _tile_preds(len(positions), ts, seed=46, dtype=dtype)
     it = iter(preds)
     monkeypatch.setattr(inst, "_run_inference", lambda batch: _FakeTensor(next(it)))
 
@@ -157,6 +159,9 @@ def test_pipe_stitch_out_equal(eng, monkeypatch, postprocess):
     assert got["mask"].dtype == ref["mask"].dtype == np.uint8
     assert got["mask"].shape == ref["mask"].shape
     assert got["mask"].tobytes() == ref["mask"].tobytes()
+    # маска — вид bool-массива (без копии), но для потребителей (cv2.imwrite,
+    # skimage, запись на месте) обычный писабельный C-непрерывный uint8
+    assert got["mask"].flags.c_contiguous and got["mask"].flags.writeable
     assert got["probmap"].dtype == np.float32
     assert got["probmap"].tobytes() == ref["probmap"].tobytes()
     # float-побайтно (repr), а не approx
@@ -275,11 +280,12 @@ def _old_junction_hm(preds, positions, blend, h, w, ts):
     return prob_acc / weight_acc
 
 
-def test_junction_stitch_inplace_equal(ji, monkeypatch):
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_junction_stitch_inplace_equal(ji, monkeypatch, dtype):
     h, w, ts, stride = 150, 230, 64, 48
     n = len(_grid(h, w, ts, stride))
     rng = np.random.default_rng(4646)
-    preds = [rng.random((1, 2, ts, ts), dtype=np.float32) for _ in range(n)]
+    preds = [rng.random((1, 2, ts, ts), dtype=np.float32).astype(dtype) for _ in range(n)]
 
     res, positions, blend = _junction_run(ji, monkeypatch, h, w, ts, stride, preds,
                                           _np_local_maxima)
