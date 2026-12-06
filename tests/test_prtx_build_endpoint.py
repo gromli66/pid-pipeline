@@ -392,3 +392,65 @@ def test_status_ignores_artifact_row_without_file(storage):
 
     assert answer["artifact_ready"] is False
     assert answer["artifact_size"] is None
+
+
+# ── red-team п. 41: чтение и base64 скана ушли в поток ────────────────────
+
+def test_red_team_concurrent_builds_start_one_job(storage, service):
+    """Два запроса сборки одного листа разом (повтор клиента при обрыве + второй
+    клик). Между проверкой `_PRTX_JOBS` и записью «building» нет `await`, а
+    `to_thread` до проверки даёт корутинам перемешаться — задание всё равно одно."""
+    import threading
+
+    db = _db_full()
+    _CURRENT_DB["db"] = db
+    gate = threading.Barrier(2, timeout=5)
+    real = graph_api._prtx_payload
+
+    def payload_in_lockstep(*a, **k):
+        # оба запроса доходят до кодирования скана, прежде чем кто-то пойдёт дальше
+        gate.wait()
+        return real(*a, **k)
+
+    graph_api._prtx_payload, saved = payload_in_lockstep, real
+    try:
+        tasks_a, tasks_b = FakeTasks(), FakeTasks()
+
+        async def _go():
+            return await asyncio.gather(
+                build_prtx(uid=UID, background_tasks=tasks_a, license_key=FakeUpload(KEY),
+                           text_mode="all", db=db),
+                build_prtx(uid=UID, background_tasks=tasks_b, license_key=FakeUpload(KEY),
+                           text_mode="all", db=db),
+            )
+
+        answers = asyncio.run(_go())
+    finally:
+        graph_api._prtx_payload = saved
+
+    assert [a["status"] for a in answers] == ["building", "building"]
+    assert len(tasks_a.tasks) + len(tasks_b.tasks) == 1, "поставлено два задания на один лист"
+    assert graph_api._PRTX_JOBS[str(UID)] == {"state": "building"}
+
+
+def test_scan_read_and_encode_off_loop(storage, service, monkeypatch):
+    import threading
+
+    seen = []
+    for name in ("_read_file_or_none", "_prtx_payload", "_decode_prtx_response"):
+        real = getattr(graph_api, name)
+
+        def spy(*a, _real=real, _name=name, **k):
+            seen.append((_name, threading.current_thread() is threading.main_thread()))
+            return _real(*a, **k)
+
+        monkeypatch.setattr(graph_api, name, spy)
+
+    _call(_db_full())
+    assert sorted(seen) == [
+        ("_decode_prtx_response", False),
+        ("_prtx_payload", False),
+        ("_read_file_or_none", False),
+        ("_read_file_or_none", False),
+    ]
+    assert graph_api._PRTX_JOBS[str(UID)]["state"] == "done"
