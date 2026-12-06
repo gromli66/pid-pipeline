@@ -666,6 +666,59 @@ def test_fable_r1_server_refuses_rerun_on_legacy_text_fix(tmp_path,
         is None
 
 
+def _tab_merge(g, keep_text, gone_text):
+    """То, что делает `OcrBindingEditor._merge_blocks` + сохранение вкладки."""
+    blocks, binds, deferred = tb.editor_view(g)
+    i0 = next(i for i, b in enumerate(blocks) if b["text"] == keep_text)
+    i1 = next(i for i, b in enumerate(blocks) if b["text"] == gone_text)
+    x1 = min(blocks[i0]["bbox"][0], blocks[i1]["bbox"][0])
+    y1 = min(blocks[i0]["bbox"][1], blocks[i1]["bbox"][1])
+    x2 = max(blocks[i0]["bbox"][2], blocks[i1]["bbox"][2])
+    y2 = max(blocks[i0]["bbox"][3], blocks[i1]["bbox"][3])
+    blocks[i0].update(bbox=[x1, y1, x2, y2],
+                      text=f"{keep_text} {gone_text}", source="merged")
+    blocks[i1]["merged_into"] = i0
+    g["text_blocks"], g["bindings"], *_ = tb.graph_text_layer(
+        blocks, binds, deferred=deferred, legacy=False)
+    return g
+
+
+R2_RUN = [
+    {"bbox": [10, 10, 60, 22], "text": "10LAB", "confidence": .9,
+     "source": "yolo_surya"},
+    {"bbox": [62, 10, 120, 22], "text": "20AA001", "confidence": .9,
+     "source": "yolo_surya"},
+    {"bbox": [300, 300, 360, 312], "text": "DN50", "confidence": .9,
+     "source": "yolo_surya"},
+]
+
+
+def _live_texts(g):
+    return sorted(b["text"] for b in g["text_blocks"]
+                  if b.get("merged_into") is None)
+
+
+def test_fable_r2_tab_merge_survives_rerun(tmp_path):
+    """Склейка вкладки: повторный прогон не возвращает приёмнику половину."""
+    gp = tmp_path / "graph_validated.json"
+    _write(gp, {"nodes": [], "links": []})
+    _run(tmp_path, gp, R2_RUN, "ocr1")
+    _write(gp, _tab_merge(_read(gp), "10LAB", "20AA001"))
+    assert _live_texts(_read(gp)) == ["10LAB 20AA001", "DN50"]
+
+    run2 = copy.deepcopy(R2_RUN)
+    run2[2].update(bbox=[300, 300, 361, 312], confidence=.91)
+    _run(tmp_path, gp, run2, "ocr2")
+    g = _read(gp)
+    assert _live_texts(g) == ["10LAB 20AA001", "DN50"]
+    merged = _block_by_text(g, "10LAB 20AA001")
+    assert merged["bbox"] == [10, 10, 120, 22]
+
+    # Новый прогон не нашёл ни одной половины — склейка всё равно жива.
+    _run(tmp_path, gp, [run2[2]], "ocr3")
+    assert _live_texts(_read(gp)) == ["10LAB 20AA001", "DN50"]
+
+
 def test_fable_r3_operator_bound_block_missed_by_rerun_keeps_kks(tmp_path):
     from modules.graph_to_fxml import build_node_kks_map
 

@@ -333,13 +333,15 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
     Правила v3:
       * новый блок, совпавший по месту со старым, получает СТАРЫЙ id —
         привязки на нём остаются на месте без всякого переноса;
-      * у совпавшего блока, к которому есть привязка оператора, не меняется
-        ничего: и текст, и рамку уже выбрал оператор;
+      * у совпавшего блока, к которому есть привязка оператора, и у склейки
+        вкладки (`source = "merged"`) не меняется ничего: и текст, и рамку
+        уже выбрал оператор;
       * блок, удалённый оператором, остаётся удалённым; блок, удалённый
         прошлым прогоном, воскресает, если OCR снова его видит;
       * старый OCR-блок без пары — надгробие `deleted.by = "ocr"`, его
-        авто-привязки снимаются; блок с привязкой оператора без пары
-        остаётся живым, как ручной: иначе KKS пропал бы из выгрузки;
+        авто-привязки снимаются; блок оператора (привязка оператора или
+        склейка) без пары остаётся живым, как ручной: иначе KKS пропал бы
+        из выгрузки, а склеенный текст — с листа;
       * ручные блоки оператора прогон не трогает.
     """
     reason = legacy_rerun_blocked(graph, raw_blocks=raw_blocks,
@@ -368,9 +370,10 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
     bindings = list(graph.get("bindings") or [])
     operator_bound = {b.get("block_id") for b in bindings
                       if binding_origin(b) == ORIGIN_OPERATOR}
-    # Блоки, текст и рамку которых выбрал оператор (ревью Fable R3). Прогон
-    # их не перезаписывает и не хоронит.
-    operator_owned = set(operator_bound)
+    # Блоки, текст и рамку которых выбрал оператор: привязанные им и склейки
+    # вкладки (ревью Fable R2/R3). Прогон их не перезаписывает и не хоронит.
+    operator_owned = operator_bound | {
+        b.get("id") for b in old if (b.get("source") or "") == "merged"}
 
     cands = [(i, sheet_place(b)) for i, b in enumerate(old)]
     cands = [(i, p) for i, p in cands if p is not None]
@@ -449,9 +452,9 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
         kept_bindings.append(b)
     if stats["orphaned_operator"]:
         logger.warning(
-            "OCR прогон %d: %d блоков с привязкой оператора новый OCR не "
-            "нашёл; блоки оставлены живыми, как ручные", run,
-            stats["orphaned_operator"])
+            "OCR прогон %d: %d блоков оператора (привязка оператора или "
+            "склейка) новый OCR не нашёл; блоки оставлены живыми, как "
+            "ручные", run, stats["orphaned_operator"])
 
     graph["text_blocks"] = out
     graph["bindings"] = kept_bindings
