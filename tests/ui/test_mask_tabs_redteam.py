@@ -452,3 +452,32 @@ def test_autosave_tick_during_save_does_not_reenter(key, rasters, open_pipe,
     QTimer.singleShot(0, tick)
     assert save() is True
     assert reentry == [False], f"повторный вход: {reentry}"
+
+
+@pytest.mark.parametrize("key", MASK_TABS)
+def test_operator_save_during_save_is_refused_aloud(key, rasters, open_pipe,
+                                                   open_junction, dialogs):
+    """Ревью 07.12: второе сохранение по жесту оператора (не тик автосейва) —
+    например «Сохранить» в вопросе при закрытии окна, пока идёт первое, —
+    отказывает не молча: строка статуса говорит, что сохранение уже идёт."""
+    from PySide6.QtCore import QTimer
+    tab, api = _open_tab(key, None, open_pipe, open_junction, rasters)
+    save = tab._save_mask if key == "pipe" else tab._save_masks
+    gate = threading.Event()
+    reentry = []
+    orig = api.upload_validated_mask
+
+    def upload(uid, mask_type, file_path):
+        assert gate.wait(HOLD_S)
+        return orig(uid, mask_type, file_path)
+
+    def second():
+        reentry.append((save(), tab.status_label.text()))
+        gate.set()
+
+    api.upload_validated_mask = upload
+    _edit(tab, key)
+    QTimer.singleShot(0, second)
+    assert save() is True
+    assert len(reentry) == 1 and reentry[0][0] is False, reentry
+    assert "уже идёт" in reentry[0][1], reentry

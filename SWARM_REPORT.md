@@ -53,3 +53,23 @@ Red-team — `tests/ui/test_mask_tabs_redteam.py` (24 теста). **9 крас�
 1. «Рамка» — скачивание через `ArtifactDownloader`.
 2. Графовый редактор — декод подложки только при показе.
 3. Замер на реальном A0 (лаг GUI при открытии/сохранении) на Windows.
+
+## Починка ревью 07.12
+К старту сессии починка 9 красных red-team уже лежала на ветке (`77436f5`, авторская сессия) — заход только проверял и дописывал.
+
+**9 тестов** (`tests/ui/test_mask_tabs_redteam.py`, коммит `83e8670`): `test_close_during_prepare_stops_without_delivering[pipe|junction]`, `test_png_write_failure_is_not_saved[pipe|junction]`, `test_edit_after_save_is_unsaved[pipe|junction]`, `test_undo_after_save_is_unsaved[pipe|junction]`, `test_square_mask_tiles`.
+- На коде `83e8670` (отдельный worktree) — ровно эти 9 failed, 9 passed; на вершине ветки — все зелёные.
+- Тесты не ослаблены: дифф `83e8670..77436f5` по `tests/` только добавляет; единственная изменённая подстановка — `test_unsaved_question.py::test_pipe_save_opens_a_modal_when_the_operator_saves` (шов `save_mask` → `mask_for_save`/`write_mask`), утверждения те же (см. «Спорное» выше).
+
+**Self-review дифа п. 48** (сохранение вне GUI, ревизия стека, `save_png`, остановка подготовки, плитки):
+- найдено и починено: повторный вход в сохранение по **жесту оператора** (не тик автосейва — например «Сохранить» в вопросе при закрытии окна, пока идёт первое сохранение) возвращал `False` молча — строки статуса не было, модалки тоже. Теперь обе вкладки пишут «💾 Сохранение уже идёт — дождитесь его конца». Тест `test_operator_save_during_save_is_refused_aloud[pipe|junction]` — красный без правки, зелёный с ней;
+- проверено и не трогал: `RevisionDeque` — все записи в стек идут через `append`/`pop`/`clear`/`rebuilt` (впёк полилиний всегда предваряет действие, ложного «несохранено» нет); `mask_for_save` без полилиний отдаёт COW-копию `QImage` — пока рабочий поток читает, GUI при записи отделяется, гонки нет; `_save_binary_mask_fast` в обоих редакторах идёт через `save_png` (отказ записи не глотается); `APIClient` — обычный `httpx.Client`, без QObject, из рабочего потока можно.
+
+**Гейт** (Linux, CPython 3.13, PySide6 6.12.1, torch 2.15 с PyPI — CPU-индекс pytorch закрыт прокси облака; для Qt доставлены `libegl1`/`libgl1`):
+- затронутое: `test_mask_tabs_redteam.py` 26 passed; UI-подборка `-k "mask or unsaved or autosave or junction or pipe or save"` — 314 passed, 1 skipped;
+- `tools/lint_gate.py --check` — `[OK] долг не вырос`, mypy 0;
+- `suite_baseline.py --check --fast` — exit 1, вердикт тот же, что в заходе 2 и на базе `06e1e74` в этом окружении: собрано 5479 (+2 — новые тесты), `failed 26 / passed 5431 / skipped 15 / errors 9`; «усохло» 42 (`test_avoid_router` / `test_edit_avoid` / `ui/test_drag_avoid` — adaptagrams только `win/_adaptagrams.pyd`, окружение) и те же 4 «новых красных» базы (`test_collection_clean::test_suite_does_not_shrink` — следствие усыхания, `test_layout_smoke::test_invariants_not_worse_than_base`, `ui/test_smooth_redteam::test_button_keeps_nodes_on_the_sheet[слева|справа]`). Окончательный гейт — на Windows.
+
+**Остаток:**
+- Закрытие окна крестиком во время сохранения: вложенный цикл отсекает ввод, но не событие закрытия от оконной системы. Вопрос о несохранённом всплывёт (ревизия ещё не записана); «Сохранить» теперь отказывает вслух, «Не сохранять» закроет клиент, пока рабочий поток выгружает (поток daemon — выгрузка оборвётся). Отдельный пункт, если нужно блокировать закрытие до конца сохранения; замер на Windows.
+- Пункты «Что осталось по П48» выше — без изменений.
