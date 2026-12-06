@@ -115,10 +115,10 @@ curl http://localhost:8000/api/projects/thermohydraulics/detection-models
 | GET | `/` | Список диаграмм (query: skip, limit, project_code, status) |
 | GET | `/{uid}` | Диаграмма по UID |
 | GET | `/{uid}/status` | Статус для polling (легковесный) |
-| GET | `/{uid}/download/{artifact_type}` | Скачать артефакт (FileResponse) |
+| GET | `/{uid}/download/{artifact_type}` | Скачать артефакт (FileResponse). `ETag` — sha256 содержимого; на совпавший `If-None-Match` — `304` без тела (п. 50) |
 | DELETE | `/{uid}` | Soft delete диаграммы |
 | POST | `/{uid}/retry` | Повтор операции после ошибки |
-| POST | `/{uid}/reupload-original` | Перезагрузить оригинальное изображение |
+| POST | `/{uid}/reupload-original` | Перезагрузить оригинал: как `upload` — канонический `original/image.png` (PDF — страница `page`, исходник `source.pdf`), строка ORIGINAL_IMAGE; снимает `image_raw.png` и маркер ORIGINAL_CLEANED прежнего листа (п. 54) |
 
 ### Upload
 

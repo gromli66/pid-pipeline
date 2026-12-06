@@ -433,7 +433,17 @@ async def rollback_diagram(
             # Переименование вместо copy2+unlink (п. 41): мгновенно и атомарно —
             # без копии сотен МБ в цикле событий и без окна, где image.png
             # недописан. Байты и mtime — те же, что дал бы copy2.
-            os.replace(raw, canon)
+            # ⛔ Инлайн, не `to_thread` (red-team п. 41): между коммитом и
+            # восстановлением не должно быть `await` — иначе `/frame/save`
+            # того же листа успевает записать очищенное, и мы затираем его сырым.
+            # ⚠ На Windows `os.replace` падает, если image.png кто-то держит
+            # открытым (скачивание); api живёт в Linux-контейнере.
+            try:
+                os.replace(raw, canon)
+            except OSError:
+                logger.error("rollback %s: image_raw.png не вернулся в image.png", uid,
+                             exc_info=True)
+                raise
 
     # Откат проходит мимо точек запуска раскладки: вернуться можно на бусину
     # привязки, а она ПОСЛЕ контуров, и `complete_contour_validation` второй
