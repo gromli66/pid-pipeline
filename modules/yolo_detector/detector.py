@@ -5,7 +5,7 @@ Node Detector - YOLO + SAHI inference для P&ID схем.
 - Preprocessing идентичный обучению: NLM → CLAHE → Otsu → Erode
 - Адаптивный SAHI слайсинг под размер изображения
 - Поддержка CUDA/CPU
-- Обратная переиндексация классов (reverse_reindex): 34→35 (output), 35→38 (strelka)
+- Обратная переиндексация классов (reverse_reindex): финальные 34..38 → сырые 35, 37, 38, 40, 41; имя — по финальному id
 - Class-agnostic NMS для фильтрации дубликатов между разными классами
 """
 
@@ -159,11 +159,10 @@ class NodeDetector:
         """
         Применить обратную переиндексацию классов.
 
-        Модель обучена на классах 0-35, где:
-        - 34 = output (изначально было 35 в разметке)
-        - 35 = strelka (изначально было 38 в разметке)
-
-        Этот метод возвращает class_id к исходным значениям разметки.
+        Модель выдаёт финальные id 0..38 (``config.CLASS_NAMES``); этот метод
+        возвращает 34..38 к сырым id разметки (cat_id-1): 35, 37, 38, 40, 41.
+        Имя остаётся именем класса по финальному id — меняется только номер
+        (раньше имя брали по сырому id: ``unknow`` → ``napravlenie``, п. 2 плана).
         """
         if not self.reverse_reindex:
             return detections
@@ -172,10 +171,8 @@ class NodeDetector:
             class_id = det["class_id"]
             if class_id in self.reverse_reindex:
                 det["class_id"] = self.reverse_reindex[class_id]
-                # Обновляем имя класса если есть
                 if det.get("class_name"):
-                    new_id = det["class_id"]
-                    det["class_name"] = self.class_names.get(new_id, f"class_{new_id}")
+                    det["class_name"] = self.class_names.get(class_id, f"class_{class_id}")
 
         return detections
 
@@ -402,6 +399,29 @@ def detections_to_coco(
         })
 
     return annotations
+
+
+def apply_per_class_confidence(
+    detections: List[Dict],
+    per_class_confidence: Dict[str, float],
+    base_confidence: float,
+    min_conf: Optional[float] = None,
+) -> List[Dict]:
+    """Порог уверенности по имени класса (``class_name``), иначе — общий.
+
+    Инференс идёт с ``min_conf`` = min(общий, поклассовые); здесь отсекается
+    лишнее. Пустой ``per_class_confidence`` — только общий порог, и только
+    если ``min_conf`` был ниже его (иначе список возвращается как есть).
+    """
+    if per_class_confidence:
+        return [
+            d for d in detections
+            if d.get("confidence", 1.0)
+            >= per_class_confidence.get(d.get("class_name", ""), base_confidence)
+        ]
+    if min_conf is not None and min_conf < base_confidence:
+        return [d for d in detections if d.get("confidence", 1.0) >= base_confidence]
+    return detections
 
 
 def resolve_overlaps(

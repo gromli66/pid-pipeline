@@ -347,16 +347,20 @@ class EnsembleDetector:
     # ------------------------------------------------------------------
 
     def _apply_reverse_reindex(self, detections: List[Dict]) -> List[Dict]:
-        """Обратная переиндексация классов (34→35 output, 35→38 strelka)."""
+        """Обратная переиндексация классов (финальные 34..38 → сырые 35, 37, 38, 40, 41).
+
+        Меняется только номер; имя — класса, который увидела модель, то есть
+        по финальному id (``class_names`` — карта выхода модели). Раньше имя
+        брали по сырому id, и ``unknow`` назывался ``napravlenie`` (п. 2 плана).
+        """
         if not self.reverse_reindex:
             return detections
 
         for det in detections:
             class_id = det["class_id"]
             if class_id in self.reverse_reindex:
-                new_id = self.reverse_reindex[class_id]
-                det["class_id"] = new_id
-                det["class_name"] = self.class_names.get(new_id, f"class_{new_id}")
+                det["class_id"] = self.reverse_reindex[class_id]
+                det["class_name"] = self.class_names.get(class_id, f"class_{class_id}")
         return detections
 
     def detect(
