@@ -72,8 +72,16 @@ def sheet(tmp_path):
     return tmp_path
 
 
-def _run(sc, sheet, monkeypatch, ann_ids):
-    """Синхронный запуск задачи; вернуть (канал 5 по ann_id, result_data)."""
+def _run(sc, sheet, monkeypatch, ann_ids, anns=ANNS, expect="success"):
+    """Синхронный запуск задачи; вернуть (канал 5 по ann_id, result_data).
+
+    anns — аннотации листа (по умолчанию ANNS, уже записаны фикстурой sheet);
+    expect — ожидаемый статус задачи."""
+    if anns is not ANNS:
+        coco_p = sheet / UID / "detection" / "coco_validated.json"
+        coco = json.loads(coco_p.read_text(encoding="utf-8"))
+        coco["annotations"] = anns
+        coco_p.write_text(json.dumps(coco), encoding="utf-8")
     import app.db.session as session_mod
     import worker.tasks.contours as tc
     from app.models import Diagram
@@ -130,8 +138,8 @@ def _run(sc, sheet, monkeypatch, ann_ids):
     monkeypatch.setattr(sc, "get_contour_extractor", lambda **k: ext)
 
     res = tc.task_extract_contours.run(UID, ann_ids=ann_ids)
-    assert res["status"] == "success", res
-    by_bbox = {tuple(a["bbox"]): a["id"] for a in ANNS}
+    assert res["status"] == expect, res
+    by_bbox = {tuple(a["bbox"]): a["id"] for a in anns}
     return {by_bbox[k]: v for k, v in ch5.items()}, saved
 
 
@@ -170,3 +178,51 @@ def test_predict_batch_default_neighbours_unchanged(sc, monkeypatch):
     dets = [{"id": i, "bbox": [0, 0, 5, 5]} for i in range(3)]
     ext.predict_batch(image=np.zeros((10, 10, 3), np.uint8), detections=dets)
     assert seen == [[1, 2], [0, 2], [0, 1]]
+
+
+# ------------------------------------------------- red-team (второй заход) ----
+
+def test_redteam_sheet_without_neighbours(sc, sheet, monkeypatch):
+    """Лист из одной подходящей аннотации (+ skip-класс поверх): канал 5 пуст и при
+    полном, и при выборочном запуске; контур тот же."""
+    anns = [dict(ANNS[0]), dict(ANNS[2])]          # A и C (skip_classes)
+    full_ch5, full = _run(sc, sheet, monkeypatch, None, anns=anns)
+    sel_ch5, sel = _run(sc, sheet, monkeypatch, [1], anns=anns)
+    assert set(full_ch5) == set(sel_ch5) == {1}
+    assert not full_ch5[1].any() and not sel_ch5[1].any()
+    assert sel["nodes"] == full["nodes"]
+
+
+def test_redteam_selected_annotation_deleted(sc, sheet, monkeypatch):
+    """Выбранную аннотацию удалили с листа до пересчёта: задача не падает, контуров
+    нет («empty»), соседей ей не ищет."""
+    anns = [a for a in ANNS if a["id"] != 1]
+    ch5, saved = _run(sc, sheet, monkeypatch, [1], anns=anns, expect="empty")
+    assert ch5 == {}
+    assert saved["nodes"] == []
+
+
+def test_redteam_selected_plus_deleted(sc, sheet, monkeypatch):
+    """В выборке живая (1) и удалённая (99) аннотации: живая — как в полном запуске."""
+    full_ch5, full = _run(sc, sheet, monkeypatch, None)
+    sel_ch5, sel = _run(sc, sheet, monkeypatch, [99, 1, 1])
+    assert set(sel_ch5) == {1}
+    assert np.array_equal(sel_ch5[1], full_ch5[1])
+    assert sel["nodes"] == [n for n in full["nodes"] if n["ann_id"] == 1]
+
+
+def test_redteam_neighbour_deleted_between_runs(sc, sheet, monkeypatch):
+    """Соседа B (id 2) удалили: выборочный пересчёт цели видит лист КАК ОН ЕСТЬ —
+    канал 5 = полному запуску по тому же листу без B, а не по прежнему."""
+    anns = [a for a in ANNS if a["id"] != 2]
+    with_b, _ = _run(sc, sheet, monkeypatch, [1])
+    full_ch5, _ = _run(sc, sheet, monkeypatch, None, anns=anns)
+    sel_ch5, _ = _run(sc, sheet, monkeypatch, [1], anns=anns)
+    assert np.array_equal(sel_ch5[1], full_ch5[1])
+    assert not np.array_equal(sel_ch5[1], with_b[1]), "стенд слабый: B не влиял на канал 5"
+
+
+def test_redteam_selected_is_skip_class(sc, sheet, monkeypatch):
+    """Выбрана только аннотация из skip_classes: контур не строится (как и при полном)."""
+    ch5, saved = _run(sc, sheet, monkeypatch, [3], expect="empty")
+    assert ch5 == {} and saved["nodes"] == []
