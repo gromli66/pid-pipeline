@@ -382,3 +382,148 @@ def test_storage_sheets_equal(monkeypatch, k):
         gg = _tile(g, k) if k > 1 else g
         old, new = _both(monkeypatch, C.generate_canvas_fxml, gg)
         assert new == old, (name, k, 'canvas')
+
+
+# ------------------------------------------------- red-team (второй заход) ----
+
+def _conn_far(nodes, nid):
+    """Оборудование с центром далеко от всех пересечений: концы ребра — его
+    source_point/target_point (у коннектора был бы центр), near_node не отсекает."""
+    y, x = -1e6, -1e6 - 100.0 * len(nodes)
+    nodes[nid] = {'id': nid, 'type': 'equipment', 'class_name': 'bak',
+                  'centroid': [y, x], 'bbox': [x - 5, y - 5, x + 5, y + 5]}
+
+
+def _seg(links, nodes, eid, p, q, waypoints=()):
+    """Ребро из (x, y) p в q через waypoints (x, y); точки в графе — [y, x]."""
+    a, b = f'{eid}_s', f'{eid}_t'
+    _conn_far(nodes, a)
+    _conn_far(nodes, b)
+    links.append({'id': eid, 'source': a, 'target': b,
+                  'source_point': [p[1], p[0]], 'target_point': [q[1], q[0]],
+                  'waypoints': [[w[1], w[0]] for w in waypoints]})
+
+
+def _cuts_both(links, nodes, scale=1.0):
+    old = _old_compute_bridge_cuts(links, nodes, 1.5, False, scale)
+    new = G.compute_bridge_cuts(links, nodes, 1.5, False, scale)
+    assert list(new.items()) == list(old.items())
+    return new
+
+
+@pytest.mark.parametrize('case', ['corner_corner', 'end_on_end_collinear', 'corner_on_edge',
+                                  'touch_x_only', 'touch_y_only'])
+def test_redteam_boxes_touch_exactly_on_border(case):
+    """Рамки касаются ровно по границе (без запаса): угол в угол, торец в торец,
+    угол на ребре, касание только по x / только по y."""
+    nodes, links = {}, []
+    if case == 'corner_corner':          # «>» и «<» встречаются вершинами
+        _seg(links, nodes, 'A', (0.0, 0.0), (100.0, 100.0))
+        _seg(links, nodes, 'B', (100.0, 100.0), (200.0, 0.0))
+    elif case == 'end_on_end_collinear':  # одна прямая, торец в торец: denom=0 → None
+        _seg(links, nodes, 'A', (0.0, 50.0), (100.0, 50.0))
+        _seg(links, nodes, 'B', (100.0, 50.0), (200.0, 50.0))
+    elif case == 'corner_on_edge':        # вершина одной — на середине другой
+        _seg(links, nodes, 'A', (0.0, 100.0), (200.0, 100.0))
+        _seg(links, nodes, 'B', (100.0, 100.0), (150.0, 300.0))
+    elif case == 'touch_x_only':          # рамки соприкасаются по x=100, по y — внахлёст
+        _seg(links, nodes, 'A', (0.0, 0.0), (100.0, 200.0))
+        _seg(links, nodes, 'B', (100.0, 200.0), (300.0, 0.0))
+    else:                                 # касание только по y=100
+        _seg(links, nodes, 'A', (0.0, 0.0), (200.0, 100.0))
+        _seg(links, nodes, 'B', (200.0, 100.0), (0.0, 300.0))
+    cuts = _cuts_both(links, nodes)
+    if case != 'end_on_end_collinear':
+        assert cuts, 'касание ровно по границе рамки — разрез должен остаться'
+
+
+@pytest.mark.parametrize('case', ['vertical_x_horizontal', 'point_polyline', 'zero_height_both',
+                                  'zero_width_overlap', 'waypoints_on_one_spot'])
+def test_redteam_zero_width_boxes(case):
+    """Рамки нулевой ширины/высоты: вертикаль, горизонталь, вырожденная полилиния-точка,
+    две вертикали на одной x внахлёст, все вершины в одной точке."""
+    nodes, links = {}, []
+    if case == 'vertical_x_horizontal':
+        _seg(links, nodes, 'V', (50.0, 0.0), (50.0, 100.0))
+        _seg(links, nodes, 'H', (0.0, 50.0), (100.0, 50.0))
+    elif case == 'point_polyline':        # нулевая длина, лежит на чужой трубе
+        _seg(links, nodes, 'P', (50.0, 50.0), (50.0, 50.0))
+        _seg(links, nodes, 'H', (0.0, 50.0), (100.0, 50.0))
+    elif case == 'zero_height_both':      # две горизонтали на одной y
+        _seg(links, nodes, 'H1', (0.0, 50.0), (100.0, 50.0))
+        _seg(links, nodes, 'H2', (50.0, 50.0), (150.0, 50.0))
+    elif case == 'zero_width_overlap':
+        _seg(links, nodes, 'V1', (50.0, 0.0), (50.0, 100.0))
+        _seg(links, nodes, 'V2', (50.0, 50.0), (50.0, 150.0))
+        _seg(links, nodes, 'H', (0.0, 75.0), (100.0, 75.0))
+    else:
+        _seg(links, nodes, 'W', (50.0, 50.0), (50.0, 50.0), waypoints=[(50.0, 50.0)] * 3)
+        _seg(links, nodes, 'V', (50.0, 0.0), (50.0, 100.0))
+    cuts = _cuts_both(links, nodes)
+    if case == 'vertical_x_horizontal':
+        assert cuts
+
+
+@pytest.mark.parametrize('scale', (1.0, 0.25))
+def test_redteam_bridges_on_sheet_edge(monkeypatch, scale):
+    """Мосты на краю листа: пересечения ровно на x=0 / y=0, на правой/нижней границе
+    image_size, и за ней (отрицательные waypoints) — словарь разрезов и вся строка FXML."""
+    W, H = 1000.0, 800.0
+    nodes, links = {}, []
+    _seg(links, nodes, 'L0', (0.0, 0.0), (0.0, H))                 # левая кромка
+    _seg(links, nodes, 'T0', (-20.0, 0.0), (300.0, 0.0))           # верхняя кромка, вылет за 0
+    _seg(links, nodes, 'X1', (-50.0, 100.0), (50.0, 100.0))        # пересекает левую кромку в x=0
+    _seg(links, nodes, 'R0', (W, 0.0), (W, H))                     # правая кромка
+    _seg(links, nodes, 'X2', (W - 30.0, H - 1.0), (W + 30.0, H - 1.0))
+    _seg(links, nodes, 'B0', (0.0, H), (W, H))                     # нижняя кромка
+    _seg(links, nodes, 'X3', (500.0, H - 40.0), (500.0, H + 40.0), waypoints=[(500.0, H)])
+    _seg(links, nodes, 'C', (-10.0, -10.0), (10.0, 10.0))          # угол (0, 0)
+    cuts = _cuts_both(links, nodes, scale)
+    assert len(cuts) >= 3
+    g = {'directed': False, 'multigraph': False, 'graph': {'image_size': [H, W]},
+         'nodes': list(nodes.values()), 'links': links, 'text_blocks': [], 'bindings': []}
+    for kw in ({'page_size': None}, {'page_size': 'A3'}):
+        old, new = _both(monkeypatch, G.generate_fxml, g, **kw)
+        assert new == old
+    old, new = _both(monkeypatch, C.generate_canvas_fxml, g)
+    assert new == old
+
+
+@pytest.mark.parametrize('seed', range(4))
+def test_redteam_float_fuzz_offsets(seed):
+    """Дробные координаты, большие сдвиги (до 1e7 px) и почти коллинеарные пары:
+    округление не должно дать «пересечение» парам, которые отсев по рамкам выкинул."""
+    r = random.Random(seed)
+    for _ in range(400):
+        nodes, links = {}, []
+        off = r.choice([0.0, 1e3, 1e5, 1e7])
+        for i in range(5):
+            if r.random() < 0.5:
+                ang = r.random() * math.pi
+                d = (math.cos(ang), math.sin(ang))
+                t0 = r.uniform(-30, 30)
+                L = r.uniform(0.5, 25)
+                tilt = r.choice([0.0, 1e-12, 1e-9, 1e-6])
+                p = (off + t0 * d[0] - tilt * d[1], off + t0 * d[1] + tilt * d[0])
+                q = (off + (t0 + L) * d[0], off + (t0 + L) * d[1])
+            else:
+                p = (off + r.uniform(-20, 20), off + r.uniform(-20, 20))
+                q = (off + r.uniform(-20, 20), off + r.uniform(-20, 20))
+            _seg(links, nodes, f'E{i}', p, q)
+        _cuts_both(links, nodes)
+
+
+@pytest.mark.parametrize('fn', ['fxml', 'canvas'])
+def test_redteam_broken_edge_raises_same(monkeypatch, fn):
+    """Ребро без 'target': прежний обход всех рёбер ронял KeyError на ЛЮБОМ узле-оборудовании,
+    индекс — только на инцидентном. Снаружи разницы быть не должно: весь вызов падает
+    тем же исключением, что и раньше (а не выдаёт FXML без ребра)."""
+    g = copy.deepcopy(_touch_graph(seed=1))
+    del g['links'][3]['target']
+    f = G.generate_fxml if fn == 'fxml' else C.generate_canvas_fxml
+    errs = []
+    for ctx in (contextlib.nullcontext(), _old_impl(monkeypatch)):
+        with ctx, pytest.raises(Exception) as ei:
+            _quiet(f, copy.deepcopy(g))
+        errs.append((type(ei.value), str(ei.value)))
+    assert errs[0] == errs[1]
