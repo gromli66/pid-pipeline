@@ -279,3 +279,24 @@ def test_capture_binds_task_id(world):
     finally:
         guard.release(tok)
     assert guard.current_task_id() is None
+
+
+# ───────────────────────── R3: сбой отзыва — с листом и причиной ─────────────────────────
+
+def test_revoke_failure_logs_sheet_and_reason(monkeypatch, caplog):
+    import app.services.sheet_generation as sg
+
+    def _down(task_id):
+        raise ConnectionError("broker down")
+
+    monkeypatch.setattr(sg, "_revoke_one", _down)
+    uid = "50110bac-1111-2222-3333-444455556666"
+    with caplog.at_level(logging.WARNING, logger=sg.logger.name):
+        sg.revoke_stale_tasks(["t-1"], diagram_uid=uid, reason="stopped: rollback to ocr_completed")
+    rec = [r for r in caplog.records if "t-1" in r.getMessage()]
+    assert rec, caplog.text
+    msg = rec[0].getMessage()
+    assert uid in msg and "rollback to ocr_completed" in msg
+    assert rec[0].uid == uid
+    assert rec[0].reason == "stopped: rollback to ocr_completed"
+    assert rec[0].task_id == "t-1"

@@ -427,10 +427,10 @@ async def rollback_diagram(
     # строка осталась бы RUNNING навсегда (диспетчер раскладки отвечал бы
     # ALREADY_RUNNING на каждый вызов — ревью road/sw-gen 07.12).
     bump_generation(diagram)
-    stale_tasks = await close_stale_stages(
-        db, uid, f"stopped: rollback to {target.value}")
+    stale_reason = f"stopped: rollback to {target.value}"
+    stale_tasks = await close_stale_stages(db, uid, stale_reason)
     await db.commit()
-    await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
+    await asyncio.to_thread(revoke_stale_tasks, stale_tasks, uid, stale_reason)
 
     # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
     unlink_artifact_files(uid, art_types)

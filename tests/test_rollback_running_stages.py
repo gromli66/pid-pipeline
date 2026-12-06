@@ -225,6 +225,11 @@ def test_broker_down_does_not_break_rollback(world, monkeypatch, caplog):
     assert out["status"] == "validated_graph"
     assert _stage(world, world["stage_id"]) is StageStatus.SKIPPED
     assert "task-old" in caplog.text
+    # ревью Fable R3: в записи — лист и причина (этап отката), не только task_id
+    rec = [r for r in caplog.records if "task-old" in r.getMessage()][0]
+    assert str(world["uid"]) in rec.getMessage()
+    assert "rollback to validated_graph" in rec.getMessage()
+    assert rec.uid == str(world["uid"])
 
 
 def test_queued_layout_task_does_not_resurrect_closed_stage(world, monkeypatch):

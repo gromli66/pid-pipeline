@@ -205,9 +205,10 @@ async def save_cleaned_image(
             # Стадии задач прежнего поколения закрываем тут же: их `fail_stage`
             # сторож не пропустит, и строка осталась бы RUNNING навсегда.
             bump_generation(diagram)
-            stale_tasks = await close_stale_stages(db, uid, "stopped: frame cleaning saved")
+            stale_reason = "stopped: frame cleaning saved"
+            stale_tasks = await close_stale_stages(db, uid, stale_reason)
             await db.commit()
-        await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
+        await asyncio.to_thread(revoke_stale_tasks, stale_tasks, uid, stale_reason)
     except PipelineError as exc:
         # Стадия НЕ падает — /save повторяем, оператор ещё работает во вкладке
         # (в отличие от /skip, это не терминальная операция стадии).

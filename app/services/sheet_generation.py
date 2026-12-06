@@ -130,11 +130,20 @@ def _revoke_one(task_id: str) -> None:
     celery_app.control.revoke(task_id)
 
 
-def revoke_stale_tasks(task_ids) -> None:
+def revoke_stale_tasks(task_ids, diagram_uid=None, reason: Optional[str] = None) -> None:
     """Отозвать задачи закрытых стадий. Сбой брокера — warning, не ошибка отката:
-    строки уже закрыты и закоммичены, а запись задачи отклонит сторож."""
+    строки уже закрыты и закоммичены, а запись задачи отклонит сторож.
+
+    `diagram_uid` и `reason` (та же причина, что в `close_stale_stages`: какое
+    событие и до какого этапа) — в сообщение и `extra` лога (ревью Fable R3)."""
+    uid = str(diagram_uid) if diagram_uid is not None else None
     for task_id in task_ids:
         try:
             _revoke_one(task_id)
         except Exception as exc:  # noqa: BLE001 — брокер может быть недоступен
-            logger.warning("generation: не удалось отозвать %s: %s", task_id, exc)
+            logger.warning(
+                "generation: не удалось отозвать %s (uid=%s, %s): %s",
+                task_id, uid, reason, exc,
+                extra={"uid": uid, "event": "revoke_failed", "task_id": task_id,
+                       "reason": reason, "error": str(exc)},
+            )
