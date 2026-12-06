@@ -432,7 +432,6 @@ async def rollback_diagram(
     stale_tasks = await close_stale_stages(
         db, uid, f"stopped: rollback to {target.value}")
     await db.commit()
-    await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
 
     # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
     unlink_artifact_files(uid, art_types)
@@ -452,6 +451,10 @@ async def rollback_diagram(
             # ⛔ Инлайн, не `to_thread` (red-team п. 41): между коммитом и
             # восстановлением не должно быть `await` — иначе `/frame/save`
             # того же листа успевает записать очищенное, и мы затираем его сырым.
+            # Поэтому и отзыв задач брокера (`revoke_stale_tasks`, сеть до
+            # Redis в потоке) стоит НИЖЕ, после диска, а не сразу за коммитом:
+            # он остаётся после коммита (поколение уже новое), но не открывает
+            # окно между коммитом и восстановлением (ревью Fable R1).
             # ⚠ На Windows `os.replace` падает, если image.png кто-то держит
             # открытым (скачивание); api живёт в Linux-контейнере.
             try:
@@ -460,6 +463,9 @@ async def rollback_diagram(
                 logger.error("rollback %s: image_raw.png не вернулся в image.png", uid,
                              exc_info=True)
                 raise
+
+    # Отзыв задач старого поколения — после коммита И после диска (см. выше).
+    await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
 
     # Откат проходит мимо точек запуска раскладки: вернуться можно на бусину
     # привязки, а она ПОСЛЕ контуров, и `complete_contour_validation` второй
