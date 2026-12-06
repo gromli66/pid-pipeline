@@ -12,8 +12,13 @@
 - `docs/AUTO_LAYOUT.md` — раздел «Свёртка vc4».
 
 ## Как проверено
-- Только синтаксис (`ast.parse`) модулей `layout/`. Тесты НЕ гонялись: зависимости (numpy 1.26.4, scipy, shapely)
-  в контейнере не стояли, времени поставить не было. Поэтому коммит помечен «WIP:».
+- `ast.parse` всех модулей `layout/`.
+- Тесты раскладки (determinism, smoke, spread_axis_tie, spread_conn_in_valve, valve_turn): 82 зелёных, 1 красный —
+  `test_layout_smoke::test_invariants_not_worse_than_base` (straight_broken 16). На чистой 06e1e74 в том же
+  окружении — тот же красный, 82/1: дело в окружении (numpy 2.x вместо 1.26.4 из lock), не в правке.
+  `test_layout_gate.py` не собирается без PySide6.
+- Побайтная сверка выхода `layout()` (FOLD не задан) на 4 json-фикстурах из `tests/`: sha256 совпадает с 06e1e74.
+- `suite_baseline.py --check --fast` не гонялся. Коммит всё равно «WIP:» — блок F1 не доделан.
 
 ## Риск
 - При `fold=""` и без `FOLD` путь идёт в `_layout_standard` — по коду должен совпадать с 06e1e74, но побайтно не проверено.
