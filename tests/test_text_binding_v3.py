@@ -741,3 +741,58 @@ def test_fable_r3_operator_bound_block_missed_by_rerun_keeps_kks(tmp_path):
     blk = _block_by_text(g, "10LAB10AA001")
     assert blk["merged_into"] is None and "deleted" not in blk
     assert [b["node_id"] for b in tb.live_bindings(g)] == ["n1"]
+
+
+# ───────── ревью Fable R2-2: правка текста/рамки без привязки ─────────
+
+R22_RUN = [{"bbox": [10, 10, 60, 22], "text": "1OLAB1O", "confidence": .9,
+            "source": "yolo_surya"},
+           {"bbox": [300, 300, 360, 312], "text": "DN50", "confidence": .9,
+            "source": "yolo_surya"}]
+
+
+def _r22_sheet():
+    g = {"nodes": [], "links": []}
+    tb.merge_run(g, copy.deepcopy(R22_RUN))
+    return g, next(b for b in g["text_blocks"] if b["text"] == "1OLAB1O")
+
+
+def test_fable_r2_2_edited_text_survives_rerun():
+    """«1OLAB1O» исправлен на «10LAB10» без привязки — прогон не возвращает."""
+    g, blk = _r22_sheet()
+    blk["text"] = "10LAB10"
+    tb.mark_edited(blk)
+    run2 = copy.deepcopy(R22_RUN)
+    run2[0].update(bbox=[10, 10, 61, 22], confidence=.91)
+    tb.merge_run(g, run2)
+    assert _live_texts(g) == ["10LAB10", "DN50"]
+    # Прогон, не нашедший блок вовсе, правленый блок не хоронит.
+    tb.merge_run(g, run2[1:])
+    assert _live_texts(g) == ["10LAB10", "DN50"]
+
+
+def test_fable_r2_2_edited_frame_survives_rerun():
+    g, blk = _r22_sheet()
+    blk["bbox"] = [10.0, 10.0, 90.0, 22.0]          # оператор подтянул рамку
+    tb.mark_edited(blk)
+    tb.merge_run(g, copy.deepcopy(R22_RUN))
+    (kept,) = [b for b in g["text_blocks"] if b["id"] == blk["id"]]
+    assert kept["bbox"] == [10.0, 10.0, 90.0, 22.0]
+    assert kept["merged_into"] is None
+    # Неправленый блок прогон по-прежнему обновляет.
+    run2 = copy.deepcopy(R22_RUN)
+    run2[1]["text"] = "DN65"
+    tb.merge_run(g, run2)
+    assert _live_texts(g) == ["1OLAB1O", "DN65"]
+
+
+def test_fable_r2_2_edited_mark_round_trips_through_the_tab():
+    """Метка `edited` переживает загрузку/сохранение вкладки; у неправленых
+    блоков ключа нет (граф листа без правок не меняется)."""
+    g, blk = _r22_sheet()
+    tb.mark_edited(blk)
+    blocks, binds, deferred = tb.editor_view(g)
+    text_blocks, *_ = tb.graph_text_layer(blocks, binds, deferred=deferred)
+    by_id = {b["id"]: b for b in text_blocks}
+    assert by_id[blk["id"]].get("edited") is True
+    assert all("edited" not in b for i, b in by_id.items() if i != blk["id"])

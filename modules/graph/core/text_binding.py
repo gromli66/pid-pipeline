@@ -55,6 +55,11 @@ ORIGIN_AUTO = "auto"
 ORIGIN_OPERATOR = "operator"
 ORIGINS = (ORIGIN_AUTO, ORIGIN_OPERATOR)
 
+# Метка блока, текст или рамку которого правил оператор (обе двери: вкладка
+# привязки и OCR-слой). Повторный прогон такой блок не перезаписывает и не
+# хоронит — как привязанный оператором (ревью Fable R2-2).
+EDITED_KEY = "edited"
+
 DELETED_BY_OCR = "ocr"
 DELETED_BY_OPERATOR = "operator"
 
@@ -142,6 +147,7 @@ def legacy_rerun_blocked(graph: dict, *, raw_blocks: list[dict] | None = None,
                 if (b.get("source") or "") != "manual"
                 and ((b.get("source") or "") in _EDITOR_SOURCES
                      or not b.get("source")
+                     or b.get(EDITED_KEY)
                      or b.get("merged_into") is not None))
     renumbered = [b.get("id") for b in blocks] != [
         f"block_{i + 1}" for i in range(len(blocks))]
@@ -209,6 +215,12 @@ def sheet_place(block: dict):
     if not m:
         return None
     return [float(m.group(i)) for i in (2, 3, 4, 5)]
+
+
+def mark_edited(block: dict) -> dict:
+    """Пометить блок правкой оператора (текст или рамка)."""
+    block[EDITED_KEY] = True
+    return block
 
 
 def is_deleted(block: dict) -> bool:
@@ -333,9 +345,9 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
     Правила v3:
       * новый блок, совпавший по месту со старым, получает СТАРЫЙ id —
         привязки на нём остаются на месте без всякого переноса;
-      * у совпавшего блока, к которому есть привязка оператора, и у склейки
-        вкладки (`source = "merged"`) не меняется ничего: и текст, и рамку
-        уже выбрал оператор;
+      * у совпавшего блока, к которому есть привязка оператора, у склейки
+        вкладки (`source = "merged"`) и у блока, правленого оператором
+        (`edited`), не меняется ничего: и текст, и рамку уже выбрал оператор;
       * блок, удалённый оператором, остаётся удалённым; блок, удалённый
         прошлым прогоном, воскресает, если OCR снова его видит;
       * старый OCR-блок без пары — надгробие `deleted.by = "ocr"`, его
@@ -370,10 +382,12 @@ def merge_run(graph: dict, ocr_blocks: list[dict], *,
     bindings = list(graph.get("bindings") or [])
     operator_bound = {b.get("block_id") for b in bindings
                       if binding_origin(b) == ORIGIN_OPERATOR}
-    # Блоки, текст и рамку которых выбрал оператор: привязанные им и склейки
-    # вкладки (ревью Fable R2/R3). Прогон их не перезаписывает и не хоронит.
+    # Блоки, текст и рамку которых выбрал оператор: привязанные им, склейки
+    # вкладки и правленые в любой двери (ревью Fable R2/R3, R2-2). Прогон их
+    # не перезаписывает и не хоронит.
     operator_owned = operator_bound | {
-        b.get("id") for b in old if (b.get("source") or "") == "merged"}
+        b.get("id") for b in old
+        if (b.get("source") or "") == "merged" or b.get(EDITED_KEY)}
 
     cands = [(i, sheet_place(b)) for i, b in enumerate(old)]
     cands = [(i, p) for i, p in cands if p is not None]
@@ -506,6 +520,8 @@ def editor_view(graph: dict) -> tuple[list[dict], list[dict], list[dict]]:
             "confidence": tb.get("confidence", 0),
             "source": tb.get("source", "graph"),
         }
+        if tb.get(EDITED_KEY):
+            blk[EDITED_KEY] = True
         if is_deleted(tb):
             blk["merged_into"] = -1
             blk["deleted"] = dict(tb.get("deleted") or {})
@@ -592,6 +608,10 @@ def graph_text_layer(blocks: list[dict], bindings: list[dict], *,
             "source": block.get("source", "unknown"),
             "merged_into": None,
         })
+        if block.get(EDITED_KEY):
+            # Ключ — только у правленых: граф листа без правок не меняется.
+            active[-1][EDITED_KEY] = True
+            text_blocks[-1][EDITED_KEY] = True
     out_bindings: list[dict] = []
     for b in bindings:
         old_idx = b.get("ocr_block_idx")

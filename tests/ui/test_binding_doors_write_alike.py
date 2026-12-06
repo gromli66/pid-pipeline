@@ -154,3 +154,93 @@ def test_tab_shows_operator_binding_on_block_missed_by_rerun(tab, dialogs):
     assert out["bindings"] == g["bindings"]
     kept = next(b for b in out["text_blocks"] if b["id"] == a_id)
     assert kept["merged_into"] is None and "deleted" not in kept
+
+
+# ───────── ревью Fable R2-2: обе двери помечают правку оператора ─────────
+
+def _rerun_same(graph):
+    """Повторный прогон OCR, видящий лист как первый (рамка ±1 px)."""
+    run = copy.deepcopy(RUN1)
+    run[0]["bbox"] = [100, 100, 181, 114]
+    g = copy.deepcopy(graph)
+    tb.merge_run(g, run)
+    return g
+
+
+def test_tab_text_edit_survives_rerun(tab, dialogs, monkeypatch):
+    import ui.editors.ocr_binding_editor as obe
+
+    t, api = tab
+    g = _sheet()
+    a_id = _ids(g)["10LAC10AP001"]
+    _load_like_the_tab(t, g)
+    ed = t.editor
+    ia = next(i for i, b in enumerate(ed._ocr_blocks) if b["id"] == a_id)
+    monkeypatch.setattr(obe.QInputDialog, "getText",
+                        staticmethod(lambda *a, **k: ("10LAC10AP002", True)))
+    ed._edit_text(ia)
+    assert t._save_binding() is True
+    out = _rerun_same(api.uploads["graph"])
+    assert next(b for b in out["text_blocks"]
+                if b["id"] == a_id)["text"] == "10LAC10AP002"
+
+
+def test_tab_frame_move_survives_rerun(tab, dialogs):
+    t, api = tab
+    g = _sheet()
+    a_id = _ids(g)["10LAC10AP001"]
+    _load_like_the_tab(t, g)
+    ed = t.editor
+    ia = next(i for i, b in enumerate(ed._ocr_blocks) if b["id"] == a_id)
+    ed._drag_origin_bbox = list(ed._ocr_blocks[ia]["bbox"])
+    ed._drag_offset = (0.0, 0.0)
+    ed._commit_drag_pos(ia, 150.0, 117.0)           # центр сдвинут на +10/+10
+    moved = list(ed._ocr_blocks[ia]["bbox"])
+    assert t._save_binding() is True
+    out = _rerun_same(api.uploads["graph"])
+    assert next(b for b in out["text_blocks"]
+                if b["id"] == a_id)["bbox"] == moved
+
+
+class _LayerStub:
+    """Поверхность `OcrLayerMixin`, нужная правке текста и перемещению."""
+
+    def __init__(self, model):
+        self.model = model
+
+    def _ocr_push_snapshot(self, _label):
+        return object()
+
+    def _ocr_commit(self, _cmd):
+        pass
+
+    def refresh_ocr_layer(self):
+        pass
+
+    def _redraw_all(self):
+        pass
+
+    def update_status(self, _msg):
+        pass
+
+
+def test_ocr_layer_text_edit_and_move_survive_rerun(qapp, monkeypatch):
+    import ui.editors.ocr_layer_mixin as olm
+    from PySide6.QtWidgets import QInputDialog
+    from ui.editors.graph_data import GraphDataModel
+
+    g = _sheet()
+    ids = _ids(g)
+    a_id, b_id = ids["10LAC10AP001"], ids["10LAC20AA101"]
+    m = GraphDataModel()
+    m.text_blocks = copy.deepcopy(g["text_blocks"])
+    m.bindings = []
+    stub = _LayerStub(m)
+    monkeypatch.setattr(QInputDialog, "getText",
+                        staticmethod(lambda *a, **k: ("10LAC10AP002", True)))
+    olm.OcrLayerMixin.edit_ocr_block_text(stub, a_id)
+    olm.OcrLayerMixin.move_ocr_block(stub, b_id, 310.0, 210.0)
+    out = _rerun_same(dict(g, text_blocks=m.text_blocks, bindings=m.bindings))
+    by_id = {b["id"]: b for b in out["text_blocks"]}
+    assert by_id[a_id]["text"] == "10LAC10AP002"
+    assert by_id[b_id]["bbox"] == [310.0, 210.0, 390.0, 224.0]

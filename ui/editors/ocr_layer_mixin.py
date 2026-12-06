@@ -689,6 +689,8 @@ class OcrLayerMixin:
         x1, y1, x2, y2 = blk["bbox"]
         w, h = x2 - x1, y2 - y1
         blk["bbox"] = [new_x1, new_y1, new_x1 + w, new_y1 + h]
+        # Рамку выбрал оператор: повторный OCR её не вернёт (ревью R2-2).
+        text_binding.mark_edited(blk)
 
     def get_pending_ocr_boxes(self):
         """(ids, boxes) для пустых (не распознанных) активных блоков.
@@ -852,6 +854,8 @@ class OcrLayerMixin:
             return
         cmd = self._ocr_push_snapshot("Правка текста блока")
         blk["text"] = new
+        # Правка оператора: повторный OCR её не перезапишет (ревью R2-2).
+        text_binding.mark_edited(blk)
         binding = self.model.find_binding(block_id)
         if binding is not None:
             binding["text"] = new
@@ -908,6 +912,8 @@ class OcrLayerMixin:
                 if self._ocr_resize_cmd is None:
                     self._ocr_resize_cmd = self._ocr_push_snapshot("Размер блока")
                 b["bbox"] = [float(v) for v in new_bbox]
+                # Рамку выбрал оператор: повторный OCR её не вернёт (R2-2).
+                text_binding.mark_edited(b)
                 self._redraw_single_ocr_block(_bid)
                 # Привязанный блок «приклеен» к стороне цели: производная
                 # позиция могла сдвинуть bbox — вернуть ручки на фактическое
