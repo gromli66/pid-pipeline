@@ -397,6 +397,20 @@ class EnsembleDetector:
         else:
             img = binarize_for_yolo(image) if apply_grayscale else image
 
+        img_height, img_width = img.shape[:2]
+        # Один PIL-образ кадра на все модели (п. 46): раньше SAHI строил его
+        # заново в каждой модели (плюс .copy() кадра в NodeDetector.detect).
+        # Та же функция SAHI, что внутри get_sliced_prediction, → те же байты.
+        # Детекторы ансамбля — всегда SAHI без предобработки (_load_detectors).
+        frame = img
+        if all(isinstance(d, NodeDetector) and d.use_sahi and not d.apply_preprocessing
+               for d, _ in self._detectors):
+            from sahi.utils.cv import read_image_as_pil
+            frame = read_image_as_pil(img)
+            if img is not image:
+                # свой бинаризованный кадр дальше не нужен — только PIL-образ
+                del img
+
         # Собрать детекции от всех моделей
         all_model_detections = []
         per_model_results = []
@@ -409,7 +423,7 @@ class EnsembleDetector:
                       tile=cfg["tile_size"], weight=cfg["weight"]):
                 try:
                     dets = detector.detect(
-                        img,
+                        frame,
                         return_absolute=False,
                         apply_reverse_mapping=False,  # reverse mapping после слияния
                     )
@@ -455,7 +469,6 @@ class EnsembleDetector:
 
         # Добавить bbox в абсолютных координатах
         # (его проставляет одиночный NodeDetector; нужен resolve_overlaps и др.)
-        img_height, img_width = img.shape[:2]
         for det in merged:
             x1 = (det["x_center"] - det["width"] / 2) * img_width
             y1 = (det["y_center"] - det["height"] / 2) * img_height

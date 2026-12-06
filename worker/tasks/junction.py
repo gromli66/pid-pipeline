@@ -167,6 +167,7 @@ def task_detect_junctions(
             if img_bgr is None:
                 raise ArtifactMissingError(f"Cannot read image: {image_path}", stage="detecting_junctions")
             img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+            del img_bgr  # дальше только RGB (и визуализация из него) — п. 46
             h, w = img_rgb.shape[:2]
 
             pipe_mask = cv2.imread(str(pipe_mask_path), cv2.IMREAD_GRAYSCALE)
@@ -218,6 +219,8 @@ def task_detect_junctions(
                 nms_kernel=jcfg.nms_kernel,
                 use_amp=True,
             )
+        # Тепловые карты [2, H, W] float32 задаче не нужны — не держать до конца (п. 46)
+        result.pop("heatmaps", None)
 
         junctions = result["junction_points"]
         bridges = result["bridge_points"]
