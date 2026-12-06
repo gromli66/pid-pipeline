@@ -155,18 +155,24 @@ def test_rollback_during_layout_redispatches(world):
     assert _stage(world, world["stage_id"]) is StageStatus.SKIPPED
     assert world["revoked"] == ["task-old"]
 
-    # Старая задача доходит до записи — сторож её отклоняет, строка остаётся закрытой.
+    # Старая задача падает на записи холста (сторож), затем закрывает свою строку.
+    # Закрытие сторож пропускает (ревью Fable R1) — строка остаётся завершённой
+    # (FAILED поверх SKIPPED), обратно в RUNNING не возвращается. Гейт клиента
+    # смотрит последнюю строку LAYOUT по id — это новая задача.
     guard = world["guard"]
     guard.bind(str(world["uid"]), world["gen"])
     task_db = world["task_db"]
     old = task_db.get(ProcessingStage, world["stage_id"])
-    task_db.rollback()
-    old.fail("stale", None)
+    task_db.add(Artifact(diagram_uid=world["uid"], artifact_type="graph_canvas",
+                         file_path="x/graph/graph_canvas.json", file_size=1,
+                         mime_type="application/json"))
     with pytest.raises(guard.StaleGenerationError):
         task_db.commit()
     task_db.rollback()
+    old.fail("stale", None)
+    task_db.commit()
     guard.release()
-    assert _stage(world, world["stage_id"]) is StageStatus.SKIPPED
+    assert _stage(world, world["stage_id"]) in (StageStatus.SKIPPED, StageStatus.FAILED)
 
     # Ни одной незавершённой строки, кроме новой задачи.
     s = world["factory"]()
