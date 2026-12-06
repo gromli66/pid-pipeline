@@ -25,6 +25,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import Qt, QRectF
 
+from ui.editors.region_undo import DiffPatch, RectPatch
+
 # Значение по умолчанию. Держится в связке с растеризацией конвейера
 # (configs/projects/*/thermohydraulics.yaml → junction.square_size, дефолты 15
 # в трёх местах): «фикс 15» здесь верен, пока конфиг 15.
@@ -499,12 +501,12 @@ class SquareMaskEditor(QGraphicsView):
             if pixel.alpha() < threshold:
                 continue
 
-            self.undo_stack.append(("flood_fill", cls, mask.copy()))
-
-            # BFS flood fill
+            # BFS flood fill: сначала собрать область (только чтение) —
+            # visited не даёт вернуться в точку, поэтому порядок «собрать,
+            # потом обнулить» даёт ту же область, что обнуление на ходу.
             visited = set()
             queue = [(x, y)]
-            ptr = mask.bits()
+            ptr = mask.constBits()
             bpl = mask.bytesPerLine()
 
             while queue:
@@ -519,11 +521,23 @@ class SquareMaskEditor(QGraphicsView):
                     continue
 
                 visited.add((cx, cy))
-                ptr[idx] = ptr[idx + 1] = ptr[idx + 2] = ptr[idx + 3] = 0
                 queue.extend([
                     (cx + 1, cy), (cx - 1, cy),
                     (cx, cy + 1), (cx, cy - 1),
                 ])
+            del ptr
+
+            # Отмена — только bbox залитой области, не копия маски (п. 49)
+            xs = [p[0] for p in visited]
+            ys = [p[1] for p in visited]
+            patch = RectPatch.grab(mask, min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+            self.undo_stack.append(("flood_fill", cls, patch))
+
+            ptr = mask.bits()
+            for cx, cy in visited:
+                idx = cy * bpl + cx * 4
+                ptr[idx] = ptr[idx + 1] = ptr[idx + 2] = ptr[idx + 3] = 0
+            del ptr
 
             if cls == 1:
                 self._update_mask1_display()
@@ -556,33 +570,21 @@ class SquareMaskEditor(QGraphicsView):
             (self.squares_white if cls == 1 else self.squares_red).append(rect)
             self._update_status("Undo: квадрат восстановлен")
         elif action[0] == "flood_fill":
-            _, cls, old_mask = action
-            if cls == 1:
-                self.mask1_image = old_mask
-                self._update_mask1_display()
-            else:
-                self.mask2_image = old_mask
-                self._update_mask2_display()
+            _, cls, saved = action
+            self._restore_mask(cls, saved)
             self._update_status("Undo: маска восстановлена")
         elif action[0] == "delete_blob":
-            _, cls, old_mask, blob_data = action
-            if cls == 1:
-                self.mask1_image = old_mask
-                self._update_mask1_display()
-            else:
-                self.mask2_image = old_mask
-                self._update_mask2_display()
+            _, cls, saved, blob_data = action
+            self._restore_mask(cls, saved)
             blob_data["rect_item"] = None
             blob_data["confirmed"] = True
             self._blobs.append(blob_data)
             self._draw_blob_highlight(blob_data)
             self._update_status("Undo: пятно восстановлено")
         elif action[0] == "resize_squares":
-            _, old_mask1, old_mask2, rect_geoms, points, sizes = action
-            self.mask1_image = old_mask1
-            self.mask2_image = old_mask2
-            self._update_mask1_display()
-            self._update_mask2_display()
+            _, saved1, saved2, rect_geoms, points, sizes = action
+            self._restore_mask(1, saved1)
+            self._restore_mask(2, saved2)
             # Геометрия свежепоставленных квадратов живёт отдельно от масок —
             # снимка масок для отмены недостаточно.
             for rect, geom in rect_geoms:
@@ -592,17 +594,34 @@ class SquareMaskEditor(QGraphicsView):
             self._redetect_blobs()
             self._update_status("Undo: размер квадратов восстановлен")
         elif action[0] == "delete_all_blobs":
-            _, old_mask1, old_mask2, blobs_data = action
-            self.mask1_image = old_mask1
-            self.mask2_image = old_mask2
-            self._update_mask1_display()
-            self._update_mask2_display()
+            _, saved1, saved2, blobs_data = action
+            self._restore_mask(1, saved1)
+            self._restore_mask(2, saved2)
             for bd in blobs_data:
                 bd["rect_item"] = None
                 bd["confirmed"] = True
                 self._blobs.append(bd)
                 self._draw_blob_highlight(bd)
             self._update_status(f"Undo: {len(blobs_data)} пятен восстановлено")
+
+    def _restore_mask(self, cls: int, saved):
+        """Вернуть маску класса из записи отмены.
+
+        ``saved`` — полный снимок QImage (старый формат записи), кусок из
+        region_undo (пишется в текущую маску на месте, п. 49) или None
+        (действие эту маску не меняло).
+        """
+        if isinstance(saved, QImage):
+            if cls == 1:
+                self.mask1_image = saved
+            else:
+                self.mask2_image = saved
+        elif saved is not None:
+            saved.restore(self.mask1_image if cls == 1 else self.mask2_image)
+        if cls == 1:
+            self._update_mask1_display()
+        else:
+            self._update_mask2_display()
 
     # ==================== SAVE ====================
 
@@ -902,13 +921,8 @@ class SquareMaskEditor(QGraphicsView):
         if not confirmed:
             return
 
-        # Сохранить маски для undo (одна операция)
-        self.undo_stack.append((
-            "delete_all_blobs",
-            self.mask1_image.copy(),
-            self.mask2_image.copy(),
-            [b.copy() for b in confirmed],
-        ))
+        # Данные пятен для undo — до снятия подсветки (она сбрасывает confirmed)
+        blobs_data = [b.copy() for b in confirmed]
 
         # Очистить пиксели для каждого blob
         arr1 = _qimage_to_numpy(self.mask1_image)
@@ -921,6 +935,14 @@ class SquareMaskEditor(QGraphicsView):
             else:
                 arr2[y1:y2, x1:x2, :] = 0
             self._remove_blob_highlight(blob)
+
+        # Undo (одна операция) — только изменённые пиксели обеих масок (п. 49)
+        self.undo_stack.append((
+            "delete_all_blobs",
+            DiffPatch.capture(self.mask1_image, arr1),
+            DiffPatch.capture(self.mask2_image, arr2),
+            blobs_data,
+        ))
 
         self.mask1_image = _numpy_to_qimage(arr1)
         self.mask2_image = _numpy_to_qimage(arr2)
@@ -1058,13 +1080,17 @@ class SquareMaskEditor(QGraphicsView):
 
         # Undo: обе маски + геометрия свежепоставленных квадратов + центры.
         # Снимка масок недостаточно — rect-итемы живут отдельно от масок.
-        self.undo_stack.append((
+        # Маски — кусками (DiffPatch по классу, п. 49): слоты 1 и 2 записи
+        # заполняются в цикле ниже до замены маски; None — класс не менялся.
+        # Запись встаёт в стек сразу (как раньше) — список, чтобы заполнить.
+        undo_entry = [
             "resize_squares",
-            self.mask1_image.copy(), self.mask2_image.copy(),
+            None, None,
             [(r, QRectF(r.rect())) for r in rects],
             {c: list(self._points[c]) for c in (1, 2)},
             dict(self._applied_size),
-        ))
+        ]
+        self.undo_stack.append(undo_entry)
 
         changed = 0
         for cls in classes:
@@ -1089,6 +1115,7 @@ class SquareMaskEditor(QGraphicsView):
             for cx, cy in centers:
                 self._paint_square(arr, int(cx), int(cy), size, cls)
 
+            undo_entry[cls] = DiffPatch.capture(mask, arr)
             new_mask = _numpy_to_qimage(arr)
             if cls == 1:
                 self.mask1_image = new_mask
@@ -1147,11 +1174,13 @@ class SquareMaskEditor(QGraphicsView):
         cls = blob["cls"]
         mask = self.mask1_image if cls == 1 else self.mask2_image
 
-        # Сохранить для undo
-        self.undo_stack.append(("delete_blob", cls, mask.copy(), blob.copy()))
-
         # Очистить пиксели маски внутри bbox
         x1, y1, x2, y2 = blob["x1"], blob["y1"], blob["x2"], blob["y2"]
+
+        # Сохранить для undo — только bbox пятна, не копия маски (п. 49)
+        self.undo_stack.append(
+            ("delete_blob", cls, RectPatch.grab(mask, x1, y1, x2, y2), blob.copy())
+        )
         arr = _qimage_to_numpy(mask)
         arr[y1:y2, x1:x2, :] = 0  # прозрачный
         new_mask = _numpy_to_qimage(arr)
