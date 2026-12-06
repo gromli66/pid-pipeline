@@ -127,6 +127,20 @@ def task_run_ocr(self, diagram_uid: str):
         logger.info("OCR started for %s", diagram_uid)
         ocr_dir.mkdir(parents=True, exist_ok=True)
 
+        # Прежний сырой результат — ДО перезаписи: из него собран лист
+        # старого формата, и только по нему видна правка текста оператора без
+        # привязок (ревью Fable R1). `POST /ocr/start` сносит строку
+        # OCR_RESULT, файл остаётся на диске.
+        prior_ocr = None
+        prior_path = ocr_dir / "ocr_result.json"
+        if prior_path.exists():
+            try:
+                with open(prior_path, encoding="utf-8") as f:
+                    prior_ocr = json.load(f)
+            except (OSError, ValueError) as exc:
+                logger.warning("[%s] прежний OCR %s не прочитан: %s",
+                               diagram_uid, prior_path, exc)
+
         # === П2: ЧИСТЫЙ OCR — доменная детекция YOLO (тайлинг+merge) + Surya из коробки ===
         # Старый путь (профили/конфиг/reclustering/маски/3 итерации) отключён.
         # Логика: modules/ocr/pipeline_clean.py. Модель детекции — TEXT_YOLO_WEIGHTS.
@@ -209,9 +223,13 @@ def task_run_ocr(self, diagram_uid: str):
             if graph_art:
                 # `new_run=True`: результат свежий — повторный прогон
                 # сопоставляется со старым по месту (привязка v3, п. 23).
+                tab_saved = db.query(Artifact).filter(
+                    Artifact.diagram_uid == diagram_uid,
+                    Artifact.artifact_type == ArtifactType.OCR_BINDING,
+                ).first() is not None
                 n_merged = merge_ocr_result_into_graph(
                     storage_path / graph_art.file_path, ocr_result_path,
-                    new_run=True,
+                    new_run=True, prior_ocr=prior_ocr, tab_saved=tab_saved,
                 )
                 if n_merged:
                     logger.info("[%s] merged %d OCR blocks into graph", diagram_uid, n_merged)

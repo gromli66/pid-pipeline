@@ -66,7 +66,36 @@ async def _rerun_blocked_reason(uid: UUID, db: AsyncSession) -> str | None:
         return None
     if not isinstance(graph, dict):
         return None
-    return text_binding.legacy_rerun_blocked(graph)
+    if text_binding.format_of(graph) != "legacy":
+        return None
+    # Старый лист: правка оператора видна и без привязок — по расхождению с
+    # сырым OCR, из которого лист собран (ревью Fable R1). Нет сырого OCR —
+    # в пользу оператора решает след сохранения вкладки (OCR_BINDING).
+    raw_blocks = None
+    res = await db.execute(select(Artifact).where(
+        Artifact.diagram_uid == uid,
+        Artifact.artifact_type == ArtifactType.OCR_RESULT,
+    ))
+    ocr_art = res.scalar_one_or_none()
+    if ocr_art is not None:
+        ocr_path = StorageService().base_path / ocr_art.file_path
+        try:
+            from app.services.ocr_graph_merge import ocr_target_blocks
+            ocr = json.loads(await asyncio.to_thread(ocr_path.read_text,
+                                                     "utf-8"))
+            if isinstance(ocr, dict):
+                raw_blocks = ocr_target_blocks(ocr)
+        except (OSError, ValueError) as exc:
+            logger.warning("[%s] сырой OCR %s не прочитан, сверка правок "
+                           "старого листа — по следу вкладки: %s",
+                           uid, ocr_path, exc)
+    res = await db.execute(select(Artifact).where(
+        Artifact.diagram_uid == uid,
+        Artifact.artifact_type == ArtifactType.OCR_BINDING,
+    ))
+    tab_saved = res.scalar_one_or_none() is not None
+    return text_binding.legacy_rerun_blocked(
+        graph, raw_blocks=raw_blocks, tab_saved=tab_saved)
 
 # Статусы, при которых у привязки подписей есть что сохранять: граф уже
 # проверен, `graph_validated.json` существует. Набор — весь «хвост» конвейера

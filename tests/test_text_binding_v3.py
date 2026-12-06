@@ -516,3 +516,149 @@ def test_tab_raw_ids_match_server_and_block_a_second_merge(tmp_path):
     _write(p, _ocr(raw))
     assert merge_ocr_result_into_graph(gp, p) == 0
     assert _read(gp) == g
+
+
+# ───────────────────── ревью Fable (R1–R3): данные оператора ─────────────────────
+#
+# Принцип: повторный OCR не теряет правок оператора. Сомнение — в пользу
+# оператора: старый лист со следами правок вкладки не перепрогоняется, блок
+# склейки и блок с привязкой оператора прогон не перезаписывает и не хоронит.
+
+R1_TAB_EDITED = [
+    # Текст исправлен во вкладке — источник остался OCR-ный.
+    {"id": "block_1", "bbox": [10, 10, 60, 22], "text": "10LAB10 ИСПРАВЛЕНО",
+     "confidence": .9, "source": "yolo_surya", "merged_into": None},
+    # Нарисован во вкладке (редактор не ставит source -> "unknown").
+    {"id": "block_2", "bbox": [200, 10, 260, 22],
+     "text": "НАРИСОВАНО ВО ВКЛАДКЕ", "confidence": 1.0, "source": "unknown",
+     "merged_into": None},
+    # Склейка «A» + «B» во вкладке.
+    {"id": "block_3", "bbox": [300, 10, 400, 22], "text": "A B",
+     "confidence": .9, "source": "merged", "merged_into": None},
+]
+R1_OCR = [
+    {"bbox": [10, 10, 60, 22], "text": "1OLAB1O", "confidence": .9,
+     "source": "yolo_surya"},
+    {"bbox": [300, 10, 340, 22], "text": "A", "confidence": .9,
+     "source": "yolo_surya"},
+    {"bbox": [350, 10, 400, 22], "text": "B", "confidence": .9,
+     "source": "yolo_surya"},
+    {"bbox": [500, 10, 540, 22], "text": "МУСОР, УДАЛЁННЫЙ ОПЕРАТОРОМ",
+     "confidence": .9, "source": "yolo_surya"},
+]
+
+
+def _legacy_raw_graph(raw):
+    """Старый лист, как его оставило слияние до v3: block_N по выдаче OCR."""
+    return {"nodes": NODES, "links": [], "bindings": [], "text_blocks": [
+        {"id": f"block_{i + 1}", "bbox": [float(v) for v in b["bbox"]],
+         "text": b["text"], "confidence": float(b["confidence"]),
+         "source": b.get("source") or "target", "merged_into": None}
+        for i, b in enumerate(raw)]}
+
+
+def test_fable_r1_legacy_tab_edits_without_bindings_block_rerun(tmp_path):
+    """Сценарий ревью: правки вкладки без привязок — прогон их не стирает."""
+    gp = tmp_path / "graph_validated.json"
+    legacy = {"nodes": [], "links": [], "bindings": [],
+              "text_blocks": copy.deepcopy(R1_TAB_EDITED)}
+    _write(gp, legacy)
+    assert tb.legacy_rerun_blocked(legacy)
+    assert "старом формате" in tb.legacy_rerun_blocked(legacy)
+    assert _run(tmp_path, gp, R1_OCR, "ocr2") == 0
+    assert _read(gp) == legacy                      # граф не тронут
+    with pytest.raises(tb.LegacyRerunBlocked):
+        tb.merge_run(copy.deepcopy(legacy), R1_OCR)
+
+
+def test_fable_r1_legacy_text_fix_is_seen_against_raw_ocr(tmp_path):
+    """Исправлен только текст (source OCR-ный): видно по сырому OCR."""
+    raw = [dict(b, text=t) for b, t in zip(
+        RUN1, ("10LAC10AP001", "1OLAC2OAA1O1", "10LAC30BB001"))]
+    g = _legacy_raw_graph(raw)
+    assert tb.legacy_rerun_blocked(g, raw_blocks=raw) is None   # без правок
+    g["text_blocks"][1]["text"] = "10LAC20AA101"     # оператор поправил
+    assert tb.legacy_rerun_blocked(g, raw_blocks=raw)
+    # Сырого OCR нет, но вкладка лист сохраняла — сомнение в пользу оператора.
+    assert tb.legacy_rerun_blocked(g, tab_saved=True)
+
+    gp = tmp_path / "graph_validated.json"
+    _write(gp, g)
+    p = tmp_path / "ocr_new.json"
+    _write(p, _ocr(RUN1))
+    assert merge_ocr_result_into_graph(gp, p, new_run=True,
+                                       prior_ocr=_ocr(raw)) == 0
+    assert _read(gp) == g
+
+
+def test_fable_r1_legacy_deleted_block_is_an_edit():
+    """Удалённый во вкладке блок — дыра в нумерации block_N."""
+    g = _legacy_raw_graph(RUN1)
+    assert tb.legacy_rerun_blocked(g) is None
+    del g["text_blocks"][1]                          # block_1, block_3
+    assert tb.legacy_rerun_blocked(g)
+
+
+def test_fable_r1_legacy_without_edits_still_migrates(tmp_path):
+    """Лист без правок: сырой OCR совпал, вкладка сохраняла без правок."""
+    raw = copy.deepcopy(RUN1)
+    g = _legacy_raw_graph(raw)
+    assert tb.legacy_rerun_blocked(g, raw_blocks=raw, tab_saved=True) is None
+    gp = tmp_path / "graph_validated.json"
+    _write(gp, g)
+    p = tmp_path / "ocr_new.json"
+    _write(p, _ocr(list(reversed(RUN1))))
+    assert merge_ocr_result_into_graph(gp, p, new_run=True, prior_ocr=_ocr(raw),
+                                       tab_saved=True) == 3
+    assert tb.is_v3(_read(gp))
+
+
+class _DBArtifacts(_DB):
+    """`_DB` + артефакты OCR_RESULT / OCR_BINDING."""
+
+    def __init__(self, diagram, graph_art, ocr_art=None, binding_art=None):
+        super().__init__(diagram, graph_art)
+        self.ocr_art, self.binding_art = ocr_art, binding_art
+
+    async def execute(self, stmt):
+        from app.models import ArtifactType, Diagram
+        if stmt.column_descriptions[0]["entity"] is Diagram:
+            return _Res(self.diagram)
+        kind = stmt.compile().params.get("artifact_type_1")
+        return _Res({ArtifactType.GRAPH_VALIDATED: self.graph_art,
+                     ArtifactType.OCR_RESULT: self.ocr_art,
+                     ArtifactType.OCR_BINDING: self.binding_art}.get(kind))
+
+
+def test_fable_r1_server_refuses_rerun_on_legacy_text_fix(tmp_path,
+                                                          monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    raw = copy.deepcopy(RUN1)
+    g = _legacy_raw_graph(raw)
+    g["text_blocks"][0]["text"] = "10LAC10AP001 (правка)"
+    api_ocr, db0 = _server(tmp_path, monkeypatch, g)
+    _write(tmp_path / "ocr_result.json", _ocr(raw))
+    ocr_art = SimpleNamespace(file_path="ocr_result.json")
+    db = _DBArtifacts(db0.diagram, db0.graph_art, ocr_art=ocr_art)
+    uid = uuid.uuid4()
+    assert "старом формате" in asyncio.run(
+        api_ocr.get_ocr_status(uid, db))["rerun_blocked"]
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(api_ocr.start_ocr(uid, db))
+    assert exc.value.status_code == 409
+    assert db.deleted == []
+
+    # Сырого OCR нет, а вкладка лист сохраняла — тоже запрет.
+    db = _DBArtifacts(db0.diagram, db0.graph_art,
+                      binding_art=SimpleNamespace(file_path="b.json"))
+    assert asyncio.run(api_ocr.get_ocr_status(uid, db))["rerun_blocked"]
+
+    # Без правок (сырой OCR совпал) — прогон разрешён, даже после вкладки.
+    _write(tmp_path / "graph_validated.json", _legacy_raw_graph(raw))
+    db = _DBArtifacts(db0.diagram, db0.graph_art, ocr_art=ocr_art,
+                      binding_art=SimpleNamespace(file_path="b.json"))
+    assert asyncio.run(api_ocr.get_ocr_status(uid, db))["rerun_blocked"] \
+        is None

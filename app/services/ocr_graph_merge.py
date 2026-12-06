@@ -63,6 +63,8 @@ def merge_ocr_result_into_graph(
     ocr_result_path: PathLike,
     force: bool = False,
     new_run: bool = False,
+    prior_ocr: dict | None = None,
+    tab_saved: bool = False,
 ) -> int:
     """Слить блоки из ocr_result.json в graph["text_blocks"].
 
@@ -70,6 +72,9 @@ def merge_ocr_result_into_graph(
     `new_run=True` — зовёт конец OCR-таска: результат свежий, и лист старого
     формата без правок оператора законно переводится в v3. `force` — то же
     для старого листа без нового прогона (ручные инструменты).
+    `prior_ocr` — прежний сырой ocr_result (из него собран старый лист),
+    `tab_saved` — вкладка привязки лист сохраняла: по ним видны правки
+    старого листа без привязок (`text_binding.legacy_rerun_blocked`).
     """
     graph_path = Path(graph_path)
     ocr_result_path = Path(ocr_result_path)
@@ -100,7 +105,11 @@ def merge_ocr_result_into_graph(
         return 0  # этот результат OCR уже влит — номер прогона не тратим
 
     try:
-        stats = text_binding.merge_run(graph, src_blocks)
+        raw_prior = (ocr_target_blocks(prior_ocr)
+                     if isinstance(prior_ocr, dict) else None)
+        stats = text_binding.merge_run(graph, src_blocks,
+                                       raw_blocks=raw_prior,
+                                       tab_saved=tab_saved)
     except text_binding.LegacyRerunBlocked as exc:
         # Сюда доходит только мимо гейта `POST /ocr/start` (прямой вызов
         # задачи, гонка). Граф не трогаем: правки оператора дороже свежего

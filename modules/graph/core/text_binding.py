@@ -97,30 +97,77 @@ def current_run(graph: dict) -> int:
         return 0
 
 
-def legacy_rerun_blocked(graph: dict) -> str | None:
+# Источники блоков, которых сырой OCR не выдаёт: их пишет вкладка «Привязка
+# подписей» (склейка — "merged", нарисованный/разрезанный блок — "unknown"),
+# OCR-слой ручной правки ("manual") или чтение графа ("graph").
+_EDITOR_SOURCES = ("merged", "unknown", "manual", "graph")
+
+
+def _layer_sig(blocks) -> list:
+    """Подпись слоя для сверки с сырым OCR: рамка и текст в порядке выдачи."""
+    out = []
+    for b in blocks or []:
+        bbox = b.get("bbox") or []
+        try:
+            box = tuple(round(float(v), 2) for v in bbox)
+        except (TypeError, ValueError):
+            box = ()
+        out.append((box, str(b.get("text") or "")))
+    return out
+
+
+def legacy_rerun_blocked(graph: dict, *, raw_blocks: list[dict] | None = None,
+                         tab_saved: bool = False) -> str | None:
     """Причина запрета повторного OCR (по-русски, для оператора) или None.
 
-    Запрет — только на листе старого формата и только при правках оператора:
-    привязках (до v3 их писал лишь оператор — авто-привязок в графе не было)
-    или блоках, нарисованных руками. Без правок повторный прогон законно
-    переводит лист в v3: терять нечего.
+    Запрет — только на листе старого формата и только при правках оператора.
+    Старое слияние клало сырой OCR как есть (`block_1..N` по выдаче, источник
+    OCR-ный), поэтому правкой считается ЛЮБОЙ след расхождения с ним:
+      * привязки (до v3 их писал лишь оператор — авто-привязок в графе не было);
+      * блоки, которых OCR не выдаёт (ручные, склейки, нарисованные во
+        вкладке), и блоки, помеченные слитыми/удалёнными;
+      * дыры и перестановки в нумерации `block_N` (удаление во вкладке);
+      * `raw_blocks` (сырой OCR, из которого лист собран, `[{bbox, text}]`)
+        — рамки/тексты расходятся с ним (исправленный текст);
+      * сырого OCR нет, но вкладка лист сохраняла (`tab_saved`) — проверить
+        нечем, сомнение в пользу оператора.
+    Без правок повторный прогон законно переводит лист в v3: терять нечего.
     """
     if format_of(graph) != "legacy":
         return None
+    blocks = graph.get("text_blocks") or []
     n_bind = len(graph.get("bindings") or [])
-    n_manual = sum(1 for b in graph.get("text_blocks") or []
-                   if (b.get("source") or "") == "manual")
-    if not n_bind and not n_manual:
+    n_manual = sum(1 for b in blocks if (b.get("source") or "") == "manual")
+    n_tab = sum(1 for b in blocks
+                if (b.get("source") or "") != "manual"
+                and ((b.get("source") or "") in _EDITOR_SOURCES
+                     or not b.get("source")
+                     or b.get("merged_into") is not None))
+    renumbered = [b.get("id") for b in blocks] != [
+        f"block_{i + 1}" for i in range(len(blocks))]
+    differs = (raw_blocks is not None
+               and _layer_sig(blocks) != _layer_sig(raw_blocks))
+    unverifiable = raw_blocks is None and tab_saved
+    if not (n_bind or n_manual or n_tab or renumbered or differs
+            or unverifiable):
         return None
     what = []
     if n_bind:
         what.append(f"привязок: {n_bind}")
     if n_manual:
         what.append(f"ручных блоков: {n_manual}")
+    if n_tab:
+        what.append(f"блоков, изменённых во вкладке: {n_tab}")
+    if renumbered:
+        what.append("блоки удалены или переставлены")
+    if differs:
+        what.append("текст или рамки блоков исправлены")
+    if unverifiable and not what:
+        what.append("лист сохранялся во вкладке «Привязка подписей»")
     return ("Повторное распознавание недоступно: привязка подписей на этом "
             "листе сделана в старом формате (" + ", ".join(what) + "). "
             "Новый прогон OCR переставил бы блоки, и правки оператора "
-            "уехали бы на чужие подписи.")
+            "уехали бы на чужие подписи или пропали бы.")
 
 
 # ───────────────────────── id блоков ─────────────────────────
@@ -274,11 +321,14 @@ def _fresh_block(src: dict, block_id: str) -> dict:
     }
 
 
-def merge_run(graph: dict, ocr_blocks: list[dict]) -> dict:
+def merge_run(graph: dict, ocr_blocks: list[dict], *,
+              raw_blocks: list[dict] | None = None,
+              tab_saved: bool = False) -> dict:
     """Влить блоки нового прогона OCR в граф. Мутирует `graph`, -> статистика.
 
     `ocr_blocks` — `[{bbox, text, confidence, source}]` в координатах листа.
-    Лист старого формата с правками оператора -> `LegacyRerunBlocked`.
+    Лист старого формата с правками оператора -> `LegacyRerunBlocked`
+    (`raw_blocks`/`tab_saved` — см. `legacy_rerun_blocked`).
 
     Правила v3:
       * новый блок, совпавший по месту со старым, получает СТАРЫЙ id —
@@ -291,7 +341,8 @@ def merge_run(graph: dict, ocr_blocks: list[dict]) -> dict:
         авто-привязки снимаются, привязки оператора остаются в файле;
       * ручные блоки оператора прогон не трогает.
     """
-    reason = legacy_rerun_blocked(graph)
+    reason = legacy_rerun_blocked(graph, raw_blocks=raw_blocks,
+                                  tab_saved=tab_saved)
     if reason:
         raise LegacyRerunBlocked(reason)
 
