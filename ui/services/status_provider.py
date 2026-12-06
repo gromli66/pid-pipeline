@@ -15,7 +15,7 @@ import logging
 import threading
 from typing import Optional, Set
 
-from PySide6.QtCore import QObject, Qt, Signal, QTimer, Slot
+from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal, QTimer, Slot
 
 from ui.services.api_client import APIClient, DiagramStatusInfo, DiagramStatus, APIError
 
@@ -83,6 +83,26 @@ class StatusProvider(QObject):
         self._epoch_counter = itertools.count(1)
         self._poll_thread: Optional[threading.Thread] = None
 
+        # Закрытие (red-team п. 42): выход клиента или снос провайдера во
+        # время опроса. Нить проверяет `_closed` и испускает ответ ПОД ОДНИМ
+        # замком с тем, кто закрывает, — после закрытия она объекта Qt не
+        # трогает вовсе. Раньше защитой был только перехват `RuntimeError`
+        # на `emit`, то есть обращение к уже сносимому объекту из чужого потока.
+        self._closed = threading.Event()
+        self._emit_lock = threading.Lock()
+        closed, lock = self._closed, self._emit_lock
+
+        def _close_on_destroy(*_):
+            # Получатель — питонья функция без `self`: обёртка провайдера
+            # в этот момент уже наполовину снесена.
+            with lock:
+                closed.set()
+
+        self.destroyed.connect(_close_on_destroy)
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.shutdown)
+
         self._poll_result.connect(self._on_poll_result, Qt.QueuedConnection)
 
         self._timer = QTimer(self)
@@ -114,6 +134,22 @@ class StatusProvider(QObject):
         self._epoch.clear()
         self._timer.stop()
 
+    def shutdown(self) -> None:
+        """Выход клиента: опрос остановлен, ответ «в полёте» не испускается.
+
+        Нить опроса не ждём: она может стоять в сетевом вызове до таймаута
+        клиента, а выход не должен её ждать. Она daemon и ничего не пишет —
+        только читает статус; после закрытия она молча уходит.
+        """
+        if self._closed.is_set():
+            return
+        self._timer.stop()
+        with self._emit_lock:
+            self._closed.set()
+        in_flight = self._poll_thread is not None and self._poll_thread.is_alive()
+        logger.info("опрос статуса остановлен (выход клиента), запрос в полёте: %s",
+                    "да" if in_flight else "нет")
+
     def is_watching(self, uid: str) -> bool:
         return uid in self._watched_uids
 
@@ -132,6 +168,8 @@ class StatusProvider(QObject):
         Пока предыдущий опрос не вернулся (сервер висит), новый не начинается:
         тики таймера пропускаются, запросы не копятся.
         """
+        if self._closed.is_set():
+            return
         if self._poll_thread is not None and self._poll_thread.is_alive():
             logger.debug("Опрос статуса: прошлый ещё в полёте, тик пропущен")
             return
@@ -151,7 +189,10 @@ class StatusProvider(QObject):
         Порядок прежний: по uid подряд `get_status`, затем `get_stages`; при
         отказе статуса стадии не запрашиваются.
         """
+        closed, lock = self._closed, self._emit_lock
         for uid, epoch in batch:
+            if closed.is_set():
+                return
             # Снят/перевзведён, пока ждали предыдущий uid — не ходить зря.
             # (Чтение словаря из нити атомарно под GIL; решение всё равно
             # принимает GUI-поток в `_on_poll_result`.)
@@ -169,13 +210,21 @@ class StatusProvider(QObject):
                 # остальных uid; теперь — след с uid и сигнал ошибки читателю.
                 logger.exception("Опрос статуса %s упал вне APIError", uid)
                 error = f"{type(exc).__name__}: {exc}"
-            try:
-                self._poll_result.emit(epoch, uid, status_info, stages, error)
-            except RuntimeError as exc:
-                # Провайдер снесён, пока шёл запрос (выход из клиента).
-                logger.warning("Опрос статуса %s: результат некуда отдать (%s)",
-                               uid, exc)
-                return
+            with lock:
+                if closed.is_set():
+                    # Выход клиента / снос провайдера, пока шёл запрос.
+                    logger.debug("Опрос статуса %s: провайдер закрыт, ответ "
+                                 "отброшен", uid[:8])
+                    return
+                try:
+                    self._poll_result.emit(epoch, uid, status_info, stages, error)
+                except RuntimeError as exc:
+                    # Не должно случаться: снос закрывает провайдер под этим
+                    # же замком раньше, чем объект Qt исчезнет. Оставлено
+                    # второй линией и громко — это был бы новый путь сноса.
+                    logger.warning("Опрос статуса %s: результат некуда отдать (%s)",
+                                   uid, exc)
+                    return
 
     @Slot(int, str, object, object, object)
     def _on_poll_result(self, epoch: int, uid: str, status_info, stages,
