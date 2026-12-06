@@ -213,6 +213,7 @@ class AppearanceMixin:
     """
 
     _appearance_panel = None
+    _bg_darkness_timer = None
 
     def toggle_appearance_panel(self):
         if self._appearance_panel is None:
@@ -224,6 +225,9 @@ class AppearanceMixin:
 
     def reset_appearance(self):
         """Очистить настройки оформления диаграммы и вернуть исходный вид."""
+        # Взведённый debounce затемнения иначе применил бы старое значение
+        # поверх сброса (ревью Fable R1).
+        self._stop_bg_darkness_timer()
         UISettings.instance().clear_appearance(self.uid)
         self.apply_default_appearance()
         if self._appearance_panel is not None:
@@ -258,7 +262,16 @@ class AppearanceMixin:
     def _build_appearance_controls(self, panel: AppearancePanel):
         self._add_bg_darkness_slider(panel)
 
+    def _stop_bg_darkness_timer(self):
+        timer = self._bg_darkness_timer
+        if timer is None:
+            return
+        self._bg_darkness_timer = None
+        timer.stop()
+        timer.deleteLater()
+
     def _add_bg_darkness_slider(self, panel: AppearancePanel):
+        self._stop_bg_darkness_timer()
         s = UISettings.instance()
         cur = int(round(s.get_appearance(self.uid, "bg_darkness", 60.0)))
 
