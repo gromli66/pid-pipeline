@@ -5,11 +5,11 @@
   визуализации `save()`), значение — то же, что раньше считал build();
 * `PID_GRAPH_SKIP_RAW_DUMP=1` — `graph_raw_preprocess.json` не пишется; флаг не
   задан — пишется, как раньше; `graph.json` от флага не зависит;
-* эталоны md5 `graph.json`/`graph_raw_preprocess.json` сняты кодом `06e1e74`
-  (до срезов п. 43) на синтетических листах `tests/graph_synth.py` — объекты на
-  краю листа и вплотную, мосты, napravlenie, пустые маски, растры фикстур графа.
+* выход побайтно равен выходу кода `06e1e74` (до срезов п. 43) в ТОЙ ЖЕ среде
+  (`git archive`, отдельные процессы) на синтетических листах `tests/graph_synth.py`
+  — объекты на краю листа и вплотную, мосты, napravlenie, пустые маски, растры
+  фикстур графа; без git/коммита базы — skip.
 """
-import hashlib
 import os
 import sys
 from pathlib import Path
@@ -146,31 +146,24 @@ def test_px_counts_like_np_sum():
 
 
 # --------------------------------------------------------------------------- #
-# Эталоны: md5 выхода кода 06e1e74 (до срезов п. 43) на тех же входах.
-# Сняты стендом второго захода роя (SWARM_REPORT.md: «как проверено»):
-# обе рабочие копии, отдельные процессы, параметры worker/tasks/graph.py.
+# Побайтность с кодом 06e1e74 (до срезов п. 43) В ТОЙ ЖЕ среде.
+# Замороженные md5 зависели от numpy/cv2/scipy среды съёмки (ревью Fable R1):
+# в другой среде их не давал и сам код 06e1e74. Поэтому код базы достаётся
+# `git archive 06e1e74 modules` во временный каталог, и обе копии собирают граф
+# одних и тех же входов в ОТДЕЛЬНЫХ процессах функцией стенда
+# `tools/graph_build_parity.py::run_one` (параметры worker/tasks/graph.py);
+# сравниваются байты graph.json, graph_raw_preprocess.json, verbose-вывода и
+# md5 массивов результата (вкл. ленивые labeled_nodes/original_image).
+# Здесь только малые случаи (секунды); большие — стендом: --set full|redteam|big.
 # --------------------------------------------------------------------------- #
-GOLDEN = {
-    'synth:120:90:0:0': {"graph.json": '7f0fefe644b1374337d92e3d1cea0603',
-        "graph_raw_preprocess.json": 'e515528c30fb478b1fd61e0ab9027338'},
-    'synth:777:1003:1:0': {"graph.json": 'dcf172a2bc6bae5622bddad4f1eb34f4',
-        "graph_raw_preprocess.json": '8a8d7373213640782b16d84097f847dd'},
-    'synth:1500:2000:0:0': {"graph.json": 'a300d7aeb09b14afd5af87a537380a5d',
-        "graph_raw_preprocess.json": 'b3e8ca4234e2808e97d05d55cc7614fa'},
-    'synth:300:400:5:2': {"graph.json": 'ae5fe0cae3d9ed02f63aee7dd1a41a4d',
-        "graph_raw_preprocess.json": '3de91e72bf70c210fd78b3f4e077e4bd'},
-    'empty:equipment+connection': {"graph.json": 'c9886eb21af8b6dee4e648dec35ecb40',
-        "graph_raw_preprocess.json": '9bd6743225f993708106d24d1e4785bb'},
-    'empty:equipment+connection+bridge+skeleton': {"graph.json": 'ba1adeaa8740ee2949ef313ec8fac889',
-        "graph_raw_preprocess.json": '3bf4ee99583798382783b922fc5a65d1'},
-    'fixture:d74eb9f1:0': {"graph.json": '010b74897b581cfcfeb7c55840998ee3',
-        "graph_raw_preprocess.json": '656492293843c9fbbcfa0f3bcdff7afd'},
-    'fixture:089feca2:1': {"graph.json": 'da27e88afc1100fb7484bc55b4a5668c',
-        "graph_raw_preprocess.json": '2c2ec0ea3e93a0d03778933a0dc7fa50'},
-}
+BASE_COMMIT = "06e1e74"
+CASES = ('synth:120:90:0:0', 'synth:777:1003:1:0', 'synth:1500:2000:0:0', 'synth:300:400:5:2',
+         'empty:equipment+connection', 'empty:equipment+connection+bridge+skeleton',
+         'fixture:d74eb9f1:0', 'fixture:089feca2:1')
+PARITY_FILES = ("graph/graph.json", "graph/graph_raw_preprocess.json", "stdout.txt", "arrays.txt")
 
 
-def _case_inputs(name, tmp_path):
+def _case_inputs(name, d):
     kind, *rest = name.split(":")
     if kind == "synth":
         h, w, seed, dil = (int(x) for x in rest)
@@ -181,14 +174,73 @@ def _case_inputs(name, tmp_path):
     else:   # fixture
         masks, anns, orig = gs.rasterize_graph_fixture(REPO / "tests/fixtures/graph" / f"{rest[0]}.json")
         dil = int(rest[1])
-    return gs.write_inputs(tmp_path / "in", masks, anns, orig), dil
+    gs.write_inputs(d, masks, anns, orig)
+    return dil
 
 
-@pytest.mark.parametrize("name", sorted(GOLDEN))
-def test_golden_graph_vs_06e1e74(name, tmp_path, monkeypatch):
-    monkeypatch.delenv("PID_GRAPH_SKIP_RAW_DUMP", raising=False)
-    d, dil = _case_inputs(name, tmp_path)
-    gs.build_and_save(REPO, d, node_dilation=dil)
-    for f, md5 in GOLDEN[name].items():
-        got = hashlib.md5((d / "graph" / f).read_bytes()).hexdigest()
-        assert got == md5, f"{name} {f}: {got} != {md5} (эталон 06e1e74)"
+def _base_tree(dst):
+    """Код 06e1e74 (`modules/`) в dst; причина пропуска строкой, если достать нельзя."""
+    import shutil
+    import subprocess
+    import tarfile
+    git = shutil.which("git")
+    if git is None:
+        return "git не найден в PATH"
+    run = lambda *a, **kw: subprocess.run([git, "-C", str(REPO), *a], capture_output=True, **kw)
+    p = run("rev-parse", "--git-dir")
+    if p.returncode:
+        return f"{REPO} не git-репозиторий: {p.stderr.decode(errors='replace').strip()}"
+    if run("cat-file", "-e", f"{BASE_COMMIT}^{{commit}}").returncode:
+        return f"коммит {BASE_COMMIT} недоступен (мелкий клон?) — git fetch --unshallow"
+    tar = dst.parent / "base.tar"
+    p = run("archive", "--format=tar", "-o", str(tar), BASE_COMMIT, "modules")
+    if p.returncode:
+        return f"git archive {BASE_COMMIT} modules: {p.stderr.decode(errors='replace').strip()}"
+    with tarfile.open(tar) as t:
+        t.extractall(dst, filter="data")
+    return None
+
+
+def _run_copy(repo, dirs, cwd):
+    """Собрать все случаи кодом `repo` в одном отдельном процессе."""
+    import subprocess
+    code = ("import sys, json; sys.path.insert(0, sys.argv[1]); import graph_build_parity as p\n"
+            "for d, dil in json.loads(sys.argv[3]): p.run_one(sys.argv[2], d, dil, False)\n")
+    import json
+    env = dict(os.environ, MPLBACKEND="Agg")
+    env.pop("PID_GRAPH_SKIP_RAW_DUMP", None)
+    return subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(REPO / "tools"), str(repo),
+                           json.dumps(dirs)], capture_output=True, text=True, cwd=str(cwd), env=env)
+
+
+@pytest.fixture(scope="module")
+def parity_runs(tmp_path_factory):
+    import shutil
+    root = tmp_path_factory.mktemp("parity_06e1e74")
+    base = root / "base"
+    base.mkdir()
+    why = _base_tree(base)
+    if why:
+        pytest.skip(f"побайтность с {BASE_COMMIT} не проверить: {why}")
+    dils = {}
+    for k, name in enumerate(CASES):
+        src = root / f"c{k}" / "in"
+        dils[name] = _case_inputs(name, src)
+        for tag in ("base", "new"):
+            shutil.copytree(src, root / f"c{k}" / tag)
+    for tag, repo in (("base", base), ("new", REPO)):
+        dirs = [(str(root / f"c{k}" / tag), dils[n]) for k, n in enumerate(CASES)]
+        p = _run_copy(repo, dirs, root)
+        assert p.returncode == 0, f"сборка кодом {tag} ({repo}) упала:\n{p.stderr[-3000:]}"
+    return {n: (root / f"c{k}" / "base", root / f"c{k}" / "new") for k, n in enumerate(CASES)}
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_graph_bytes_equal_06e1e74(name, parity_runs):
+    base, new = parity_runs[name]
+    for f in PARITY_FILES:
+        a, b = (base / f).read_bytes(), (new / f).read_bytes()
+        if a != b:
+            pos = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+            pytest.fail(f"{name} {f}: HEAD не побайтно равен {BASE_COMMIT} (длины {len(a)}/{len(b)}, "
+                        f"первое расхождение @{pos}: base={a[pos:pos + 80]!r} head={b[pos:pos + 80]!r})")
