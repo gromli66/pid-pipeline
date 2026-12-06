@@ -64,6 +64,10 @@ class DetectionModelConfig:
     merge_strategy: str = "wbf"         # "wbf" | "nms" | "soft_nms"
     iou_threshold: float = 0.5          # Порог IoU при слиянии боксов
     skip_box_thr: float = 0.01          # Минимальный confidence для WBF
+    # Сырьё детекции (п. 1 плана работ): порог прогона голов, например 0.05.
+    # Голоса голов и слитый прогон при нём пишутся в detection/heads_005.json и
+    # merged_005.json; боевой выход прежний. None (нет ключа) — сырья нет.
+    raw_confidence: Optional[float] = None
 
 
 @dataclass
@@ -371,6 +375,10 @@ class ProjectLoader:
                     merge_strategy=mdata.get("merge_strategy", "wbf"),
                     iou_threshold=float(mdata.get("iou_threshold", 0.5)),
                     skip_box_thr=float(mdata.get("skip_box_thr", 0.01)),
+                    raw_confidence=(
+                        float(mdata["raw_confidence"])
+                        if mdata.get("raw_confidence") is not None else None
+                    ),
                 )
             detection = DetectionConfig(
                 default_model=detection_data.get("default_model", "default"),

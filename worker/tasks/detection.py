@@ -245,7 +245,7 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
             detections = detector.detect(
                 image=image_path,
                 apply_grayscale=True,  # бинаризация как при обучении ансамбля
-                apply_reverse_mapping=True,  # 34->35, 35->38
+                apply_reverse_mapping=True,  # финальные 34..38 -> сырые 35,37,38,40,41
             )
 
         detection_count_raw = len(detections)
@@ -256,30 +256,30 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
 
         # ===== 6. POSTPROCESS: per-class confidence + разрешение перекрытий =====
         with obs.step("postprocess", logger):
-            if model_cfg.per_class_confidence:
-                before = len(detections)
-                filtered = []
-                for det in detections:
-                    cls_name = det.get("class_name", "")
-                    threshold = model_cfg.per_class_confidence.get(
-                        cls_name, base_confidence
-                    )
-                    if det.get("confidence", 1.0) >= threshold:
-                        filtered.append(det)
-                detections = filtered
-                dropped = before - len(detections)
-                if dropped > 0:
-                    logger.info(
-                        "detection: per_class_confidence dropped=%d remaining=%d",
-                        dropped, len(detections),
-                    )
-            else:
-                # Фильтрация по глобальному порогу если min_conf был ниже base
-                if min_conf < base_confidence:
-                    detections = [
-                        d for d in detections
-                        if d.get("confidence", 1.0) >= base_confidence
-                    ]
+            from modules.yolo_detector.detector import (
+                apply_per_class_confidence,
+                unknown_class_keys,
+            )
+
+            bad_keys = unknown_class_keys(model_cfg.per_class_confidence or {})
+            if bad_keys:
+                logger.warning(
+                    "detection: per_class_confidence unknown class keys=%s "
+                    "project=%s model=%s (порог не сработает)",
+                    bad_keys, project_code, model_id,
+                )
+            # Ключ порога — имя класса; имя после переиндексации верное (п. 2 плана)
+            before = len(detections)
+            detections = apply_per_class_confidence(
+                detections, model_cfg.per_class_confidence or {},
+                base_confidence, min_conf=min_conf,
+            )
+            dropped = before - len(detections)
+            if model_cfg.per_class_confidence and dropped > 0:
+                logger.info(
+                    "detection: per_class_confidence dropped=%d remaining=%d",
+                    dropped, len(detections),
+                )
 
             from modules.yolo_detector import resolve_overlaps
 
