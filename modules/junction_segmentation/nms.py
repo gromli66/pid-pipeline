@@ -25,6 +25,11 @@ def normalize_radius(radius) -> float:
     """Радиус из YAML → float > 0 либо 0.0 (выкл). NaN/inf/мусор → выкл с предупреждением."""
     if radius is None or radius is False:
         return 0.0
+    if isinstance(radius, bool):
+        # `nms_radius: true` / `yes` в YAML: float(True) == 1.0 тихо включил бы NMS на 1 px
+        logger.warning("junction_seg.nms_radius=%r — булево, а не радиус в px; NMS по радиусу выключен",
+                       radius)
+        return 0.0
     try:
         r = float(radius)
     except (TypeError, ValueError):

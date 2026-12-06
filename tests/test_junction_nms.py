@@ -227,3 +227,92 @@ def test_real_torch_run_inference_off_and_on():
     assert (150, 150) in b_on and (158, 150) not in b_on
     conf = [p["confidence"] for p in on["junction_points"]]
     assert conf == sorted(conf, reverse=True)
+
+
+_J0 = [{"x": 30, "y": 30, "confidence": 0.97}, {"x": 40, "y": 30, "confidence": 0.95},
+       {"x": 120, "y": 40, "confidence": 0.9}]
+_B0 = [{"x": 40, "y": 30, "confidence": 0.92}]
+
+
+def _run_worker_task(tmp_path, monkeypatch, nms_radius):
+    """task_detect_junctions синхронно: БД, загрузчик, веса и модель — заглушки;
+    run_inference — заглушка с фиксированными точками, но через НАСТОЯЩИЙ apply_radius_nms."""
+    torch = pytest.importorskip("torch")
+    import sys
+    from unittest.mock import MagicMock
+
+    import cv2
+
+    modules_dir = str(Path(__file__).resolve().parents[1] / "modules")
+    if modules_dir not in sys.path:
+        monkeypatch.syspath_prepend(modules_dir)
+    import junction_segmentation.inference as wji
+    import junction_segmentation.model as wjm
+    import app.db.session as session_mod
+    import worker.tasks.junction as tj
+    from app.models import DiagramStatus
+
+    uid = "p11-worker"
+    d = tmp_path / uid
+    for sub in ("original", "segmentation", "skeleton"):
+        (d / sub).mkdir(parents=True)
+    cv2.imwrite(str(d / "original" / "image.png"), np.full((200, 200, 3), 255, np.uint8))
+    cv2.imwrite(str(d / "segmentation" / "pipe_mask.png"), np.zeros((200, 200), np.uint8))
+    cv2.imwrite(str(d / "skeleton" / "skeleton_final.png"), np.zeros((200, 200), np.uint8))
+    weights = tmp_path / "w.pth"
+    weights.write_bytes(b"x")
+    monkeypatch.setenv("STORAGE_PATH", str(tmp_path))
+    monkeypatch.setenv("PID_DEVICE", "cpu")
+
+    diagram = MagicMock(project_code="thermohydraulics", status=DiagramStatus.SKELETONIZED_FINAL)
+    session = MagicMock()
+    session.query.return_value.filter.return_value.first.side_effect = [diagram] + [None] * 10
+    monkeypatch.setattr(session_mod, "SessionLocal", MagicMock(return_value=session))
+    jcfg = MagicMock(weights=str(weights), tile_size=64, overlap=16, batch_size=2,
+                     junction_threshold=0.55, bridge_threshold=0.6, nms_kernel=3,
+                     square_size=15, nms_radius=nms_radius)
+    loader = MagicMock()
+    loader.load.return_value = MagicMock(junction_seg=jcfg, save_visualizations=False)
+    monkeypatch.setattr("app.services.project_loader.get_project_loader", lambda: loader)
+    for name in ("check_deleted",):
+        monkeypatch.setattr(tj, name, lambda *a, **k: False)
+    monkeypatch.setattr(tj, "start_stage", lambda *a, **k: MagicMock(id=1))
+    monkeypatch.setattr(tj, "make_step_reporter", lambda _id: (lambda _s: None))
+    monkeypatch.setattr(tj, "complete_stage", lambda *a, **k: None)
+    monkeypatch.setattr(torch, "load", lambda *a, **k: {"config": {}, "model_state_dict": {}})
+    monkeypatch.setattr(wjm, "JunctionSegModel", MagicMock())
+
+    def _fake_run_inference(model, img, pm, sk, device, **kw):
+        j, b = wji.apply_radius_nms([dict(p) for p in _J0], [dict(p) for p in _B0],
+                                    kw.get("nms_radius", 0))
+        return {"junction_points": j, "bridge_points": b, "heatmaps": None,
+                "n_tiles": 9, "time_sec": 1.23456}
+
+    monkeypatch.setattr(wji, "run_inference", _fake_run_inference)
+    res = tj.task_detect_junctions.run(uid)
+    assert res["status"] == "success", res
+    return (d / "junction" / "points.json").read_bytes(), res
+
+
+def _legacy_points_json(j, b):
+    """Формат файла до п. 11 (06e1e74) — словарь в том же порядке ключей, json.dump indent=2."""
+    return json.dumps({"junctions": j, "bridges": b, "junction_threshold": 0.55,
+                       "bridge_threshold": 0.6, "n_tiles": 9, "time_sec": 1.23},
+                      indent=2).encode()
+
+
+@pytest.mark.parametrize("radius", [0, None, float("nan"), True, "мусор"])
+def test_worker_points_json_byte_identical_when_off(tmp_path, monkeypatch, radius):
+    """Воркер, флаг выкл (в т.ч. мусор в YAML): points.json побайтно прежнего формата, ключа нет."""
+    raw, res = _run_worker_task(tmp_path, monkeypatch, radius)
+    assert raw == _legacy_points_json(_J0, _B0)
+    assert res["junction_count"] == 3
+
+
+def test_worker_points_json_on_has_key_and_suppressed(tmp_path, monkeypatch):
+    raw, res = _run_worker_task(tmp_path, monkeypatch, "15")
+    doc = json.loads(raw)
+    assert doc["nms_radius"] == 15.0
+    assert [(p["x"], p["y"]) for p in doc["junctions"]] == [(30, 30), (120, 40)]
+    assert [(p["x"], p["y"]) for p in doc["bridges"]] == [(40, 30)]
+    assert res["junction_count"] == 2
