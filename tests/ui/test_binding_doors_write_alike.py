@@ -116,15 +116,19 @@ def test_tab_and_ocr_layer_write_the_same_graph(tab, dialogs):
 
 
 def test_tab_keeps_operator_binding_on_ocr_deleted_block(tab, dialogs):
-    """Привязка оператора на блоке, которого не нашёл новый OCR, в редактор
+    """Привязка оператора на надгробии (`deleted.by = ocr`) в редактор
     не идёт (узел не должен выглядеть привязанным к невидимой подписи), но
-    из графа сохранением вкладки не пропадает."""
+    из графа сохранением вкладки не пропадает.
+
+    С ревью Fable R3 прогон такой блок больше не хоронит (см. ниже), так что
+    надгробие с привязкой оператора — лист, записанный до правки."""
     t, api = tab
     g = _sheet()
     a_id = _ids(g)["10LAC10AP001"]
     g["bindings"] = [tb.make_binding(a_id, node_id="pump_1",
                                      text="10LAC10AP001")]
-    tb.merge_run(g, RUN1[1:])                       # блок пропал
+    tb.tombstone(next(b for b in g["text_blocks"] if b["id"] == a_id),
+                 tb.DELETED_BY_OCR, 2)
     _load_like_the_tab(t, g)
     assert t.editor._bindings == []
     assert t._save_binding() is True
@@ -132,3 +136,21 @@ def test_tab_keeps_operator_binding_on_ocr_deleted_block(tab, dialogs):
     assert out["bindings"] == g["bindings"]
     assert next(b for b in out["text_blocks"]
                 if b["id"] == a_id)["deleted"]["by"] == "ocr"
+
+
+def test_tab_shows_operator_binding_on_block_missed_by_rerun(tab, dialogs):
+    """Ревью Fable R3: блок с привязкой оператора, не найденный прогоном,
+    остаётся живым — привязка видна во вкладке и сохраняется."""
+    t, api = tab
+    g = _sheet()
+    a_id = _ids(g)["10LAC10AP001"]
+    g["bindings"] = [tb.make_binding(a_id, node_id="pump_1",
+                                     text="10LAC10AP001")]
+    tb.merge_run(g, RUN1[1:])                       # блок пропал
+    _load_like_the_tab(t, g)
+    assert [b["node_id"] for b in t.editor._bindings] == ["pump_1"]
+    assert t._save_binding() is True
+    out = api.uploads["graph"]
+    assert out["bindings"] == g["bindings"]
+    kept = next(b for b in out["text_blocks"] if b["id"] == a_id)
+    assert kept["merged_into"] is None and "deleted" not in kept
