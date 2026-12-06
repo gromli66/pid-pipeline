@@ -73,7 +73,10 @@ RUN pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python-
 # ensemble-boxes отдельным слоем: добавление в worker.txt раздувает
 # граф зависимостей pip до ошибки resolution-too-deep.
 # numba/llvmlite запинены под numpy<2.0 / python3.11.
-RUN pip install --no-cache-dir ensemble-boxes==1.0.9 numba==0.60.0 llvmlite==0.43.0
+# -c lock (п. 53, облако 06.12): ensemble-boxes тянет pandas без пина, pandas 3.x
+# требует numpy>=2 — без ограничения слой тихо поднимал numpy 1.26.4 -> 2.0.2.
+RUN pip install --no-cache-dir -c requirements/worker.lock.txt \
+    ensemble-boxes==1.0.9 numba==0.60.0 llvmlite==0.43.0
 
 # lxml — парсинг/перезапись FXML в стандартизаторе (tools/fxml_standardize.py):
 # сохраняет <?import?> и namespace'ы JavaFX (stdlib xml так не умеет). Отдельным
@@ -139,7 +142,8 @@ CMD ["celery", "-A", "worker.celery_app", "worker", \
 # среда, что воркеру. Поэтому стадия, а не свой Dockerfile: слои общие,
 # сервис `worker` собирается с `target: worker` и этой стадии не видит.
 FROM worker AS flower
-RUN pip install --no-cache-dir "flower>=2.0,<3"
+# -c lock: celery/kombu и numpy остаются версиями образа (п. 53)
+RUN pip install --no-cache-dir -c requirements/worker.lock.txt "flower>=2.0,<3"
 
 # --persistent: история задач переживает перезапуск самого Flower.
 # Порт публикуется только на loopback (см. docker-compose.yml).
