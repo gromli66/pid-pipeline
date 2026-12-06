@@ -9,7 +9,7 @@
 ## Как проверено
 - `pytest tests/test_graph_slices.py tests/test_pil_limit_global.py` — 76 passed, 1 skipped (сравнения старый/новый на синтетике, вкл. объекты на краю листа и среза).
 - Тесты графа/трассировки/мостов/направлений: 632 passed; 5 failed — все `ModuleNotFoundError: PySide6` (UI-тесты, PySide6 в облаке не поставлен), не регрессия.
-- `tools/suite_baseline.py --check --fast` НЕ прогнан (не успел до срока).
+- `tools/suite_baseline.py --check --fast` запущен: «СУДИТЬ НЕЧЕМ — сбор pytest сломан (exit 2)»: в облаке не поставлены torch и PySide6, поэтому весь набор не собирается. С базой (32 красных) не сравнено.
 - Побайтность `graph.json`/`graph_raw_preprocess.json` на полном `GraphBuilder.build` против `06e1e74` НЕ проверена — только поузловые сравнения из `test_graph_slices.py`.
 
 ## Не сделано (осталось)
