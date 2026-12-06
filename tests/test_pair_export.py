@@ -641,3 +641,19 @@ def test_all_sheets_dropped_does_not_wipe_the_previous_export(storage, tmp_path)
     assert index["sheets"] == []
     assert _tree(out) == before
 
+
+def test_yolo_with_inf_class_is_broken_not_a_crash(storage, tmp_path):
+    """R2: `int(float("inf"))` — OverflowError, а не ValueError."""
+    _full_sheet(storage / UID_C, seed=2)
+    (storage / UID_C / "detection" / "yolo_predicted.txt").write_text(
+        "inf 0.5 0.5 0.1 0.1\n", encoding="utf-8")
+    out = tmp_path / "out"
+
+    index = pair_bench.export_dataset(storage, out, code="c0ffee")
+
+    assert index["sheets"] == [UID_A, UID_C]
+    meta = _meta(out, UID_C)
+    assert meta["layers"]["detection.predicted"] is None
+    assert "detection.predicted" in meta["broken"]
+    assert meta["layers"]["detection.validated"] == "detection/validated.txt"
+

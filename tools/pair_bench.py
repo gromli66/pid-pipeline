@@ -97,6 +97,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import statistics
@@ -1173,8 +1174,12 @@ def _check_layer(kind: str, raw: bytes):
             if parts and len(parts) < 5:
                 raise ValueError(f"строка YOLO короче 5 полей: {line!r}")
             if parts:
-                int(float(parts[0]))
-                [float(v) for v in parts[1:5]]
+                values = [float(v) for v in parts[:5]]
+                if not all(math.isfinite(v) for v in values):
+                    # int(float("inf")) — OverflowError, а не ValueError:
+                    # уронил бы всю выгрузку (ревью Fable R2).
+                    raise ValueError(f"строка YOLO с inf/nan: {line!r}")
+                int(values[0])
         return None
     data = json.loads(raw.decode("utf-8"))
     if kind == "graph" and not (isinstance(data, dict)
