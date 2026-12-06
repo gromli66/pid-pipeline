@@ -419,6 +419,7 @@ ocr:
 | `tile2_overlap` | int | `256` | Перекрытие тайлов второго прохода (px) |
 | `tile3_size` | int | `2560` | Размер тайла третьего прохода OCR (px) |
 | `tile3_overlap` | int | `384` | Перекрытие тайлов третьего прохода (px) |
+| `code_fixes` | bool | `false` | П. 20: лечение OCR кодом в боевом `modules/ocr/pipeline_clean.py` — двойники Α/A/А приводятся к алфавиту слова до фильтра мусора, Surya с `max_tokens=64`, второй проход YOLO-text по листу, повёрнутому на 90° (вертикальный текст). Авто- и ручной путь. Только `true`/`false` без кавычек, иначе ошибка загрузки проекта. Выкл — выход прежний побайтно. Нужен рестарт `worker_ocr` |
 
 **Приоритет загрузки профиля:** `domain_profile_path` (v2.0) → `profile_path` (v1.x .py) → auto-detect `domain_profile.yaml` рядом с project YAML.
 
