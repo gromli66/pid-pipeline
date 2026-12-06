@@ -14,17 +14,27 @@
 нулём.** Поэтому «до» здесь — это геометрия ПОСЛЕ расстановки (то, что слой
 раздвигания получил на вход), а не исходная схема.
 
+Свёртка vc4 (`LayoutParams.fold`, docs/AUTO_LAYOUT.md «Свёртка vc4»). Путь
+раскладки — как в бою: `LayoutParams()` и переменная FOLD; `--fold none`
+(или `--fold ""`) — штатный путь, `--fold vlsi_compact` — свёртка явно. У
+свёртки расстановки нет, и её `placed` — её же выход: база приёмки свёртки —
+ВХОД (`orig`), эталон — `EXPECT_FOLD`; штатного пути — прежний `EXPECT`.
+Отказ свёртки (`stats["fold_failed"]`) — регрессия.
+
 Запуск (из корня репо):
     python -X utf8 tools/layout_bench.py
     python -X utf8 tools/layout_bench.py --uid 51b339ab --json
+    python -X utf8 tools/layout_bench.py --fold none      # штатный путь
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import sys
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -237,6 +247,15 @@ CORPUS = {
 EXPECT ={"51b339ab": (125, 6), "a6d28736": (125, 3), "8d517a35": (126, 3),
           "89ca7583": (15, 2), "13d1ef5f": (15, 2), "6e7144d5": (4, 0),
           "5137af27": (8, 0), "d74eb9f1": (0, 0)}
+
+# Эталон СВЁРТКИ vc4 (п. 32 плана работ, F1): (дефектов до — по ВХОДУ,
+# дефектов после, локальных перестановок против входа). Штатный EXPECT выше
+# к свёртке неприменим: «до» там — после расстановки, которой у свёртки нет.
+# Сняты в облаке на графах корпуса, лежащих в git (tests/fixtures/graph/),
+# тремя прогонами PYTHONHASHSEED 1..3 — числа одни и те же. Остальные графы
+# корпуса — только в локальном storage: их эталон снимается на локальном
+# стенде (`--json`), до того бенч честно пишет «нет эталона vc4».
+EXPECT_FOLD = {"6e7144d5": (18, 0, 9), "d74eb9f1": (0, 0, 1)}
 
 # Объявленные «стороны входа» — разобраны поимённо и приняты (правки №7–№12):
 # 8d517a35 — два ребра (edge_manual_49, edge_233; правка №10). a6d28736 —
@@ -508,15 +527,48 @@ def _legal_leak(aft, base, pseudo_pairs):
                if _overlapped(a_byid, a, b) and not _overlapped(b_byid, a, b))
 
 
-def check(uid8, canvas_dir=None, with_text=True):
+@contextmanager
+def _fold_env(fold):
+    """Путь раскладки на время прогона: None — как в бою (FOLD и
+    LayoutParams.fold); иначе FOLD = fold ("" — штатный путь)."""
+    if fold is None:
+        yield LayoutParams()
+        return
+    was = os.environ.get("FOLD")
+    os.environ["FOLD"] = fold or "none"
+    try:
+        yield LayoutParams(fold=fold)
+    finally:
+        if was is None:
+            os.environ.pop("FOLD", None)
+        else:
+            os.environ["FOLD"] = was
+
+
+def _drawn_nonortho(aft, orig):
+    """Рёбра, прямые (H/V) по центроидам во входе, чей НАРИСОВАННЫЙ путь на
+    выходе не ортогонален (косой отрезок). -> отсортированный список id."""
+    ob, oe = nodes_by_id(orig), {e["id"]: e for e in edges(orig)}
+    return sorted(e["id"] for e in edges(aft)
+                  if e["id"] in oe
+                  and _gate._edge_orient(oe[e["id"]], ob) in ("H", "V")
+                  and not _gate._edge_ortho(e))
+
+
+def check(uid8, canvas_dir=None, with_text=True, fold=None):
     g = _load_input(uid8, canvas_dir)
     if g is None:
         return None
     t0 = time.perf_counter()
     stages = {}
-    aft, st = layout(g, LayoutParams(), stages=stages)
+    with _fold_env(fold) as params:
+        aft, st = layout(g, params, stages=stages)
     dt = time.perf_counter() - t0
-    orig, v16 = stages["orig"], stages["placed"]
+    folded = bool(st.get("fold")) and not st.get("fold_failed")
+    # база приёмки: у штатного пути — после расстановки; у свёртки
+    # расстановки нет (её `placed` — её же выход), база — вход
+    orig = stages["orig"]
+    v16 = orig if folded else stages["placed"]
 
     # Наложения, пришедшие из ПОСТРОЕНИЯ И ПРОВЕРКИ, законны (решение
     # заказчика 2026-07-29) — судья их не считает. Таблица строится по
@@ -534,6 +586,10 @@ def check(uid8, canvas_dir=None, with_text=True):
     ve = valve_ends(aft, set(vt.get("blocked_ids") or ()))
     r = {
         "uid": uid8,
+        "fold": st.get("fold") if folded else None,
+        "fold_failed": st.get("fold_failed"),
+        "t_fold": st.get("t_fold"),
+        "drawn_nonortho": _drawn_nonortho(aft, orig),
         "nodes": len(aft.get("nodes", [])),
         "edges": len(list(edges(aft))),
         "time_s": round(dt, 1),
@@ -577,19 +633,30 @@ def check(uid8, canvas_dir=None, with_text=True):
         r.update(text_metrics(orig, aft))
 
     reg = []
-    if r["diag_after"] > r["diag_before"]:
+    if r["fold_failed"]:
+        reg.append(f"отказ свёртки ({r['fold_failed'][:80]})")
+    if folded:
+        # свёртка: трубы ведёт свой ортогональный роутер — прямая входа
+        # становится коленом L/Z (центроиды «наискось», судья diag это
+        # видит, 05.10 (в)), но НАРИСОВАННЫЙ путь обязан быть ортогональным
+        if r["drawn_nonortho"]:
+            reg.append("косая труба (нарисованный путь)")
+    elif r["diag_after"] > r["diag_before"]:
         reg.append("диагонали")
     if r["overlaps_after"] > r["overlaps_before"]:
         reg.append("наложения")
     if r["legal_leak"]:
         reg.append("утечка легальности")
-    if r["side_changed"] > ACCEPTED_SIDE.get(uid8, 0):
+    # свёртка планирует грани концов по решению — ближняя к партнёру
+    # (05.10 (б)): «сторона входа» против входа у неё — отчётно; правило
+    # Р5 (осевые входы клапанов) судится ниже, как у штатного пути
+    if not folded and r["side_changed"] > ACCEPTED_SIDE.get(uid8, 0):
         reg.append("сторона входа")
     if r["straight_broken"]:
         reg.append("прямизна")
     if r["connectivity_changed"]:
         reg.append("связность")
-    if r["order_local"]:
+    if not folded and r["order_local"]:
         reg.append("перестановки")
     if r["magi_after"] > r["magi_before"]:
         reg.append("бокс-на-магистрали")
@@ -597,9 +664,22 @@ def check(uid8, canvas_dir=None, with_text=True):
         reg.append("дефекты")
     if r["nonaxial_12"]:
         reg.append("неосевой вход клапана степени 1–2")
-    exp = EXPECT.get(uid8)
-    if exp and (r["defects_before"], r["defects_after"]) != exp:
-        reg.append(f"расхождение с §7 SOLUTION.md ({exp[0]} -> {exp[1]})")
+    if folded:
+        # порядок у свёртки мягкий (LP): перестановки против входа — по
+        # эталону, рост — регрессия
+        exp = EXPECT_FOLD.get(uid8)
+        got = (r["defects_before"], r["defects_after"], r["order_local"])
+        if exp is None:
+            reg.append("нет эталона vc4 (EXPECT_FOLD) — снять на стенде")
+        else:
+            if got[:2] != exp[:2]:
+                reg.append(f"расхождение с эталоном vc4 ({exp[0]} -> {exp[1]})")
+            if got[2] > exp[2]:
+                reg.append(f"перестановки ({got[2]} > {exp[2]} эталона vc4)")
+    else:
+        exp = EXPECT.get(uid8)
+        if exp and (r["defects_before"], r["defects_after"]) != exp:
+            reg.append(f"расхождение с §7 SOLUTION.md ({exp[0]} -> {exp[1]})")
     if r["connectivity_base_differs"]:
         r["warning"] = ("исходный граф отредактирован после расстановки — "
                         "база уже расходится с ним; сравнение идёт с базой")
@@ -630,11 +710,18 @@ def main():
     ap.add_argument("--no-text", action="store_true",
                     help="без метрик по тексту (они квадратичны и небыстры)")
     ap.add_argument("--json", action="store_true", help="сырой JSON по строке")
+    ap.add_argument("--fold", default=None,
+                    help="путь раскладки: не задан — как в бою (FOLD, "
+                         "LayoutParams.fold); none или '' — штатный; "
+                         "vlsi_compact — свёртка vc4")
     args = ap.parse_args()
 
     rows = []
     for uid8 in (args.uid or list(CORPUS)):
-        r = check(uid8, args.canvas_input_dir, with_text=not args.no_text)
+        fold = None if args.fold is None else (
+            "" if args.fold == "none" else args.fold)
+        r = check(uid8, args.canvas_input_dir, with_text=not args.no_text,
+                  fold=fold)
         if r is None:
             print(f"{uid8}: ПРОПУЩЕН — входа нет", flush=True)
             continue
@@ -642,7 +729,8 @@ def main():
         if args.json:
             print(json.dumps(r, ensure_ascii=False), flush=True)
         else:
-            print(f"{uid8}: {r['defects_before']} -> {r['defects_after']}, "
+            print(f"{uid8}{' [' + r['fold'] + ']' if r['fold'] else ''}: "
+                  f"{r['defects_before']} -> {r['defects_after']}, "
                   f"{'РЕГРЕССИИ: ' + ', '.join(r['regressions']) if r['regressions'] else 'регрессий нет'}"
                   f", поворот {r['turned']}/{r['turn_shift_blocked']}/"
                   f"{r['turn_blocked']}, уступило портов {r['ports_yielded']}"
