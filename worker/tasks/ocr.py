@@ -63,7 +63,9 @@ def ocr_code_fixes(project_code) -> bool:
     """
     from app.services.project_loader import get_project_loader
     pc = get_project_loader().load(project_code) if project_code else None
-    return bool(pc is not None and pc.ocr.code_fixes)
+    # Только настоящий True: truthy-значение (строка "false", заглушка конфига)
+    # не включает лечение молча — red-team п. 20.
+    return pc is not None and pc.ocr.code_fixes is True
 
 
 def _diagram_project_code(diagram_uid):

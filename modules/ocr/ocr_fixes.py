@@ -84,6 +84,21 @@ def _target(word: str) -> str | None:
 
 
 def _normalize_word(word: str) -> str:
+    """До неподвижной точки. Один шаг может сам сдвинуть перевес: греческий
+    двойник в слове без перевеса уходит в латиницу (Ν->N — уже недвусмысленная
+    буква), и тогда второй шаг перевёл бы кириллические двойники. Без этого
+    normalize(normalize(s)) != normalize(s) (red-team п. 20). Сходится за ≤2 шага:
+    после первого греческих двойников нет, а перевод в алфавит перевеса его
+    только усиливает; третий — страховка."""
+    for _ in range(3):
+        nxt = _normalize_once(word)
+        if nxt == word:
+            return word
+        word = nxt
+    return word
+
+
+def _normalize_once(word: str) -> str:
     if not any(_script(c) for c in word):
         return word
     tgt = _target(word)
