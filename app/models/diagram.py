@@ -139,6 +139,23 @@ class Diagram(Base):
     node_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     edge_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
+    # Sheet metadata (миграция 0014, Ф1-Д.4): только NULL-колонки, без перечислений —
+    # тип листа и тип обозначений строкой (В9), версия профиля в фазе 1 — NULL (В10).
+    # NULL станции = «станция неизвестна» (лист старого клиента).
+    station: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    station_profile_version: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    verified_detection: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    verified_graph: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    verified_binding: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    sheet_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    designation_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+
+    # Поколение листа (В4, 0014): растёт при откате, переоткрытии CVAT, сохранении
+    # рамки (`app/services/sheet_generation.py`). Задача, начавшая работу в старом
+    # поколении, свои записи в БД не коммитит (`worker/utils/generation_guard.py`).
+    # NULL — лист ещё ни разу не откатывали; NULL == NULL — поколение то же.
+    generation: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
     # Soft Delete
     is_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
 

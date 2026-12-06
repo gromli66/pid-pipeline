@@ -17,6 +17,7 @@ import logging
 from app.db.session import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.layout_dispatch import dispatch_layout
+from app.services.sheet_generation import bump_generation
 
 logger = logging.getLogger(__name__)
 
@@ -416,6 +417,9 @@ async def rollback_diagram(
     diagram.status = target
     diagram.error_message = None
     diagram.error_stage = None
+    # Новое поколение листа (В4): бегущая задача старого поколения свои записи
+    # уже не закоммитит. В той же транзакции, что и откат.
+    bump_generation(diagram)
     await db.commit()
 
     # Диск — только после коммита: строку откатит транзакция, файл не вернуть.

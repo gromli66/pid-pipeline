@@ -7,7 +7,10 @@ import os
 import sys
 
 from celery import Celery
-from celery.signals import setup_logging as celery_setup_logging, worker_process_init, task_prerun
+from celery.signals import (
+    setup_logging as celery_setup_logging, worker_process_init, task_prerun, task_postrun,
+    before_task_publish,
+)
 
 from app.core.logging import get_logger, setup_logging
 from app.core import obs
@@ -31,7 +34,9 @@ celery_app = Celery(
         "worker.tasks.ocr",
         "worker.tasks.contours",
         "worker.tasks.layout",
-    ]
+    ],
+    # Поколение листа (В4, 0014): задача из прошлого поколения не коммитит записи.
+    task_cls="worker.utils.generation_guard:GenerationGuardedTask",
 )
 
 # Конфигурация
@@ -157,3 +162,31 @@ def _reset_obs_context(**_kwargs) -> None:
     зовут ``obs.bind`` поверх чистого контекста — поведение то же.
     """
     obs.reset()
+    # Поколение листа — тоже с чистого листа (контекст процесса переживает задачу).
+    from worker.utils import generation_guard
+    generation_guard.release()
+
+
+@task_postrun.connect
+def _release_generation(**_kwargs) -> None:
+    """Номер поколения задачи — только на время задачи (В4, 0014).
+
+    `after_return` для Retry/Ignore не зовётся — поэтому сигнал, он в `finally`.
+    """
+    from worker.utils import generation_guard
+    generation_guard.release()
+
+
+@before_task_publish.connect
+def _stamp_generation(headers=None, body=None, **_kwargs) -> None:
+    """Повтор и следующий этап, поставленные из задачи, несут её номер поколения."""
+    from worker.utils import generation_guard
+    generation_guard.stamp_publish(headers, body)
+
+
+def _install_generation_guard() -> None:
+    from worker.utils import generation_guard
+    generation_guard.install()
+
+
+_install_generation_guard()
