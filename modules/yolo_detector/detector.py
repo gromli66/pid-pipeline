@@ -214,8 +214,26 @@ class NodeDetector:
             img = cv2.imread(str(image))
             if img is None:
                 raise ValueError(f"Не удалось загрузить: {image}")
+        elif isinstance(image, np.ndarray):
+            # Кадр не копируем (п. 46): предобработка строит новые массивы
+            # (cvtColor/NLM/...), SAHI — свой PIL-образ; кадр никто не меняет.
+            # Прямой путь ultralytics (вне ансамбля) — с копией, как было.
+            if self.use_sahi or self.apply_preprocessing:
+                img = image
+            else:
+                img = image.copy()
         else:
-            img = image.copy()
+            # PIL-образ, собранный ансамблем один раз на все модели (п. 46):
+            # SAHI берёт его как есть (read_image_as_pil). Иначе — обратно в
+            # numpy тех же байтов (asarray PIL всегда новый массив).
+            img_width, img_height = image.size
+            if self.use_sahi and not self.apply_preprocessing:
+                detections = self._detect_with_sahi(image, img_width, img_height)
+                return self._finish_detections(
+                    detections, img_width, img_height,
+                    return_absolute, apply_reverse_mapping,
+                )
+            img = np.asarray(image)
 
         # Сохраняем оригинальные размеры
         img_height, img_width = img.shape[:2]
@@ -230,6 +248,20 @@ class NodeDetector:
         else:
             detections = self._detect_direct(img, img_width, img_height)
 
+        return self._finish_detections(
+            detections, img_width, img_height,
+            return_absolute, apply_reverse_mapping,
+        )
+
+    def _finish_detections(
+        self,
+        detections: List[Dict],
+        img_width: int,
+        img_height: int,
+        return_absolute: bool,
+        apply_reverse_mapping: bool,
+    ) -> List[Dict]:
+        """Обратная переиндексация и перевод координат (хвост detect())."""
         # Применяем обратную переиндексацию
         if apply_reverse_mapping:
             detections = self._apply_reverse_reindex(detections)

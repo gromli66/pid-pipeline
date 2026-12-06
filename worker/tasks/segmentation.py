@@ -327,6 +327,10 @@ def task_segment_pipes(
 
             h, w = image_bgr.shape[:2]
             image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+            if not project_config.save_visualizations:
+                # BGR нужен только оверлею визуализации — без неё не держать
+                # вторую копию листа всю задачу (п. 46)
+                del image_bgr
 
             if coco_path.exists():
                 node_mask = generate_node_mask(coco_path, h, w)

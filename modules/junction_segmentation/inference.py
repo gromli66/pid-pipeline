@@ -200,8 +200,12 @@ def run_inference(
                 ) from exc
             raise InferenceError(str(exc), step="inference", cause=exc) from exc
 
-        weight_acc = np.maximum(weight_acc, 1e-8)
-        pred_hm = prob_acc / weight_acc  # [2, H, W]
+        # Нормализация на месте (п. 46): те же float32-операции без новых
+        # [H, W] и [2, H, W] на весь лист.
+        np.maximum(weight_acc, 1e-8, out=weight_acc)
+        np.divide(prob_acc, weight_acc, out=prob_acc)
+        pred_hm = prob_acc  # [2, H, W]
+        del weight_acc
 
     # Extract points
     with _obs_step("extract_points", logger):
