@@ -307,3 +307,25 @@ def test_battle_project_flag_off():
     from app.services.project_loader import ProjectLoader
     cfg = ProjectLoader(configs_dir=Path("configs/projects")).load("thermohydraulics")
     assert cfg is not None and cfg.ocr.code_fixes is False
+
+
+# --- ревью Fable R1: составная строка через -, / --------------------------------------
+
+@pytest.mark.parametrize("raw", [
+    "РУ-10kV", "НАСОС/PUMP", "СТО-NPP", "ВОДА/WATER", "ПАР-DN50",
+])
+def test_review_r1_cyrillic_piece_stays_cyrillic(raw):
+    """Верно распознанная кириллица в куске между разделителями не переписывается
+    латиницей из-за перевеса латинского куска той же строки."""
+    from modules.ocr.ocr_fixes import normalize_homoglyphs
+    assert normalize_homoglyphs(raw) == raw
+
+
+@pytest.mark.parametrize("raw, fixed", [
+    ("НАСОС/PUMР", "НАСОС/PUMP"),      # смешение внутри куска лечится по куску
+    ("ВОДA/WATER", "ВОДА/WATER"),
+])
+def test_review_r1_mixed_piece_still_fixed(raw, fixed):
+    from modules.ocr.ocr_fixes import normalize_homoglyphs
+    assert normalize_homoglyphs(raw) == fixed
+
