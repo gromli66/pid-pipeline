@@ -227,7 +227,7 @@ red-team теста про пограничные входы и на старо�
 
 ---
 
-<!-- road/sw-p42 @ 4b6ed9c -->
+<!-- road/sw-p42 @ 37eec82 -->
 
 # SWARM_REPORT — road/sw-p42 (п. 42 плана работ)
 
@@ -305,7 +305,7 @@ red-team теста про пограничные входы и на старо�
 
 ---
 
-<!-- road/sw-p49 @ ab65536 -->
+<!-- road/sw-p49 @ ef8edb8 -->
 
 # SWARM_REPORT — п. 49 (отмена хранит кусок, а не лист)
 
@@ -535,7 +535,7 @@ Red-team — `tests/ui/test_mask_tabs_redteam.py` (24 теста). **9 крас�
 
 ---
 
-<!-- road/sw-p46 @ 0fa5abb -->
+<!-- road/sw-p46 @ 6199666 -->
 
 # SWARM_REPORT — поток П46 «меньше копий листа в памяти» (ветка `road/sw-p46`)
 
@@ -1098,7 +1098,7 @@ Linux собран штатным `vendor/adaptagrams/build/build_linux.sh` в `
 
 ---
 
-<!-- road/sw-gen @ 7c70339 -->
+<!-- road/sw-gen @ 406c70c -->
 
 # SWARM_REPORT — поток `road/sw-gen` (поколение листа + миграция 0014)
 
