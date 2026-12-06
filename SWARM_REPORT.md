@@ -57,3 +57,10 @@
   `test_layout_smoke::test_invariants_not_worse_than_base`, 2× `test_smooth_redteam` — все четыре
   красные и на базе; «позеленел» `test_t10_corpus_chain[c78e1f02]` (нет корпуса вне git).
   Новых красных от ветки нет. Окончательный гейт — локально на win32.
+
+### Гейт повторно — с Linux-сборкой libavoid
+Позже в этом же заходе libavoid собран штатным `vendor/adaptagrams/build/build_linux.sh` (swig 4.2) и положен
+в `vendor/adaptagrams/linux/` (в .gitignore). С ним гейт базы 06e1e74 — exit 0, и на ветке:
+`python -X utf8 tools/suite_baseline.py --check --fast` → **exit 0, «новых красных нет»** (собрано 5539; усыхания нет;
+«позеленел» только `test_t10_corpus_chain[c78e1f02]` — нет корпуса вне git). Четыре «новых» красных и
+усыхание из прогона выше были целиком из-за отсутствия libavoid.
