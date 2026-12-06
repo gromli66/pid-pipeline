@@ -352,6 +352,48 @@ def test_two_task_copies_do_not_interleave(pg, monkeypatch):
 
 
 @needs_pg
+def test_task_waiting_for_sheet_rechecks_generation(pg):
+    """Копия задачи сверила поколение и ждёт замок листа; пока ждала, лист откатили.
+    Получив замок, она снимается (Ignore), а не работает по откатанному листу."""
+    from celery.exceptions import Ignore
+
+    factory, engine = pg
+    uid = _pg_sheet(factory)
+    holder = sheet_lock.TaskSheetLock(uid, engine)
+    holder.acquire()                       # первая копия работает
+    outcome = []
+
+    def _second_copy():
+        try:
+            guard.capture_for_task(types.SimpleNamespace(headers={}), [uid], {}, factory)
+            guard.acquire_task_lock(factory)
+            outcome.append("ran")
+        except Ignore:
+            outcome.append("ignored")
+            outcome.append(guard.current())
+        finally:
+            guard.release_task_lock()
+            guard.release()
+
+    t = threading.Thread(target=_second_copy)
+    t.start()
+    time.sleep(0.5)                        # вторая копия ждёт замок
+    s = factory()
+    bump_generation(s.get(Diagram, uuid.UUID(uid)))
+    s.commit()
+    s.close()
+    holder.release()
+    t.join(timeout=10)
+    assert outcome == ["ignored", None]
+    # замок второй копии отпущен — третья берёт его сразу
+    third = sheet_lock.TaskSheetLock(uid, engine)
+    started = time.monotonic()
+    third.acquire()
+    third.release()
+    assert time.monotonic() - started < 1.0
+
+
+@needs_pg
 def test_task_lock_is_per_sheet(pg):
     """Задачи РАЗНЫХ листов друг друга не ждут."""
     factory, engine = pg
@@ -622,3 +664,41 @@ def test_migration_0014_down_up_on_data_postgres(pg):
     assert got == ("Печора", True, "scan", 3)
     from sqlalchemy import inspect as sa_inspect
     assert "diagrams_meta_0014_backup" not in sa_inspect(engine).get_table_names()
+
+
+# --- старый клиент ------------------------------------------------------------------
+
+def test_old_client_shows_busy_sheet_as_error_without_retry(monkeypatch):
+    """Старый десктоп-клиент на занятом листе: 409 сервера — `APIError` с текстом
+    сервера (окно «Ошибка отката» его показывает), один запрос, без повторов
+    (повтор неидемпотентного отката — решение оператора)."""
+    import httpx
+    from fastapi import HTTPException
+
+    from ui.services.api_client import APIClient, APIError
+
+    class _Busy:
+        def get_bind(self):
+            return _fake_db("postgresql").get_bind()
+
+        async def execute(self, *_a, **_k):
+            return types.SimpleNamespace(scalar=lambda: False)   # замок занят
+
+    with pytest.raises(HTTPException) as server:
+        asyncio.run(sheet_lock.lock_sheet_or_409(_Busy(), uuid.uuid4(), wait_sec=0))
+    assert server.value.status_code == 409
+
+    calls = []
+
+    def _handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(409, json={"detail": server.value.detail})
+
+    client = APIClient(base_url="http://api", retry_delay=0)
+    client._client = httpx.Client(base_url="http://api", transport=httpx.MockTransport(_handler))
+    with pytest.raises(APIError) as err:
+        client.rollback_diagram(str(uuid.uuid4()), "skeletonized")
+    assert err.value.status_code == 409
+    assert err.value.message == server.value.detail
+    assert "повторите" in err.value.message
+    assert len(calls) == 1

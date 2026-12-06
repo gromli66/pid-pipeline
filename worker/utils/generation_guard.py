@@ -350,6 +350,23 @@ def acquire_task_lock(session_factory) -> Optional[object]:
     lock = sheet_lock.TaskSheetLock(bound[0], engine)
     lock.acquire()
     _task_lock.set(lock)
+    # Пока ждали другую задачу листа, лист могли откатить: сверка поколения в
+    # `capture_for_task` была ДО ожидания. Сверить ещё раз уже под замком.
+    db = session_factory()
+    try:
+        found, actual = read_generation(db, bound[0])
+    finally:
+        db.close()
+    if found and actual != bound[1]:
+        logger.warning(
+            "stale task skipped after waiting for sheet: uid=%s task_generation=%s sheet_generation=%s",
+            bound[0], bound[1], actual,
+            extra={"uid": bound[0], "event": "stale_generation",
+                   "task_generation": bound[1], "sheet_generation": actual},
+        )
+        release_task_lock()
+        release()
+        raise Ignore(f"stale generation {bound[1]} != {actual}")
     return lock
 
 
