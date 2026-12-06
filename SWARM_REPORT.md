@@ -66,7 +66,17 @@
 | трубы `predict` | 666.2 МБ | 402.5 МБ |
 | перекрёстки `run_inference` | 709.3 МБ | 477.2 МБ |
 
-Гейт `python -X utf8 tools/suite_baseline.py --check --fast`: GATE_RESULT
+Гейт `python -X utf8 tools/suite_baseline.py --check --fast` (QT offscreen): **rc 1, но все отклонения — окружение
+облака, не пункт**; доказано прогоном тех же тестов на чистом дереве `06e1e74` (до пункта, git worktree) — те же
+красные и та же усушка:
+- усушка 42 тестов: `test_avoid_router.py` 15→0, `test_edit_avoid.py` 15→0, `ui/test_drag_avoid.py` 12→0 — skip
+  «vendored-биндинг libavoid недоступен»: в `vendor/adaptagrams` лежит только Windows-сборка (`win/`), облако — Linux/py3.13;
+- новые красные (4): `test_collection_clean::test_suite_does_not_shrink` (та же усушка),
+  `test_layout_smoke::test_invariants_not_worse_than_base`, `ui/test_smooth_redteam::test_button_keeps_nodes_on_the_sheet[слева|справа]`
+  — на `06e1e74` красные так же (раскладка без libavoid);
+- позеленел 1 (`test_canvas_pipeline_golden::test_t10_corpus_chain[c78e1f02]`) — базу НЕ переснимал: окружение не
+  эталонное (Windows/py3.11), пересъём — решение на эталонной машине.
+Ни один файл П46 в этих тестах не участвует. На Windows-эталоне гейт стоит перепрогнать перед слиянием.
 
 ## Риск
 
