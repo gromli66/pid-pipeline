@@ -708,3 +708,57 @@ def test_broken_reason_has_no_machine_paths(storage, tmp_path):
     assert str(tmp_path) not in meta_bytes
     assert _meta(tmp_path / "out1", UID_A)["broken"]  # сравнивали не пустоту
     assert _tree(tmp_path / "out1") == _tree(tmp_path / "out2")
+
+
+# --------------------------------------------------------------------------
+# Ревью Fable, круг 2 (R2-1): причину собирает код, а не str(exc)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["st\\or", "st'or\"x"])
+def test_broken_reason_survives_paths_that_repr_escapes(tmp_path, name):
+    """R2-1: PIL кладёт путь через %r — с экранированием он не вырезался бы.
+
+    Linux-аналог Windows (`C:\\...` у repr — с удвоенными косыми): каталог
+    хранилища с обратной косой или кавычками в имени.
+    """
+    import shutil
+
+    plain = tmp_path / "plain" / "diagrams"
+    _full_sheet(plain / UID_A, seed=1)
+    (plain / UID_A / "original" / "image_raw.png").write_bytes(b"not a png")
+    (plain / UID_A / "junction" / "bridge_mask.png").write_bytes(b"not a png")
+    (plain / UID_A / "graph" / "graph_validated.json").write_text(
+        '{"nodes": [', encoding="utf-8")
+    odd = tmp_path / name / "diagrams"
+    shutil.copytree(plain, odd)
+
+    pair_bench.export_dataset(plain, tmp_path / "out1", code="c0ffee")
+    pair_bench.export_dataset(odd, tmp_path / "out2", code="c0ffee")
+
+    broken = _meta(tmp_path / "out2", UID_A)["broken"]
+    assert set(broken) == {"original.raw", "junction.auto", "graph.operator"}
+    for reason in broken.values():
+        assert tmp_path.name not in reason       # ни одного абсолютного пути
+        assert "diagrams" not in reason and UID_A not in reason
+    assert broken["original.raw"] == \
+        "UnidentifiedImageError (original/image_raw.png)"
+    assert broken["graph.operator"].startswith("JSONDecodeError: ")
+    assert broken["graph.operator"].endswith(" (graph/graph_validated.json)")
+    assert _tree(tmp_path / "out1") == _tree(tmp_path / "out2")
+
+
+def test_broken_reason_on_windows_paths():
+    """R2-1: путь Windows в сообщении PIL — в причине только путь слоя."""
+    from pathlib import PureWindowsPath
+
+    from PIL import UnidentifiedImageError
+
+    sheet = PureWindowsPath(r"C:\data\storage\diagrams") / UID_A
+    path = sheet / "original" / "image_raw.png"
+    exc = UnidentifiedImageError("cannot identify image file %r" % str(path))
+
+    assert pair_bench._broken_reason(exc, path, sheet) == \
+        "UnidentifiedImageError (original/image_raw.png)"
+    assert pair_bench._broken_reason(
+        PermissionError(13, "Permission denied", str(path)), path, sheet) == \
+        "PermissionError: Permission denied (original/image_raw.png)"

@@ -102,7 +102,7 @@ import os
 import shutil
 import statistics
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1204,6 +1204,26 @@ def _err(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _broken_reason(exc: BaseException, path: PurePath, diagram: PurePath) -> str:
+    """Причина битого слоя для `meta.broken`: без путей машины.
+
+    Собирается самим кодом, а не из `str(exc)`: у OSError (и PIL
+    `UnidentifiedImageError`) там абсолютный путь, причём через `%r` —
+    на Windows и в каталогах с `\\`/кавычками его не вырезать подстрокой
+    (ревью Fable R4, R2-1). Берётся тип, у OSError — `strerror` (без имени
+    файла), у прочих (json, разбор слоя, SyntaxError PIL) — текст: он из
+    содержимого файла, не из пути. Путь — относительно каталога листа;
+    полный — только в логе.
+    """
+    if isinstance(exc, OSError):
+        detail = exc.strerror
+    else:
+        detail = str(exc)
+    rel = path.relative_to(diagram).as_posix()
+    name = type(exc).__name__
+    return f"{name}: {detail} ({rel})" if detail else f"{name} ({rel})"
+
+
 def _junction_points(paths) -> dict:
     jm, bm = (_binary_mask(p) for p in paths)
     return {"junctions": [[round(x, 2), round(y, 2)] for x, y in mask_points(jm)],
@@ -1226,14 +1246,7 @@ def build_sheet(diagram: Path) -> dict:
     uid = diagram.name
 
     def fail(layer, path, exc):
-        # В meta — без путей машины: str(exc) у PIL/OSError несёт абсолютный
-        # путь, и выгрузки с двух машин разошлись бы (ревью Fable R4). Путь —
-        # относительно каталога листа; полный — только в логе.
-        reason = _err(exc)
-        for base in sorted({str(diagram.resolve()), str(diagram.absolute()),
-                            str(diagram)}, key=len, reverse=True):
-            reason = reason.replace(base + os.sep, "")
-        broken[layer] = reason
+        broken[layer] = _broken_reason(exc, path, diagram)
         log.warning("лист %s: слой %s битый (%s): %s", uid, layer, path,
                     _err(exc))
 
