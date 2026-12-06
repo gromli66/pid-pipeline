@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import logging
 
+from modules.ocr.box_orient import is_vertical_box   # тот же предикат, что у кропа
+
 logger = logging.getLogger(__name__)
 
 # --- 1) двойники -----------------------------------------------------------------
@@ -180,7 +182,6 @@ MAX_TOKENS = 64
 
 # --- 3) второй проход по повёрнутому листу ----------------------------------------
 
-VERTICAL_RATIO = 1.4      # тот же порог, что в recognize_surya._crop_oriented
 ROTATED_IOA_DROP = 0.3    # рамка второго прохода, перекрытая первым на ≥30%, — дубль
 
 
@@ -211,8 +212,7 @@ def filter_rotated(rot_boxes, base_boxes, H: int):
     n_not_vertical = n_covered = 0
     for rb in rot_boxes:
         b = unrotate_box(rb, H)
-        w, h = b[2] - b[0], b[3] - b[1]
-        if w <= 0 or h <= VERTICAL_RATIO * w:
+        if int(b[2]) - int(b[0]) <= 0 or not is_vertical_box(b):
             n_not_vertical += 1       # горизонталь/квадрат — дело первого прохода
             continue
         if any(_ioa_small(b, a) >= ROTATED_IOA_DROP for a in base_boxes) or \
