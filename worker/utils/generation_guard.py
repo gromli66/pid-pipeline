@@ -1,0 +1,219 @@
+"""Сторож поколения листа в воркере (В4 16.10, п. 25 плана работ; миграция 0014).
+
+Поздняя запись: откат/переоткрытие CVAT не останавливают бегущую задачу, и она
+после отката пишет старый статус и строки (`worker/tasks/graph.py`, `junction.py`,
+OCR). Сторож:
+
+1. Перед телом задачи (`GenerationGuardedTask.before_start`) запоминает, при каком
+   поколении листа задача работает: из заголовка `pid_generation` (повтор и
+   следующий этап цепочки несут номер породившей задачи), иначе — текущий номер
+   листа из БД. Заголовок с номером, который уже не равен номеру листа, — задача
+   из прошлого поколения: она снимается до начала работы (`Ignore`), без ERROR.
+2. На каждый `commit` любой сессии процесса, пока идёт задача, сверяет номер с БД;
+   не совпал — коммит не проходит (`StaleGenerationError`), строки и статус
+   откатывает транзакция. Сессия, которая сама меняет строку листа, читает номер
+   с `FOR UPDATE` — встаёт в очередь за транзакцией отката и видит её итог.
+3. Задачи, которые задача ставит сама (повтор, следующий этап), получают её номер
+   заголовком (`before_task_publish`).
+
+Пока номер листа NULL и его никто не увеличивал, сторож ничего не меняет:
+NULL == NULL — поколение то же.
+
+Остаётся (шаг 2 потока): номер при ПОСТАНОВКЕ задачи из API (сейчас для задачи из
+API номер берётся при её старте — задача, дождавшаяся очереди после отката, считается
+новой); файлы задач через временный файл + `os.replace` при совпадении номера.
+"""
+
+import logging
+import uuid as _uuid
+from contextvars import ContextVar
+from typing import Optional, Tuple
+
+from celery import Task
+from celery.exceptions import Ignore
+
+from app.services.sheet_generation import GENERATION_HEADER
+
+logger = logging.getLogger(__name__)
+
+_UNSET = object()
+
+#: (uid листа, номер поколения) задачи, которая сейчас идёт в этом процессе.
+_current: ContextVar[Optional[Tuple[str, Optional[int]]]] = ContextVar(
+    "pid_task_generation", default=None
+)
+
+
+class StaleGenerationError(RuntimeError):
+    """Запись задачи из прошлого поколения листа — коммит отклонён."""
+
+    code = "stale_generation"
+
+    def __init__(self, uid: str, expected: Optional[int], actual: Optional[int]):
+        super().__init__(
+            f"sheet {uid}: task generation {expected} != sheet generation {actual} "
+            f"(лист откатили, пока задача шла) — запись отброшена"
+        )
+        self.uid = uid
+        self.expected = expected
+        self.actual = actual
+
+
+def current() -> Optional[Tuple[str, Optional[int]]]:
+    return _current.get()
+
+
+def bind(uid: str, generation: Optional[int]):
+    """Запомнить поколение задачи; вернуть токен для `release`."""
+    return _current.set((str(uid), generation))
+
+
+def release(token=None) -> None:
+    if token is not None:
+        try:
+            _current.reset(token)
+            return
+        except ValueError:
+            # токен из другого контекста (Celery зовёт хуки в одном потоке, но
+            # на всякий случай) — просто обнуляем
+            logger.debug("generation token from another context; clearing")
+    _current.set(None)
+
+
+def _diagram_uid(args, kwargs) -> Optional[str]:
+    """uid листа задачи: `diagram_uid=` или первый позиционный аргумент-UUID."""
+    raw = (kwargs or {}).get("diagram_uid")
+    if raw is None and args:
+        raw = args[0]
+    if raw is None:
+        return None
+    try:
+        return str(_uuid.UUID(str(raw)))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _header_from_request(request) -> object:
+    """Номер из заголовка задачи или `_UNSET`, если заголовка нет."""
+    value = getattr(request, GENERATION_HEADER, None)
+    if value is None:
+        value = (getattr(request, "headers", None) or {}).get(GENERATION_HEADER)
+    if isinstance(value, dict) and "gen" in value:
+        return value["gen"]
+    return _UNSET
+
+
+def read_generation(session, uid: str, lock: bool = False) -> Tuple[bool, Optional[int]]:
+    """(лист найден, номер поколения) из БД в транзакции `session`."""
+    from sqlalchemy import select
+
+    from app.models import Diagram
+
+    stmt = select(Diagram.generation).where(Diagram.uid == _uuid.UUID(uid))
+    if lock:
+        stmt = stmt.with_for_update()
+    row = session.execute(stmt).first()
+    if row is None:
+        return False, None
+    return True, row[0]
+
+
+def _session_touches_diagram(session) -> bool:
+    from app.models import Diagram
+
+    return any(isinstance(obj, Diagram) for obj in (*session.new, *session.dirty, *session.deleted))
+
+
+def check_before_commit(session) -> None:
+    """Слушатель `before_commit`: запись из прошлого поколения не коммитится."""
+    bound = _current.get()
+    if bound is None:
+        return
+    uid, expected = bound
+    # FOR UPDATE — только сессии, которая сама пишет строку листа (она эту строку
+    # всё равно заблокирует на flush). Остальные (репортер под-шага — отдельная
+    # сессия той же задачи) читают без блокировки: иначе вторая сессия ждала бы
+    # замок, который держит первая сессия этой же задачи.
+    found, actual = read_generation(session, uid, lock=_session_touches_diagram(session))
+    if not found:
+        return  # лист удалён — это решает check_deleted, не сторож поколения
+    if actual != expected:
+        logger.warning(
+            "stale task write rejected: uid=%s task_generation=%s sheet_generation=%s",
+            uid, expected, actual,
+            extra={"uid": uid, "event": "stale_generation",
+                   "task_generation": expected, "sheet_generation": actual},
+        )
+        raise StaleGenerationError(uid, expected, actual)
+
+
+_installed = False
+
+
+def install() -> None:
+    """Повесить слушатель на все сессии процесса (идемпотентно)."""
+    global _installed
+    if _installed:
+        return
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    event.listen(Session, "before_commit", check_before_commit)
+    _installed = True
+
+
+def stamp_publish(headers: dict, body) -> None:
+    """`before_task_publish`: задача, поставленная из задачи, наследует её номер."""
+    bound = _current.get()
+    if bound is None or headers is None or GENERATION_HEADER in headers:
+        return
+    try:
+        args, kwargs = body[0], body[1]
+    except (TypeError, IndexError, KeyError):
+        return
+    uid = _diagram_uid(args, kwargs)
+    if uid != bound[0]:
+        return
+    headers[GENERATION_HEADER] = {"uid": bound[0], "gen": bound[1]}
+
+
+def capture_for_task(request, args, kwargs, session_factory) -> Optional[object]:
+    """Запомнить поколение задачи. Вернуть токен или None (задача не про лист).
+
+    Бросает `Ignore`, если задача пришла с номером прошлого поколения.
+    """
+    uid = _diagram_uid(args, kwargs)
+    if uid is None:
+        return None
+    header = _header_from_request(request)
+    db = session_factory()
+    try:
+        found, actual = read_generation(db, uid)
+    finally:
+        db.close()
+    if not found:
+        return None  # удалённый/несуществующий лист — решает check_deleted задачи
+    if header is _UNSET:
+        return bind(uid, actual)
+    if header != actual:
+        logger.warning(
+            "stale task skipped before start: uid=%s task_generation=%s sheet_generation=%s",
+            uid, header, actual,
+            extra={"uid": uid, "event": "stale_generation",
+                   "task_generation": header, "sheet_generation": actual},
+        )
+        raise Ignore(f"stale generation {header} != {actual}")
+    return bind(uid, header)
+
+
+class GenerationGuardedTask(Task):
+    """Базовый класс задач воркера: поколение листа на время задачи."""
+
+    # Сброс — сигналами `task_prerun`/`task_postrun` (`worker/celery_app.py`), а не
+    # `after_return`: тот не зовётся для Retry/Ignore, и номер утёк бы в следующую
+    # задачу процесса.
+
+    def before_start(self, task_id, args, kwargs):
+        from app.db.session import SessionLocal
+
+        capture_for_task(self.request, args, kwargs, SessionLocal)
