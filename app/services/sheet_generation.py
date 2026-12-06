@@ -72,16 +72,23 @@ async def close_stale_stages(db, diagram_uid, reason: str) -> list:
         stage.completed_at = now
         stage.current_step = None
         stage.error_message = reason
+        if stage.started_at:
+            stage.duration_seconds = (now - stage.started_at).total_seconds()
         if stage.celery_task_id:
             task_ids.append(stage.celery_task_id)
     return task_ids
 
 
 def _revoke_one(task_id: str) -> None:
-    """Отозвать задачу без terminate: запись ей всё равно не даст сторож поколения,
-    а убивать процесс на полпути опаснее (прецедент — `layout_dispatch._revoke`).
-    Задачу из очереди revoke снимает до старта — иначе она стартовала бы с НОВЫМ
-    номером листа (номер задачи из API берётся при старте) и считала бы зря."""
+    """Отозвать задачу без terminate: строки БД ей не даст записать сторож
+    поколения, а убивать процесс на полпути опаснее (прецедент —
+    `layout_dispatch._revoke`). Задачу из очереди revoke снимает до старта —
+    иначе она стартовала бы с НОВЫМ номером листа (номер задачи из API берётся
+    при старте) и считала бы зря.
+
+    ⚠ Файлы сторож не охраняет: уже бегущая задача допишет свой файл (холст
+    раскладки пишется до коммита строки). Это шаг 2 сторожа — запись файла при
+    совпадении поколения, — не сделано."""
     from worker.celery_app import celery_app
 
     celery_app.control.revoke(task_id)
