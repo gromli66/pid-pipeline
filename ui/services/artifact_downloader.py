@@ -36,6 +36,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -226,12 +227,27 @@ class ArtifactDownloader(QObject):
         if self._stop.is_set():
             raise Stopped("подготовка не нужна — вкладки больше нет")
         self.progress.emit("Подготовка изображений...")
+        # Подготовка листа идёт секунды; кто умеет, проверяет остановку между
+        # шагами сам (`should_stop`) и выходит `Stopped` (red-team п. 48).
         try:
-            artifacts[PREPARED_KEY] = self.prepare(artifacts)
+            accepts_stop = "should_stop" in inspect.signature(self.prepare).parameters
+        except (TypeError, ValueError):
+            accepts_stop = False      # встроенная/C-функция: подписи нет
+        kwargs = {"should_stop": self._stop.is_set} if accepts_stop else {}
+        try:
+            prepared = self.prepare(artifacts, **kwargs)
+        except Stopped:
+            raise
         except Exception as exc:  # noqa: BLE001 — вкладка повторит в GUI-потоке
             logger.warning("подготовка изображений %s в потоке не удалась "
                            "(вкладка посчитает сама): %s", self.uid[:8], exc,
                            exc_info=True)
+            return
+        # Вкладку закрыли, пока лист готовился: отдавать некому (red-team
+        # п. 48) — тот же исход, что у остановки во время скачивания.
+        if self._stop.is_set():
+            raise Stopped("лист подготовлен, но вкладки больше нет")
+        artifacts[PREPARED_KEY] = prepared
 
     # -- прогон -----------------------------------------------------------
 

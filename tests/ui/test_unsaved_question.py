@@ -566,11 +566,19 @@ def test_pipe_save_opens_a_modal_when_the_operator_saves(monkeypatch, tmp_path):
     monkeypatch.setattr(pt, "QMessageBox", FakeMsgBox)
     FakeMsgBox.calls = []
 
-    def refuse(path):
+    def refuse(mask, path):
         raise APIError("сервер отказал")
 
+    # Пункт 48: вкладка снимает маску в GUI-потоке (`mask_for_save`), а
+    # пишет и грузит её в рабочем (`write_mask`) — отказывает запись.
     fake_tab = types.SimpleNamespace(
-        _editor=types.SimpleNamespace(save_mask=refuse),
+        _editor=types.SimpleNamespace(
+            mask_for_save=lambda: object(), write_mask=refuse,
+            undo_stack=types.SimpleNamespace(revision=1),
+            has_coco_changes=False),
+        uid="u1-38-pipe",
+        api_client=None,
+        status_label=types.SimpleNamespace(setText=lambda text: None),
         temp_dir=tmp_path,
         _save_interactive=True,          # жест оператора, не тик таймера
         # Дверь запрета слепой перезаписи (пункт 1-41) — НАСТОЯЩАЯ, просто
