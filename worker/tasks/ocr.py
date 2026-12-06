@@ -131,7 +131,7 @@ def task_run_ocr(self, diagram_uid: str):
         # Старый путь (профили/конфиг/reclustering/маски/3 итерации) отключён.
         # Логика: modules/ocr/pipeline_clean.py. Модель детекции — TEXT_YOLO_WEIGHTS.
         from worker.utils.device import resolve_device
-        from modules.ocr.pipeline_clean import run_ocr_pipeline_clean
+        from modules.ocr.pipeline_clean import loaded_model_info, run_ocr_pipeline_clean
 
         with obs.step("load_inputs", logger):
             original_image = diagram_dir / "original" / "image.png"
@@ -231,7 +231,8 @@ def task_run_ocr(self, diagram_uid: str):
                 file_size=ocr_result_path.stat().st_size,
             )
             db.add(artifact)
-            complete_stage(stage, {"result_path": rel_path})
+            # sha весов YOLO-text и чекпойнт Surya, реально загруженные в процессе (п. 45)
+            complete_stage(stage, {"result_path": rel_path, "models": loaded_model_info()})
             db.commit()
 
         logger.info("[%s] OCR completed successfully", diagram_uid)

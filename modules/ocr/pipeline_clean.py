@@ -11,7 +11,9 @@ pipeline_clean.py — ЧИСТЫЙ OCR для P&ID (доменная детек�
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -72,6 +74,108 @@ def _ensure_torch_device(device: str):
         os.environ.setdefault("TORCH_DEVICE", "cpu")
 
 
+# --- Кэш моделей на процесс (п. 45 плана работ) -----------------------------------
+# YOLO-text и Surya строились заново на каждый лист и каждый ручной вызов. Воркер OCR —
+# prefork --concurrency=1 без max-tasks-per-child, процесс живёт → модели держим в нём.
+# Ключ YOLO — путь + mtime_ns + размер файла (веса, положенные поверх старых по тому же
+# пути, перечитываются; решение Максима 20.10, Q7); sha256 реально загруженного файла
+# уходит в метрики стадии (loaded_models_info()). Surya грузится не из одного файла, а
+# из кэша datalab по имени чекпойнта — ключ: чекпойнт + устройство + dtype.
+# Выключатель отката: OCR_MODEL_CACHE=0 → прежнее поведение (сборка на каждый вызов).
+_MODEL_CACHE: dict = {}
+_MODEL_INFO: dict = {}
+_MODEL_LOCK = threading.Lock()
+
+
+def _model_cache_enabled() -> bool:
+    return os.getenv("OCR_MODEL_CACHE", "1") != "0"
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _file_key(path: Path) -> tuple:
+    st = path.stat()
+    return (str(path.resolve()), st.st_mtime_ns, st.st_size)
+
+
+def get_yolo_text_model(model_path, device: str = "cpu"):
+    """YOLO-детектор текста, закэшированный на процесс (ключ: путь + mtime + размер)."""
+    from ultralytics import YOLO
+
+    model_path = Path(model_path)
+    with _MODEL_LOCK:
+        for _attempt in range(3):
+            fkey = _file_key(model_path)
+            key = fkey + (str(_yolo_device(device)),)
+            ent = _MODEL_CACHE.get("yolo_text")
+            if _model_cache_enabled() and ent is not None and ent[0] == key:
+                return ent[1]
+            sha = _file_sha256(model_path)
+            model = YOLO(str(model_path))
+            if _file_key(model_path) != fkey:
+                # Файл весов подменили во время загрузки — sha мог не совпасть
+                # с загруженным; читаем заново.
+                logger.warning("OCR model cache: weights changed during load, retry: %s",
+                               model_path)
+                continue
+            _MODEL_INFO["yolo_text"] = {
+                "path": fkey[0], "mtime_ns": fkey[1], "size": fkey[2], "sha256": sha,
+            }
+            if _model_cache_enabled():
+                _MODEL_CACHE["yolo_text"] = (key, model)
+            logger.info("OCR model cache: YOLO-text loaded %s sha256=%s (was cached: %s)",
+                        fkey[0], sha[:12], ent is not None)
+            return model
+        raise ModelLoadError(f"YOLO text-detector weights keep changing: {model_path}")
+
+
+def _surya_key() -> tuple:
+    dev = os.environ.get("TORCH_DEVICE", "")
+    try:
+        from surya.settings import settings as _ss
+    except ImportError:
+        logger.debug("surya.settings unavailable, cache key by TORCH_DEVICE only",
+                     exc_info=True)
+        return ("surya", dev, None, None, None)
+    return ("surya", dev, str(_ss.TORCH_DEVICE_MODEL), str(_ss.MODEL_DTYPE),
+            str(_ss.FOUNDATION_MODEL_CHECKPOINT))
+
+
+def get_surya_recognizer():
+    """Surya RecognitionPredictor, закэшированный на процесс."""
+    with _MODEL_LOCK:
+        key = _surya_key()
+        ent = _MODEL_CACHE.get("surya")
+        if _model_cache_enabled() and ent is not None and ent[0] == key:
+            return ent[1]
+        rec = load_surya_recognizer()
+        _MODEL_INFO["surya"] = {"device": key[1] or key[2], "dtype": key[3],
+                                "checkpoint": key[4]}
+        if _model_cache_enabled():
+            _MODEL_CACHE["surya"] = (key, rec)
+        logger.info("OCR model cache: Surya loaded checkpoint=%s device=%s (was cached: %s)",
+                    key[4], key[1] or key[2], ent is not None)
+        return rec
+
+
+def loaded_model_info() -> dict:
+    """Что реально загружено в процессе (для метрик стадии): sha весов YOLO-text, чекпойнт Surya."""
+    with _MODEL_LOCK:
+        return {k: dict(v) for k, v in _MODEL_INFO.items()}
+
+
+def clear_model_cache() -> None:
+    with _MODEL_LOCK:
+        _MODEL_CACHE.clear()
+        _MODEL_INFO.clear()
+
+
 def run_ocr_pipeline_clean(
     image_path,
     output_dir,
@@ -89,8 +193,6 @@ def run_ocr_pipeline_clean(
     rec_batch=None,
 ) -> dict:
     """Полный чистый OCR одного листа. Возвращает dict в формате ocr_result.json."""
-    from ultralytics import YOLO
-
     image_path = Path(image_path)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -109,7 +211,7 @@ def run_ocr_pipeline_clean(
     # -- Детекция: YOLO тайлинг + схлопывание фрагментов/вложенных (text_detect) --
     with _obs_step("text_detect", logger):
         try:
-            ymodel = YOLO(str(model_path))
+            ymodel = get_yolo_text_model(model_path, device)
             boxes = predict_tiled(ymodel, bgr, tile, overlap, conf, _yolo_device(device))
             n_raw = len(boxes)
             if merge:
@@ -123,7 +225,7 @@ def run_ocr_pipeline_clean(
     # -- Распознавание: Surya (расширение/паддинг/выбеление, вертикаль->вправо) --
     with _obs_step("recognize", logger):
         try:
-            rec = load_surya_recognizer()
+            rec = get_surya_recognizer()
             texts = recognize_boxes(rec, bgr, boxes, expand_frac=expand_frac,
                                     pad_frac=pad_frac, whiten=whiten, batch=rec_batch)
         except PipelineError:
@@ -204,7 +306,7 @@ def recognize_given_boxes(
     if not boxes:
         return []
 
-    rec = load_surya_recognizer()
+    rec = get_surya_recognizer()
     texts = recognize_boxes(rec, bgr, boxes, expand_frac=expand_frac,
                             pad_frac=pad_frac, whiten=whiten)
 
