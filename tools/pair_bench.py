@@ -1235,15 +1235,11 @@ def build_sheet(diagram: Path) -> dict:
     fp_source = None
     if original.is_file():
         try:
-            raw = diagram / ORIGINAL_RAW
-            fp_path = raw if raw.is_file() else original
-            fingerprint, width, height = image_fingerprint(fp_path)
-            if fp_path != original:
-                # Размер — у листа, который едет в набор (очищенный от рамки).
-                from PIL import Image
-                with Image.open(original) as img:
-                    width, height = img.size
-            fp_source = fp_path.relative_to(diagram).as_posix()
+            # Сам лист декодируется всегда: обрезанный image.png не должен
+            # уехать в набор только потому, что рядом цел image_raw.png
+            # (ревью Fable R3).
+            fingerprint, width, height = image_fingerprint(original)
+            fp_source = ORIGINAL
             # Путь, а не байты: лист — самый тяжёлый файл, и держать все
             # листы корпуса в памяти до записи незачем.
             files["original.png"] = original
@@ -1253,6 +1249,16 @@ def build_sheet(diagram: Path) -> dict:
             # на битом PNG.
             fingerprint = width = height = fp_source = None
             fail("original", original, exc)
+        raw = diagram / ORIGINAL_RAW
+        if layers["original"] and raw.is_file():
+            # Отпечаток — по загрузке до очистки рамки; размер — у листа,
+            # который едет в набор. Битый raw не снимает исправный лист:
+            # отпечаток остаётся по image.png.
+            try:
+                fingerprint = image_fingerprint(raw)[0]
+                fp_source = ORIGINAL_RAW
+            except (OSError, ValueError, SyntaxError) as exc:
+                fail("original.raw", raw, exc)
 
     parsed: dict[str, Any] = {}
     for layer, out_rel, src_rel, kind in COPY_LAYERS:

@@ -657,3 +657,37 @@ def test_yolo_with_inf_class_is_broken_not_a_crash(storage, tmp_path):
     assert "detection.predicted" in meta["broken"]
     assert meta["layers"]["detection.validated"] == "detection/validated.txt"
 
+
+def test_broken_raw_does_not_drop_a_good_original(storage, tmp_path):
+    """R3-Б: битый image_raw.png не снимает исправный image.png."""
+    (storage / UID_A / "original" / "image_raw.png").write_bytes(b"not a png")
+    out = tmp_path / "out"
+
+    pair_bench.export_dataset(storage, out, code="c0ffee")
+
+    meta = _meta(out, UID_A)
+    assert meta["layers"]["original"] == "original.png"
+    assert (out / UID_A / "original.png").read_bytes() == \
+        (storage / UID_A / "original" / "image.png").read_bytes()
+    assert meta["image"]["fingerprint_of"] == "original/image.png"
+    assert meta["image"]["sha256_pixels"] is not None
+    assert "original" not in meta["broken"]
+    assert "original.raw" in meta["broken"]
+
+
+def test_truncated_original_is_broken_even_with_a_good_raw(storage, tmp_path):
+    """R3-А: при целом image_raw.png обрезанный image.png не едет в набор."""
+    orig = storage / UID_A / "original"
+    (orig / "image_raw.png").write_bytes((orig / "image.png").read_bytes())
+    data = (orig / "image.png").read_bytes()
+    (orig / "image.png").write_bytes(data[:len(data) // 2])
+    out = tmp_path / "out"
+
+    index = pair_bench.export_dataset(storage, out, code="c0ffee")
+
+    meta = _meta(out, UID_A)
+    assert index["sheets"] == [UID_A]
+    assert meta["layers"]["original"] is None
+    assert not (out / UID_A / "original.png").exists()
+    assert "original" in meta["broken"]
+
