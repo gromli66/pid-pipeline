@@ -762,6 +762,11 @@ class PolylineMaskEditor(QGraphicsView):
             self._erase_patch = TilePatch()
             self.undo_stack.append(("erase_patch", self._erase_patch))
             self._erasing = True
+        else:
+            # Мазок продолжается одной записью стека. Сохранение могло пройти
+            # посреди мазка (тик автосейва, пока ЛКМ зажата): остаток мазка —
+            # новая несохранённая правка (проверка починки 07.12).
+            self.undo_stack.touch()
 
         # Снять плитки под мазком ДО стирания (запас 2 px на растеризацию круга)
         self._erase_patch.grab(

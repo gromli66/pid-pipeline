@@ -55,6 +55,12 @@ class RevisionDeque(deque):
         super().clear()
         self.revision += 1
 
+    def touch(self) -> None:
+        """Изменение без новой записи в стеке (продолжение мазка ластика):
+        ревизия растёт, чтобы сохранённое посреди мазка не считалось
+        сохранённым целиком (проверка починки 07.12)."""
+        self.revision += 1
+
     def rebuilt(self, items) -> "RevisionDeque":
         """Новый стек того же размера с ``items`` и продолженной ревизией."""
         return RevisionDeque(items, maxlen=self.maxlen, revision=self.revision + 1)

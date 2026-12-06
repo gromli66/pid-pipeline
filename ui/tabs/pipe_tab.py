@@ -547,6 +547,13 @@ class PipeTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             if self._editor.has_coco_changes:
                 coco_path = self.temp_dir / "coco_validated.json"
                 if not self._editor.save_coco(str(coco_path)):
+                    if self._editor.coco_full_data:
+                        # Узлы оператора есть, а файл не записался (диск,
+                        # права): это отказ сохранения, как у PNG маски, —
+                        # иначе узлы не уйдут, а вкладка скажет «сохранено».
+                        raise OSError(
+                            f"не удалось записать {coco_path.name} — "
+                            "узлы не ушли на сервер")
                     coco_path = None
             write_mask = self._editor.write_mask
             api, uid = self.api_client, self.uid
