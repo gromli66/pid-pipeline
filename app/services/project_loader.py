@@ -12,6 +12,14 @@ from app.config import settings
 from app.services import class_display
 
 
+def _strict_bool(value, key: str) -> bool:
+    """Флаг проекта — только YAML-булево: строка ``"false"`` под ``bool()``
+    стала бы True и молча включила бы флаг."""
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{key}: ожидается true/false, получено {value!r}")
+
+
 @dataclass
 class ClassInfo:
     """Информация о классе."""
@@ -65,9 +73,18 @@ class DetectionModelConfig:
     iou_threshold: float = 0.5          # Порог IoU при слиянии боксов
     skip_box_thr: float = 0.01          # Минимальный confidence для WBF
     # Сырьё детекции (п. 1 плана работ): порог прогона голов, например 0.05.
-    # Голоса голов и слитый прогон при нём пишутся в detection/heads_005.json и
-    # merged_005.json; боевой выход прежний. None (нет ключа) — сырья нет.
+    # Голоса голов, слитый прогон при нём, sha весов и финальный выход с
+    # уверенностью пишутся в detection/yolo_raw.json; yolo_predicted.txt и CVAT —
+    # побайтно прежние. None (нет ключа) — сырья нет, путь прежний.
     raw_confidence: Optional[float] = None
+    # п. 4: боевой порог `confidence` — ПОСЛЕ слияния голов (WBF), а не на
+    # каждой голове до него. Головы гоняются при raw_confidence (без него 0.05).
+    # Выход меняется намеренно; false (по умолчанию) — прежний выход побайтно.
+    filter_after_merge: bool = False
+    # п. 3: «плотный лист» — детекций слитого сырья с уверенностью
+    # [raw_confidence, confidence) не меньше порога. None — число пишется в
+    # метрики этапа, флаг не судится (dense_sheet = null) до калибровки.
+    dense_sheet_threshold: Optional[int] = None
 
 
 @dataclass
@@ -376,6 +393,14 @@ class ProjectLoader:
                     raw_confidence=(
                         float(mdata["raw_confidence"])
                         if mdata.get("raw_confidence") is not None else None
+                    ),
+                    filter_after_merge=_strict_bool(
+                        mdata.get("filter_after_merge", False),
+                        f"detection.models.{mid}.filter_after_merge",
+                    ),
+                    dense_sheet_threshold=(
+                        int(mdata["dense_sheet_threshold"])
+                        if mdata.get("dense_sheet_threshold") is not None else None
                     ),
                 )
             detection = DetectionConfig(

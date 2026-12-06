@@ -48,6 +48,61 @@ def detections_to_yolo_txt(detections: list) -> str:
     return "\n".join(lines)
 
 
+def _persist_raw(raw, final, detection_dir, yolo_path, *, model_cfg, model_id,
+                 base_confidence, weights_of):
+    """Записать ``yolo_raw.json`` (п. 1) и вернуть метрики плотного листа (п. 3).
+
+    Сырья нет (флаги выкл) — снять ``yolo_raw.json`` прошлого прогона, если он
+    остался: иначе рядом с новым ``yolo_predicted.txt`` лежало бы сырьё чужого
+    поколения. Возвращает None — метрики этапа прежние, ключ в ключ.
+    """
+    from modules.yolo_detector import raw as raw_mod
+
+    raw_path = detection_dir / raw_mod.RAW_FILE_NAME
+    if raw is None:
+        if raw_path.exists():
+            try:
+                raw_path.unlink()
+            except OSError as exc:
+                raise ArtifactWriteError(
+                    f"failed to remove stale {raw_path}", stage="detecting", cause=exc
+                ) from exc
+            logger.info("detection: removed stale raw path=%s", raw_path)
+        return None
+
+    dense = raw_mod.dense_metrics(
+        raw["merged"], raw["confidence"], base_confidence,
+        threshold=model_cfg.dense_sheet_threshold,
+    )
+    weights_by_label = {
+        f"tile{m.tile_size}": str(weights_of(m.weights))
+        for m in model_cfg.ensemble_models
+    }
+    try:
+        payload = raw_mod.build_payload(
+            raw, final,
+            model_id=model_id, base_confidence=base_confidence,
+            merge_strategy=model_cfg.merge_strategy,
+            iou_threshold=model_cfg.iou_threshold,
+            skip_box_thr=model_cfg.skip_box_thr,
+            weights_by_label=weights_by_label,
+            yolo_predicted_bytes=yolo_path.read_bytes(),
+            dense=dense,
+        )
+        raw_mod.write_payload(raw_path, payload)
+    except OSError as exc:
+        raise ArtifactWriteError(
+            f"failed to write {raw_path}", stage="detecting", cause=exc
+        ) from exc
+    logger.info(
+        "detection: saved raw path=%s raw_conf=%s heads=%d merged=%d low_conf=%d dense=%s",
+        raw_path, raw["confidence"], len(raw["heads"]), len(raw["merged"]),
+        dense["low_conf_count"], dense["dense_sheet"],
+        extra={"event": "raw_saved"},
+    )
+    return dense
+
+
 @celery_app.task(
     bind=True,
     name="worker.tasks.detection.task_detect_yolo",
@@ -190,6 +245,22 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
             else:
                 min_conf = base_confidence
 
+            # Сырьё (п. 1) и порог после слияния (п. 4) — флаги проекта, по
+            # умолчанию выкл: raw_confidence=None, filter_after_merge=False.
+            raw_confidence = model_cfg.raw_confidence
+            if raw_confidence is not None and not 0.0 < raw_confidence < 1.0:
+                raise ConfigError(
+                    f"detection model '{effective_model_id}': raw_confidence "
+                    f"must be in (0, 1), got {raw_confidence}",
+                    stage="detecting",
+                )
+            if raw_confidence is not None and raw_confidence >= min_conf:
+                logger.warning(
+                    "detection: raw_confidence=%s не ниже порога голов %s — "
+                    "сырья не будет (project=%s model=%s)",
+                    raw_confidence, min_conf, project_code, effective_model_id,
+                )
+
             device = resolve_device()
             detector = EnsembleDetector(
                 models=[
@@ -208,6 +279,8 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
                 skip_box_thr=model_cfg.skip_box_thr,
                 device=device,
                 per_class_weights=model_cfg.per_class_weights or None,
+                raw_confidence=raw_confidence,
+                filter_after_merge=model_cfg.filter_after_merge,
             )
 
         # ===== Баннер: входы / размеры / модель (DoD §4) =====
@@ -225,8 +298,12 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
             from PIL import Image
             with Image.open(image_path) as _im:
                 _banner["width"], _banner["height"] = _im.size
-        except Exception:
-            pass  # баннер информативный — не роняем задачу из-за размеров
+        except Exception as exc:
+            # баннер информативный — не роняем задачу из-за размеров, но след оставляем
+            logger.warning(
+                "detection: banner size unavailable image=%s: %s", image_path, exc,
+                extra={"event": "banner_size_failed"},
+            )
         logger.info(
             "detection: start image=%s bytes=%s wh=%sx%s model=%s(%s) tiles=%s merge=%s device=%s",
             _banner["image"], _banner.get("bytes"),
@@ -248,6 +325,7 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
                 apply_reverse_mapping=True,  # финальные 34..38 -> сырые 35,37,38,40,41
             )
 
+        raw = getattr(detector, "last_raw", None)
         detection_count_raw = len(detections)
         logger.info(
             "detection: raw detections=%d", detection_count_raw,
@@ -320,6 +398,16 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
             # Создаём артефакт YOLO_PREDICTED
             upsert_artifact(db, diagram_uid, ArtifactType.YOLO_PREDICTED,
                             str(yolo_path), storage_path)
+
+            # Сырьё (п. 1) и плотный лист (п. 3): отдельный файл, строки нет
+            stage_metrics = {"detection_count": detection_count, "model": effective_model_id}
+            raw_metrics = _persist_raw(
+                raw, detections, detection_dir, yolo_path,
+                model_cfg=model_cfg, model_id=effective_model_id,
+                base_confidence=base_confidence, weights_of=_abs_weights,
+            )
+            if raw_metrics is not None:
+                stage_metrics.update(raw_metrics)
 
         # ===== 8. Создаём CVAT task (Волна 1: не фатально, но видимо) =====
         cvat_task_id = None
@@ -415,7 +503,7 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
         diagram.cvat_task_id = cvat_task_id
         diagram.cvat_job_id = cvat_job_id
 
-        complete_stage(stage, {"detection_count": detection_count, "model": effective_model_id})
+        complete_stage(stage, stage_metrics)
         db.commit()
 
         logger.info(

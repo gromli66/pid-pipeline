@@ -41,6 +41,7 @@ from typing import Dict, List, Optional, Tuple, Union
 from modules.yolo_detector.detector import NodeDetector
 from modules.yolo_detector.preprocessing import binarize_for_yolo
 from modules.yolo_detector.config import CLASS_NAMES, REVERSE_REINDEX
+from modules.yolo_detector.raw import DEFAULT_RAW_CONFIDENCE
 
 # Наблюдаемость (Волна 3, §9 #7): под-под-шаги COMPUTE ансамбля видимы в логах.
 # `obs.step` — тонкий лог-примитив без ML-зависимостей; связность modules→app.core
@@ -50,6 +51,27 @@ from app.core.obs import step
 from app.core.errors import ConfigError, InferenceError, PipelineError
 
 logger = get_logger(__name__)
+
+
+def _copy_dets(dets: List[Dict]) -> List[Dict]:
+    """Копия детекций с собственным списком ``bbox`` (сырьё не делит его с боевой)."""
+    out = []
+    for d in dets:
+        c = dict(d)
+        if c.get("bbox") is not None:
+            c["bbox"] = list(c["bbox"])
+        out.append(c)
+    return out
+
+
+def _add_bbox(dets: List[Dict], img_width: int, img_height: int) -> None:
+    """Проставить ``bbox`` = [x1, y1, x2, y2] в пикселях: x по ширине, y по высоте."""
+    for det in dets:
+        x1 = (det["x_center"] - det["width"] / 2) * img_width
+        y1 = (det["y_center"] - det["height"] / 2) * img_height
+        x2 = (det["x_center"] + det["width"] / 2) * img_width
+        y2 = (det["y_center"] + det["height"] / 2) * img_height
+        det["bbox"] = [float(x1), float(y1), float(x2), float(y2)]
 
 
 class EnsembleDetector:
@@ -79,6 +101,7 @@ class EnsembleDetector:
         reverse_reindex: Optional[Dict[int, int]] = None,
         per_class_weights: Optional[Dict[int, Dict[str, float]]] = None,
         raw_confidence: Optional[float] = None,
+        filter_after_merge: bool = False,
     ):
         """
         Args:
@@ -104,10 +127,19 @@ class EnsembleDetector:
                 этом пороге (например 0.05), их голоса и слитый прогон при нём же
                 кладутся в ``self.last_raw``. Боевой выход считается из голосов,
                 отфильтрованных своим порогом головы (строго ``>``, как
-                ``conf_thres`` ultralytics) — NMS ultralytics и SAHI жадные по
-                уверенности, бокс ниже порога не гасит бокс выше, поэтому это тот
-                же прогон при боевом пороге (gate1 §61.1: 41/41). None или порог
-                не ниже боевого — прежний путь, ``last_raw`` = None.
+                ``conf_thres`` ultralytics: ``nms.py`` режет ``> conf_thres``,
+                SAHI поверх не фильтрует). NMS ultralytics (torchvision) и NMS
+                SAHI (``postprocess_type="NMS"``) жадные по уверенности: бокс ниже
+                порога не гасит бокс выше, ``max_det`` оставляет старшие — значит,
+                это тот же прогон, что при боевом пороге. Оговорка — лимит времени
+                NMS ultralytics (``time_limit``) на CPU при тысячах кандидатов
+                (SWARM_REPORT, риск). None или порог не ниже боевого — прежний
+                путь, ``last_raw`` = None.
+            filter_after_merge: п. 4 плана работ — боевой порог ПОСЛЕ слияния
+                голов: головы гоняются при сыром пороге (``raw_confidence``, без
+                него ``DEFAULT_RAW_CONFIDENCE`` = 0.05), в WBF идут все голоса,
+                порог ``confidence_threshold`` режет уже слитые боксы. Выход
+                меняется намеренно; False — прежний путь побайтно.
         """
         self.models_config = []
         for m in models:
@@ -129,9 +161,13 @@ class EnsembleDetector:
             reverse_reindex if reverse_reindex is not None else REVERSE_REINDEX
         )
         self.per_class_weights = per_class_weights or {}
-        self.raw_confidence = (
-            float(raw_confidence) if raw_confidence is not None else None
-        )
+        self.filter_after_merge = bool(filter_after_merge)
+        if raw_confidence is not None:
+            self.raw_confidence: Optional[float] = float(raw_confidence)
+        elif self.filter_after_merge:
+            self.raw_confidence = DEFAULT_RAW_CONFIDENCE
+        else:
+            self.raw_confidence = None
         # Сырьё последнего detect(): {"heads": [...], "merged": [...]} или None
         self.last_raw: Optional[Dict] = None
         # Метки моделей для адаптивных весов: "tile640", "tile1280", ...
@@ -453,15 +489,19 @@ class EnsembleDetector:
                         f"inference failed (tile={cfg['tile_size']})",
                         step="inference", cause=exc,
                     ) from exc
+            fused_input = dets
             if raw_on:
-                # Сырьё — копии: боевая ветка дальше мутирует словари (bbox, reindex)
-                raw_heads.append([dict(d) for d in dets])
+                # Сырьё — глубокие копии: боевая ветка дальше мутирует словари
+                # (bbox, переиндексация), сырьё от этого не меняется.
+                raw_heads.append(_copy_dets(dets))
                 raw_weights.append(cfg["weight"])
                 if self._raw_active(cfg):
                     # Строго `>`: так режет conf_thres ultralytics (nms.py),
-                    # SAHI оставляет `>=` — вместе это `>`.
+                    # SAHI поверх не фильтрует — это выход головы при её пороге.
                     dets = [d for d in dets if d.get("confidence", 1.0) > cfg["confidence"]]
-            all_model_detections.append((dets, cfg["weight"]))
+                # п. 4: в слияние идут ВСЕ голоса сырого прогона, порог — после
+                fused_input = raw_heads[-1] if self.filter_after_merge else dets
+            all_model_detections.append((fused_input, cfg["weight"]))
             per_model_results.append(dets)
 
         # Слияние
@@ -484,38 +524,36 @@ class EnsembleDetector:
                     step="fusion",
                 )
 
-            # Адаптивный per-class WBF, если заданы per-class веса (только для wbf)
-            if self.merge_strategy == "wbf" and self.per_class_weights:
-                merged = self._merge_wbf_adaptive(
-                    boxes_list, scores_list, labels_list, weights
-                )
-            else:
-                merged = merge_fn[self.merge_strategy](
-                    boxes_list, scores_list, labels_list, weights
-                )
+            def _fuse(b, s_, l_, w_, thr=None):
+                # Адаптивный per-class WBF, если заданы per-class веса (только для wbf)
+                if self.merge_strategy == "wbf" and self.per_class_weights:
+                    return self._merge_wbf_adaptive(b, s_, l_, w_, thr=thr)
+                return merge_fn[self.merge_strategy](b, s_, l_, w_, thr=thr)
 
             raw_merged: List[Dict] = []
-            if raw_on:
-                # Слитый прогон при сыром пороге — той же стратегией, на сырьё
-                rb, rs, rl, rw = self._detections_to_arrays(
-                    list(zip(raw_heads, raw_weights))
-                )
-                if self.merge_strategy == "wbf" and self.per_class_weights:
-                    raw_merged = self._merge_wbf_adaptive(rb, rs, rl, rw, thr=self.raw_confidence)
-                else:
-                    raw_merged = merge_fn[self.merge_strategy](
-                        rb, rs, rl, rw, thr=self.raw_confidence
+            if raw_on and self.filter_after_merge:
+                # п. 4: одно слияние всех голосов при сыром пороге; боевой выход —
+                # его же боксы с порогом после слияния (сравнение то же, что в
+                # _arrays_to_detections: отбрасывается `score < порога`).
+                raw_merged = _fuse(boxes_list, scores_list, labels_list, weights,
+                                   thr=self.raw_confidence)
+                merged = [
+                    dict(d) for d in raw_merged
+                    if not d["confidence"] < self.confidence_threshold
+                ]
+            else:
+                merged = _fuse(boxes_list, scores_list, labels_list, weights)
+                if raw_on:
+                    # Слитый прогон при сыром пороге — той же стратегией, на сырьё
+                    rb, rs, rl, rw = self._detections_to_arrays(
+                        list(zip(raw_heads, raw_weights))
                     )
+                    raw_merged = _fuse(rb, rs, rl, rw, thr=self.raw_confidence)
 
-        # Добавить bbox в абсолютных координатах
+        # Добавить bbox в абсолютных координатах [x1, y1, x2, y2] (x — по ширине)
         # (его проставляет одиночный NodeDetector; нужен resolve_overlaps и др.)
         img_height, img_width = img.shape[:2]
-        for det in merged:
-            x1 = (det["x_center"] - det["width"] / 2) * img_width
-            y1 = (det["y_center"] - det["height"] / 2) * img_height
-            x2 = (det["x_center"] + det["width"] / 2) * img_width
-            y2 = (det["y_center"] + det["height"] / 2) * img_height
-            det["bbox"] = [float(x1), float(y1), float(x2), float(y2)]
+        _add_bbox(merged, img_width, img_height)
 
         # Обратная переиндексация
         if apply_reverse_mapping:
@@ -527,18 +565,23 @@ class EnsembleDetector:
         if raw_on:
             # Голоса — в нумерации модели (до переиндексации: на ней per_class_weights
             # и реплей слияния); слитый прогон — в нумерации выхода, как yolo_predicted.
+            raw_merged = _copy_dets(raw_merged)
+            _add_bbox(raw_merged, img_width, img_height)
             if apply_reverse_mapping:
                 raw_merged = self._apply_reverse_reindex(raw_merged)
             self.last_raw = {
                 "confidence": self.raw_confidence,
+                "filter_after_merge": self.filter_after_merge,
                 "image_wh": [int(img_width), int(img_height)],
                 "heads": [
-                    {"label": f"tile{cfg['tile_size']}", "weight": cfg["weight"],
-                     "confidence": cfg["confidence"], "detections": h}
+                    {"label": f"tile{cfg['tile_size']}", "tile_size": cfg["tile_size"],
+                     "weight": cfg["weight"], "confidence": cfg["confidence"],
+                     "weights": str(cfg["weights"]), "detections": h}
                     for h, (_d, cfg) in zip(raw_heads, self._detectors)
                 ],
+                "heads_class_ids": "model",
                 "merged": raw_merged,
-                "merged_reindexed": bool(apply_reverse_mapping),
+                "merged_class_ids": "output" if apply_reverse_mapping else "model",
             }
 
         if return_per_model:
