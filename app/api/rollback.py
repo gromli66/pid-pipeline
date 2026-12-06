@@ -6,6 +6,7 @@ POST /api/diagrams/{uid}/rollback?target_status=detected
   → Устанавливает статус = target_status
 """
 
+import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -17,7 +18,9 @@ import logging
 from app.db.session import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.layout_dispatch import dispatch_layout
-from app.services.sheet_generation import bump_generation
+from app.services.sheet_generation import (
+    bump_generation, close_stale_stages, revoke_stale_tasks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -418,9 +421,15 @@ async def rollback_diagram(
     diagram.error_message = None
     diagram.error_stage = None
     # Новое поколение листа (В4): бегущая задача старого поколения свои записи
-    # уже не закоммитит. В той же транзакции, что и откат.
+    # уже не закоммитит. В той же транзакции, что и откат. Её незавершённую
+    # стадию закрываем здесь же: свой `fail_stage` она тоже не закоммитит, и
+    # строка осталась бы RUNNING навсегда (диспетчер раскладки отвечал бы
+    # ALREADY_RUNNING на каждый вызов — ревью road/sw-gen 07.12).
     bump_generation(diagram)
+    stale_tasks = await close_stale_stages(
+        db, uid, f"stopped: rollback to {target.value}")
     await db.commit()
+    await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
 
     # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
     unlink_artifact_files(uid, art_types)

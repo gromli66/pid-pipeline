@@ -113,7 +113,7 @@ def task_run_layout(self, diagram_uid: str, stage_id: int = None,
 
     from app.db.session import SessionLocal
     from app.models import Artifact, ArtifactType, Diagram
-    from app.models.stage import ProcessingStage, StageType
+    from app.models.stage import ProcessingStage, StageStatus, StageType
     from modules.graph.core import canvas_state
     from modules.graph.core.contours_merge import (
         load_validated_contours, merge_validated_contours, stamp_contours,
@@ -143,6 +143,13 @@ def task_run_layout(self, diagram_uid: str, stage_id: int = None,
         if stage_id is not None:
             stage = db.query(ProcessingStage).filter(
                 ProcessingStage.id == stage_id).first()
+        if stage is not None and stage.status is StageStatus.SKIPPED:
+            # Строку уже закрыли (откат листа или новая истина), а revoke задачу
+            # в очереди не догнал. Не воскрешаем её в RUNNING и не считаем:
+            # на текущую истину диспетчер поставил свою задачу.
+            logger.info("[%s] стадия %s закрыта до старта (%s) — раскладка снята",
+                        diagram_uid, stage.id, stage.error_message)
+            return {"status": "revoked", "diagram_uid": diagram_uid}
         if stage is None:
             from worker.utils.db_helpers import start_stage
             stage = start_stage(db, diagram_uid, StageType.LAYOUT,

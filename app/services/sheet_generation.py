@@ -11,7 +11,11 @@ CVAT, сохранение рамки; поворот — когда появи�
 ни одного.
 """
 
+import logging
+from datetime import datetime
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 #: Имя заголовка Celery, которым задача несёт номер поколения (повторы и
 #: следующие этапы цепочки наследуют его от породившей задачи).
@@ -32,3 +36,62 @@ def bump_generation(diagram) -> int:
 def generation_header(diagram_uid, generation: Optional[int]) -> dict:
     """Заголовок для `send_task(..., headers=...)`: номер, при котором задачу поставили."""
     return {GENERATION_HEADER: {"uid": str(diagram_uid), "gen": generation}}
+
+
+async def close_stale_stages(db, diagram_uid, reason: str) -> list:
+    """Закрыть SKIPPED незавершённые стадии задач листа — в транзакции нового поколения.
+
+    Зовётся рядом с `bump_generation`, до коммита (ревью road/sw-gen 07.12). Задача,
+    начавшая работу при прежнем номере, свою запись не закоммитит — сторож поколения
+    отклонит и результат, и её собственный `fail_stage`. Без этого строка стадии
+    навсегда оставалась RUNNING, а диспетчер раскладки на каждый вызов отвечал
+    ALREADY_RUNNING («пересчитывается» без конца).
+
+    Возвращает celery id закрытых стадий: отозвать их — `revoke_stale_tasks`, ПОСЛЕ
+    коммита (не отзывать задачи, если откат не состоялся).
+    """
+    from sqlalchemy import select
+
+    from app.models.stage import ProcessingStage, StageStatus
+
+    result = await db.execute(
+        select(ProcessingStage).where(
+            ProcessingStage.diagram_uid == diagram_uid,
+            ProcessingStage.status.in_([StageStatus.PENDING, StageStatus.RUNNING]),
+            # Только стадии задач воркера. Строки без задачи — операторские
+            # (рамка `/start`, CVAT-операция в запросе API): сторож поколения их
+            # не трогает, их закрывает собственный эндпоинт. Закрой мы RUNNING-
+            # строку рамки при сохранении очистки, `/complete` её бы не нашёл.
+            ProcessingStage.celery_task_id.isnot(None),
+        )
+    )
+    task_ids = []
+    now = datetime.utcnow()
+    for stage in result.scalars().all():
+        stage.status = StageStatus.SKIPPED
+        stage.completed_at = now
+        stage.current_step = None
+        stage.error_message = reason
+        if stage.celery_task_id:
+            task_ids.append(stage.celery_task_id)
+    return task_ids
+
+
+def _revoke_one(task_id: str) -> None:
+    """Отозвать задачу без terminate: запись ей всё равно не даст сторож поколения,
+    а убивать процесс на полпути опаснее (прецедент — `layout_dispatch._revoke`).
+    Задачу из очереди revoke снимает до старта — иначе она стартовала бы с НОВЫМ
+    номером листа (номер задачи из API берётся при старте) и считала бы зря."""
+    from worker.celery_app import celery_app
+
+    celery_app.control.revoke(task_id)
+
+
+def revoke_stale_tasks(task_ids) -> None:
+    """Отозвать задачи закрытых стадий. Сбой брокера — warning, не ошибка отката:
+    строки уже закрыты и закоммичены, а запись задачи отклонит сторож."""
+    for task_id in task_ids:
+        try:
+            _revoke_one(task_id)
+        except Exception as exc:  # noqa: BLE001 — брокер может быть недоступен
+            logger.warning("generation: не удалось отозвать %s: %s", task_id, exc)
