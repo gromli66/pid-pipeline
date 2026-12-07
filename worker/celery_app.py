@@ -19,6 +19,20 @@ from app.core import obs
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6380/0")
 CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "redis://localhost:6380/0")
 
+# Ручное распознавание текста (п. 21 плана работ) — ЕДИНСТВЕННОЕ место, где заданы
+# очередь, имя задачи и сроки. Оператор выделил область в клиенте и ждёт ответа,
+# поэтому задача идёт не в общую очередь `ocr` (там автоматический OCR листа до
+# ~55 мин в однопоточном воркере), а в свою, которую слушает отдельный сервис
+# `worker_ocr_manual` (docker-compose.yml; `-Q` там сверяется тестом
+# tests/test_ocr_manual_queue.py).
+OCR_MANUAL_QUEUE = "ocr_manual"
+OCR_MANUAL_TASK = "worker.tasks.ocr.task_recognize_boxes"
+#: Сколько API ждёт ответа воркера; по истечении задача отзывается.
+OCR_MANUAL_TIMEOUT_S = 180
+#: Срок жизни сообщения: позже ответа всё равно никто не ждёт. Пока сервис лежит,
+#: запросы не копятся — поднявшийся воркер снимет просроченные без работы.
+OCR_MANUAL_EXPIRES_S = OCR_MANUAL_TIMEOUT_S
+
 # Создаём Celery приложение
 celery_app = Celery(
     "pid_pipeline",
@@ -73,6 +87,7 @@ celery_app.conf.update(
         "default": {},
         "gpu": {},   # GPU detection/segmentation/junction
         "ocr": {},   # OCR worker (separate container)
+        OCR_MANUAL_QUEUE: {},  # ручной OCR (п. 21) — сервис worker_ocr_manual
         "sam2": {},  # SAM2 contour extraction (same worker as gpu)
     },
 
@@ -83,6 +98,8 @@ celery_app.conf.update(
 
 # Роутинг задач по очередям
 celery_app.conf.task_routes = {
+    # Точное имя сильнее шаблона `worker.tasks.ocr.*` ниже (п. 21).
+    OCR_MANUAL_TASK: {"queue": OCR_MANUAL_QUEUE},
     "worker.tasks.detection.*": {"queue": "gpu"},
     "worker.tasks.direction.*": {"queue": "gpu"},
     "worker.tasks.segmentation.*": {"queue": "gpu"},

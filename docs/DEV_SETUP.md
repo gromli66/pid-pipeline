@@ -412,11 +412,11 @@ celery -A worker.celery_app inspect registered
 API уже есть (`STATUS_MACHINE.md §6`). Правок оператора при этом ноль — прогон
 измеряет машину.
 
-Нужен полный P&ID-стек (это **5 сервисов из 15** в `docker-compose.yml`,
+Нужен полный P&ID-стек (это **6 сервисов** P&ID в `docker-compose.yml`,
 остальные — CVAT; CVAT нужен: этап приёмки bbox идёт через него):
 
 ```bash
-docker compose up -d postgres redis api worker worker_ocr cvat_db \
+docker compose up -d postgres redis api worker worker_ocr worker_ocr_manual cvat_db \
   cvat_redis_inmem cvat_redis_ondisk cvat_server cvat_opa cvat_ui traefik
 ```
 

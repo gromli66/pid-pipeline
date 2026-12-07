@@ -713,15 +713,71 @@ async def recognize_ocr_boxes(
     if not boxes:
         return {"results": []}
 
+    from celery.exceptions import TaskRevokedError, TimeoutError as CeleryTimeout
+    from worker.celery_app import (
+        OCR_MANUAL_EXPIRES_S, OCR_MANUAL_QUEUE, OCR_MANUAL_TASK,
+        OCR_MANUAL_TIMEOUT_S, celery_app,
+    )
+
+    # П. 21: своя очередь (отдельный сервис worker_ocr_manual, не ждёт
+    # автоматический OCR листа) и срок жизни сообщения — пока сервис лежит,
+    # запросы не копятся и не выполняются вхолостую после его подъёма.
     try:
-        from worker.celery_app import celery_app
-        async_result = celery_app.send_task(
-            "worker.tasks.ocr.task_recognize_boxes",
+        async_result = await asyncio.to_thread(
+            celery_app.send_task,
+            OCR_MANUAL_TASK,
             args=[str(uid), boxes],
-            queue="ocr",
+            queue=OCR_MANUAL_QUEUE,
+            expires=OCR_MANUAL_EXPIRES_S,
         )
-        items = await asyncio.to_thread(async_result.get, timeout=180)
     except Exception as e:
+        logger.error("[%s] manual OCR dispatch failed: %s", uid, e, exc_info=True)
+        raise HTTPException(status_code=503, detail=(
+            f"Не удалось поставить ручное распознавание в очередь (брокер недоступен): {e}"))
+
+    try:
+        items = await asyncio.to_thread(
+            async_result.get, timeout=OCR_MANUAL_TIMEOUT_S)
+    except (CeleryTimeout, TaskRevokedError):
+        # TaskRevokedError — воркер снял сообщение по `expires` на секунду
+        # раньше, чем истекло ожидание здесь: для оператора это тот же отказ.
+        detail = await asyncio.to_thread(_revoke_manual_ocr, async_result, uid)
+        raise HTTPException(status_code=504, detail=detail)
+    except Exception as e:
+        logger.error("[%s] manual OCR failed: %s", uid, e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Recognition failed: {e}")
 
     return {"results": items}
+
+
+def _revoke_manual_ocr(async_result, uid) -> str:
+    """Отозвать просроченную ручную задачу (п. 21) и сказать оператору, почему.
+
+    Без `terminate`: начатая задача без побочных эффектов досчитает в пределах
+    своего `time_limit`, а убийство дочернего процесса стоило бы перезагрузки
+    Surya (п. 45) следующему запросу. Не начатую воркер снимет при выдаче —
+    по отзыву или по сроку `expires`, что наступит раньше.
+    """
+    from worker.celery_app import OCR_MANUAL_TIMEOUT_S
+
+    try:
+        async_result.revoke()
+    except Exception:  # брокер умер — сообщение всё равно истечёт по expires
+        logger.warning("[%s] manual OCR revoke failed, task %s", uid,
+                       async_result.id, exc_info=True)
+    try:
+        state = async_result.state
+    except Exception:
+        logger.debug("[%s] manual OCR state unavailable", uid, exc_info=True)
+        state = None
+    logger.warning("[%s] manual OCR timed out after %ss, task %s state=%s revoked",
+                   uid, OCR_MANUAL_TIMEOUT_S, async_result.id, state)
+    if state in ("PENDING", "REVOKED"):
+        return (f"Ручное распознавание не начато за {OCR_MANUAL_TIMEOUT_S} с и отменено: "
+                f"сервис ручного OCR (worker_ocr_manual) не запущен или занят. "
+                f"Повторите позже или сообщите администратору.")
+    if state == "STARTED":
+        return (f"Ручное распознавание не уложилось в {OCR_MANUAL_TIMEOUT_S} с, результат отброшен. "
+                f"Выделите меньше областей и повторите.")
+    return (f"Ответ ручного распознавания не получен за {OCR_MANUAL_TIMEOUT_S} с, "
+            f"задача отменена. Повторите позже или сообщите администратору.")

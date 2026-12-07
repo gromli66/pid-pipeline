@@ -19,7 +19,7 @@ from pathlib import Path
 
 from celery.exceptions import SoftTimeLimitExceeded
 
-from worker.celery_app import celery_app
+from worker.celery_app import OCR_MANUAL_TASK, OCR_MANUAL_TIMEOUT_S, celery_app
 from worker.utils.db_helpers import set_diagram_error, check_deleted, start_stage, complete_stage, fail_stage, persist_failed_attempt, make_step_reporter
 from app.core import obs
 from app.core.errors import ArtifactMissingError, OcrError
@@ -320,9 +320,17 @@ def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
 
 
 @celery_app.task(
-    name="worker.tasks.ocr.task_recognize_boxes",
-    time_limit=300,
-    soft_time_limit=280,
+    name=OCR_MANUAL_TASK,
+    # Очередь — по маршруту в celery_app (п. 21): отдельный сервис worker_ocr_manual.
+    # Дольше, чем API ждёт ответа, считать незачем: ответ уже никто не заберёт.
+    soft_time_limit=OCR_MANUAL_TIMEOUT_S,
+    time_limit=OCR_MANUAL_TIMEOUT_S + 20,
+    # Задача без побочных эффектов (только читает лист и возвращает текст), а её
+    # результат нужен лишь в окне ожидания API. Повторная доставка после гибели
+    # воркера (окно невидимости 7200 с) ответа не вернёт — подтверждаем сразу.
+    acks_late=False,
+    # STARTED отличает «сервис не взял задачу» от «не уложился» в ответе API.
+    track_started=True,
 )
 def task_recognize_boxes(diagram_uid: str, boxes: list):
     """П3: распознать переданные ВРУЧНУЮ боксы (ручной режим валидации OCR), батчем.

@@ -248,6 +248,62 @@ services:
     #           count: 1
     #           capabilities: [gpu]
 
+  # Ручное распознавание текста (п. 21 плана работ): оператор выделил область в
+  # клиенте и ждёт ответа (API — до 180 с). В worker_ocr задача стояла бы за
+  # автоматическим OCR листа (до ~55 мин): там один процесс, --concurrency=1, и
+  # вторая очередь в нём ожидание не снимает. Поэтому — свой процесс, тот же
+  # образ, слушает ТОЛЬКО очередь ручного OCR. Имя очереди задано одно —
+  # OCR_MANUAL_QUEUE в worker/celery_app.py; `-Q` ниже сверяет
+  # tests/test_ocr_manual_queue.py. Модели Surya держатся в памяти процесса
+  # (п. 45; без --max-tasks-per-child, иначе кэш терялся бы) — вторая копия
+  # Surya в RAM, её объём не замерен (п. 35).
+  worker_ocr_manual:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker_ocr
+    container_name: pid_worker_ocr_manual
+    logging: *default-logging
+    command: ["celery", "-A", "worker.celery_app", "worker",
+              "--loglevel=info", "--concurrency=1", "--pool=prefork",
+              "-Q", "ocr_manual", "-n", "ocr_manual@%h"]
+    environment:
+      - DATABASE_URL=postgresql://${DB_USER:-pid_user}:${DB_PASSWORD:-changeme}@postgres:5432/${DB_NAME:-pid_pipeline}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - STORAGE_PATH=/storage/diagrams
+      - PROJECTS_CONFIG_DIR=/app/configs/projects
+      - HF_HOME=/models/ocr/hf_cache
+      - RECOGNITION_BATCH_SIZE=64
+      - DETECTOR_BATCH_SIZE=4
+      - PID_DEVICE=${PID_DEVICE:-auto}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - OCR_WHITEN=${OCR_WHITEN:-0}
+      - YOLO_CONFIG_DIR=/tmp/Ultralytics
+    volumes:
+      - ./worker:/app/worker
+      - ./modules:/app/modules
+      - ./configs:/app/configs
+      - ./app:/app/app
+      - ./storage:/storage
+      - ./models/ocr/datalab_cache:/root/.cache/datalab    # Surya models
+      - ./models/ocr/hf_cache:/models/ocr/hf_cache
+    # Живость — ответ своего узла на ping через брокер. Главный процесс отвечает,
+    # даже пока дочерний считает, так что занятый воркер здоровым и остаётся.
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A worker.celery_app inspect ping -d ocr_manual@$$HOSTNAME --timeout 10 >/dev/null"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - pid_network
+
   # Flower - веб-мониторинг Celery (пункт 3.x1 дороги)
   # Читает брокер и опрашивает воркеров; в конвейер ничего не пишет.
   # ⛔ Собирается СТАДИЕЙ образа воркера и поднимается с нашим приложением

@@ -36,7 +36,7 @@ echo "  $cur"
 case "$cur" in *0014_sheet_meta_generation*) good "миграции на head" ;; *) bad "база не на 0014" ;; esac
 
 say "3. Сервисы"
-for c in pid_api pid_worker pid_worker_ocr pid_prtx pid_postgres pid_redis; do
+for c in pid_api pid_worker pid_worker_ocr pid_worker_ocr_manual pid_prtx pid_postgres pid_redis; do
     st=$(docker inspect -f '{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' "$c" 2>/dev/null)
     case "$st" in
         running|running/healthy) good "$c ($st)" ;;
