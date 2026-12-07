@@ -447,7 +447,6 @@ junction_seg:
 contour_extraction:
   enabled: true
   checkpoint: "/models/sam2/sam2_pid_best.pth"
-  base_weights: "/models/sam2/sam2_hiera_small.pt"
   confidence_threshold: 0.85
   snap_dp_eps: 0.15
   snap_threshold: 0.08

@@ -366,7 +366,6 @@ SAM2-модель для извлечения контуров оборудов�
 contour_extraction:
   enabled: true
   checkpoint: "/models/sam2/sam2_pid_best.pth"
-  base_weights: "/models/sam2/sam2_hiera_small.pt"
   confidence_threshold: 0.85
   snap_dp_eps: 0.15
   snap_threshold: 0.08
@@ -383,7 +382,6 @@ contour_extraction:
 |----------|-----|---------|----------|
 | `enabled` | bool | `false` | Включить контурную экстракцию |
 | `checkpoint` | str | `""` | Путь к fine-tuned SAM2 чекпоинту |
-| `base_weights` | str | `""` | Путь к базовым весам SAM2 (Hiera Small) |
 | `confidence_threshold` | float | `0.85` | Минимальный confidence для принятия контура |
 | `snap_dp_eps` | float | `0.15` | Douglas-Peucker epsilon как доля периметра bbox |
 | `snap_threshold` | float | `0.08` | Порог "smart snap" для H/V-привязки рёбер (доля стороны bbox) |
