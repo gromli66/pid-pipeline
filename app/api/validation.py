@@ -15,7 +15,9 @@ from uuid import UUID
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from typing import Annotated, Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, UploadFile, File, Form
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,9 +26,11 @@ from app.core import obs
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.models.stage import StageType
+from app.services import graph_store
 from app.services.dispatch import async_safe_dispatch
 from app.services.layout_dispatch import dispatch_layout
 from app.services.storage import StorageService
+from app.services.sheet_locks import sheet_lock
 from modules.graph.core import canvas_state
 
 logger = logging.getLogger(__name__)
@@ -266,8 +270,101 @@ async def upload_validated_mask(
 # Node mask regeneration helper
 # ---------------------------------------------------------------------------
 
+#: Запас окна вокруг крайних координат полигона: PIL округляет вершины и
+#: обводку, пиксель может лечь на 1 за floor/ceil; 2 — с запасом.
+_NODE_WINDOW_PAD = 2
+#: Дальше этого координаты — «битые»: такую аннотацию считаем старым путём.
+_NODE_COORD_LIMIT = 1_000_000
+
+
+def _node_ann_mask_full(ann: dict, height: int, width: int) -> np.ndarray:
+    """Маска одной аннотации во весь лист — прежний расчёт (редкий путь, эталон)."""
+    from PIL import Image, ImageDraw
+
+    ann_mask = np.zeros((height, width), dtype=np.uint8)
+
+    seg = ann.get("segmentation")
+    if seg and isinstance(seg, list):
+        pil_mask = Image.new("L", (width, height), 0)
+        draw = ImageDraw.Draw(pil_mask)
+        for polygon in seg:
+            if len(polygon) >= 6:
+                coords = [(polygon[i], polygon[i + 1]) for i in range(0, len(polygon), 2)]
+                draw.polygon(coords, outline=1, fill=1)
+        ann_mask = np.array(pil_mask, dtype=np.uint8)
+
+    if ann_mask.max() == 0 and "bbox" in ann and ann["bbox"]:
+        x, y, w, h = [int(v) for v in ann["bbox"]]
+        x2 = min(x + w, width)
+        y2 = min(y + h, height)
+        x = max(0, x)
+        y = max(0, y)
+        ann_mask[y:y2, x:x2] = 1
+    return ann_mask
+
+
+def _node_polygons_window(polygons, height: int, width: int):
+    """Окно (x0, y0, x1, y1) под полигоны; None — координаты не для быстрого пути."""
+    import math
+
+    x_min = y_min = float("inf")
+    x_max = y_max = float("-inf")
+    for coords in polygons:
+        for px, py in coords:
+            for v in (px, py):
+                if not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > _NODE_COORD_LIMIT:
+                    return None
+            x_min = min(x_min, px)
+            x_max = max(x_max, px)
+            y_min = min(y_min, py)
+            y_max = max(y_max, py)
+    return (
+        max(0, math.floor(x_min) - _NODE_WINDOW_PAD),
+        max(0, math.floor(y_min) - _NODE_WINDOW_PAD),
+        min(width, math.ceil(x_max) + _NODE_WINDOW_PAD + 1),
+        min(height, math.ceil(y_max) + _NODE_WINDOW_PAD + 1),
+    )
+
+
+def _image_size_hw(path) -> "tuple[int, int] | None":
+    """(высота, ширина) оригинала по заголовку, без декодирования листа (п. 40, 1б).
+
+    Раньше ради `shape` декодировался весь оригинал `cv2.imread` (A0 ~1.4 с).
+    Заголовок PIL даёт тот же размер, кроме случаев, где `cv2.imread` поворачивает
+    по EXIF; там и при любом сбое чтения заголовка — прежний `cv2.imread`.
+    """
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(path) as im:
+            orientation = im.getexif().get(0x0112, 1)
+            if orientation in (None, 1):
+                width, height = im.size
+                return int(height), int(width)
+    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+        logger.warning("node_mask: размер %s по заголовку не прочитан (%s) — читаем лист целиком",
+                       path, exc)
+    img = cv2.imread(str(path))
+    if img is None:
+        return None
+    return img.shape[0], img.shape[1]
+
+
 def _generate_node_mask_from_coco(coco_data: dict, height: int, width: int) -> np.ndarray:
-    """Generate node_mask from COCO dict (same logic as segmentation.generate_node_mask)."""
+    """Generate node_mask from COCO dict (same logic as segmentation.generate_node_mask).
+
+    Синхронная и тяжёлая — звать через `asyncio.to_thread` (п. 41 плана работ).
+
+    Работа в окне аннотации (п. 40): раньше на каждую аннотацию — маска во весь
+    лист и `np.maximum` по листу (A0: 36 с, всё это время API стоял).
+    ⚠ Полигоны рисуются на ОДНОМ полноразмерном черновом холсте PIL в
+    АБСОЛЮТНЫХ координатах: PIL не инвариантен к сдвигу при дробных координатах
+    (28 из 3 000 полигонов ±1 px), рисовать в кропе со сдвигом нельзя. Из
+    холста читается и обнуляется только окно. «Пустой полигон → bbox» —
+    по каждой аннотации. Результат побайтно равен прежнему
+    (`tests/test_node_mask_crop.py`). С копией в `worker/tasks/segmentation.py`
+    не сводить: там другие правила (RLE, плоский полигон, перехват ошибок).
+    """
     from PIL import Image, ImageDraw
 
     categories = {cat["id"]: cat["name"] for cat in coco_data.get("categories", [])}
@@ -285,33 +382,48 @@ def _generate_node_mask_from_coco(coco_data: dict, height: int, width: int) -> n
     }
 
     mask = np.zeros((height, width), dtype=np.uint8)
+    canvas = None
+    draw = None
 
     for ann in coco_data.get("annotations", []):
         cat_id = ann.get("category_id")
         if cat_id in excluded_ids:
             continue
 
-        ann_mask = np.zeros((height, width), dtype=np.uint8)
-
+        drawn = False
         seg = ann.get("segmentation")
         if seg and isinstance(seg, list):
-            pil_mask = Image.new("L", (width, height), 0)
-            draw = ImageDraw.Draw(pil_mask)
+            polygons = []
             for polygon in seg:
                 if len(polygon) >= 6:
-                    coords = [(polygon[i], polygon[i + 1]) for i in range(0, len(polygon), 2)]
+                    polygons.append([(polygon[i], polygon[i + 1]) for i in range(0, len(polygon), 2)])
+            box = _node_polygons_window(polygons, height, width) if polygons else None
+            if polygons and box is None:
+                # Битые координаты — прежний расчёт во весь лист, без догадок.
+                mask = np.maximum(mask, _node_ann_mask_full(ann, height, width))
+                continue
+            if box is not None and box[0] < box[2] and box[1] < box[3]:
+                if canvas is None:
+                    canvas = Image.new("L", (width, height), 0)
+                    draw = ImageDraw.Draw(canvas)
+                for coords in polygons:
                     draw.polygon(coords, outline=1, fill=1)
-            ann_mask = np.array(pil_mask, dtype=np.uint8)
+                window = np.array(canvas.crop(box), dtype=np.uint8)
+                canvas.paste(0, box)
+                if window.any():
+                    x0, y0, x1, y1 = box
+                    region = mask[y0:y1, x0:x1]
+                    np.maximum(region, window, out=region)
+                    drawn = True
 
-        if ann_mask.max() == 0 and "bbox" in ann and ann["bbox"]:
+        if not drawn and "bbox" in ann and ann["bbox"]:
             x, y, w, h = [int(v) for v in ann["bbox"]]
             x2 = min(x + w, width)
             y2 = min(y + h, height)
             x = max(0, x)
             y = max(0, y)
-            ann_mask[y:y2, x:x2] = 1
-
-        mask = np.maximum(mask, ann_mask)
+            region = mask[y:y2, x:x2]
+            np.maximum(region, 1, out=region)
 
     return mask * 255
 
@@ -361,93 +473,100 @@ async def update_nodes(
     if "annotations" not in coco_data or "categories" not in coco_data:
         raise HTTPException(status_code=400, detail="Invalid COCO format: missing annotations or categories")
 
-    storage = StorageService()
+    # COCO → маска → строки — под замком листа (red-team п. 41): расчёт маски
+    # ушёл в поток, и вторая правка того же листа вклинивалась между записью
+    # COCO и записью маски — на диске оставались COCO одной правки и маска
+    # другой. Другие воркеры uvicorn ждут на FOR UPDATE строки листа.
+    async with sheet_lock("nodes", uid):
+        await db.execute(select(Diagram).where(Diagram.uid == uid).with_for_update())
+        storage = StorageService()
 
-    # 1. Save updated coco_validated.json
-    coco_path, coco_size = await storage.save_file(
-        uid, "detection", "coco_validated.json", content
-    )
-
-    # Update or create COCO_VALIDATED artifact
-    old = await db.execute(
-        select(Artifact).where(
-            Artifact.diagram_uid == uid,
-            Artifact.artifact_type == ArtifactType.COCO_VALIDATED,
+        # 1. Save updated coco_validated.json
+        coco_path, coco_size = await storage.save_file(
+            uid, "detection", "coco_validated.json", content
         )
-    )
-    old_art = old.scalar_one_or_none()
-    if old_art:
-        old_art.file_path = coco_path
-        old_art.file_size = coco_size
-    else:
-        db.add(Artifact(
-            diagram_uid=uid,
-            artifact_type=ArtifactType.COCO_VALIDATED,
-            file_path=coco_path,
-            file_size=coco_size,
-            mime_type="application/json",
-        ))
 
-    # 2. Regenerate node_mask from updated COCO
-    # Get image dimensions from coco_data
-    images = coco_data.get("images", [])
-    if images:
-        img_w = images[0].get("width", 0)
-        img_h = images[0].get("height", 0)
-    else:
-        img_w, img_h = 0, 0
-
-    # Fallback: read from original image
-    if img_w == 0 or img_h == 0:
-        orig_result = await db.execute(
+        # Update or create COCO_VALIDATED artifact
+        old = await db.execute(
             select(Artifact).where(
                 Artifact.diagram_uid == uid,
-                Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+                Artifact.artifact_type == ArtifactType.COCO_VALIDATED,
             )
         )
-        orig_art = orig_result.scalar_one_or_none()
-        if orig_art:
-            orig_full = storage.base_path / orig_art.file_path
-            img = await asyncio.to_thread(cv2.imread, str(orig_full))
-            if img is not None:
-                img_h, img_w = img.shape[:2]
+        old_art = old.scalar_one_or_none()
+        if old_art:
+            old_art.file_path = coco_path
+            old_art.file_size = coco_size
+        else:
+            db.add(Artifact(
+                diagram_uid=uid,
+                artifact_type=ArtifactType.COCO_VALIDATED,
+                file_path=coco_path,
+                file_size=coco_size,
+                mime_type="application/json",
+            ))
 
-    if img_w == 0 or img_h == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot determine image dimensions for node_mask generation",
+        # 2. Regenerate node_mask from updated COCO
+        # Get image dimensions from coco_data
+        images = coco_data.get("images", [])
+        if images:
+            img_w = images[0].get("width", 0)
+            img_h = images[0].get("height", 0)
+        else:
+            img_w, img_h = 0, 0
+
+        # Fallback: read from original image
+        if img_w == 0 or img_h == 0:
+            orig_result = await db.execute(
+                select(Artifact).where(
+                    Artifact.diagram_uid == uid,
+                    Artifact.artifact_type == ArtifactType.ORIGINAL_IMAGE,
+                )
+            )
+            orig_art = orig_result.scalar_one_or_none()
+            if orig_art:
+                orig_full = storage.base_path / orig_art.file_path
+                dims = await asyncio.to_thread(_image_size_hw, orig_full)
+                if dims is not None:
+                    img_h, img_w = dims
+
+        if img_w == 0 or img_h == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot determine image dimensions for node_mask generation",
+            )
+
+        # Синхронный расчёт — вне цикла событий: иначе стоит весь API (п. 41).
+        node_mask = await asyncio.to_thread(_generate_node_mask_from_coco, coco_data, img_h, img_w)
+
+        # Encode and save
+        _, mask_buf = await asyncio.to_thread(cv2.imencode, ".png", node_mask)
+        mask_bytes = mask_buf.tobytes()
+        mask_path, mask_size = await storage.save_file(
+            uid, "segmentation", "node_mask.png", mask_bytes
         )
 
-    node_mask = _generate_node_mask_from_coco(coco_data, img_h, img_w)
-
-    # Encode and save
-    _, mask_buf = await asyncio.to_thread(cv2.imencode, ".png", node_mask)
-    mask_bytes = mask_buf.tobytes()
-    mask_path, mask_size = await storage.save_file(
-        uid, "segmentation", "node_mask.png", mask_bytes
-    )
-
-    # Update or create NODE_MASK artifact
-    old_mask = await db.execute(
-        select(Artifact).where(
-            Artifact.diagram_uid == uid,
-            Artifact.artifact_type == ArtifactType.NODE_MASK,
+        # Update or create NODE_MASK artifact
+        old_mask = await db.execute(
+            select(Artifact).where(
+                Artifact.diagram_uid == uid,
+                Artifact.artifact_type == ArtifactType.NODE_MASK,
+            )
         )
-    )
-    old_mask_art = old_mask.scalar_one_or_none()
-    if old_mask_art:
-        old_mask_art.file_path = mask_path
-        old_mask_art.file_size = mask_size
-    else:
-        db.add(Artifact(
-            diagram_uid=uid,
-            artifact_type=ArtifactType.NODE_MASK,
-            file_path=mask_path,
-            file_size=mask_size,
-            mime_type="image/png",
-        ))
+        old_mask_art = old_mask.scalar_one_or_none()
+        if old_mask_art:
+            old_mask_art.file_path = mask_path
+            old_mask_art.file_size = mask_size
+        else:
+            db.add(Artifact(
+                diagram_uid=uid,
+                artifact_type=ArtifactType.NODE_MASK,
+                file_path=mask_path,
+                file_size=mask_size,
+                mime_type="image/png",
+            ))
 
-    await db.commit()
+        await db.commit()
 
     return {
         "status": "updated",
@@ -898,8 +1017,11 @@ async def complete_simple_graph_validation(
                 str(_storage.base_path / gv_art.file_path),
                 str(_storage.base_path / ocr_art.file_path),
             )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001 — страховка, не основной путь
+        # Основное слияние — в конце OCR-таска; провал страховки не должен
+        # ронять подтверждение схемы, но и молчать ему нельзя.
+        logger.warning("[%s] safety-net слияния OCR -> граф не прошло: %s",
+                       uid, exc, exc_info=True)
 
     # Статус → VALIDATED_GRAPH. Контуры идут СЛЕДУЮЩИМ шагом; авто-пропуск
     # OCR (если отключён) происходит ПОСЛЕ контуров — в complete_contour_validation.
@@ -1013,12 +1135,20 @@ async def save_validated_graph(
     uid: UUID,
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_async_db),
+    if_match: Annotated[Optional[str], Header(alias="If-Match")] = None,
+    keep_text_layer: Annotated[bool, Query()] = False,
 ):
     """
     Сохранить валидированный граф.
 
     Принимает JSON файл графа, сохраняет как GRAPH_VALIDATED артефакт.
     Автоматически переводит в VALIDATING_GRAPH если ещё BUILT.
+
+    Запись — через одну точку `graph_store` (ревизия + файловый замок).
+    `If-Match: "<ревизия>"` — ревизия графа, от которой строил клиент: граф
+    на сервере успел измениться (повторный OCR влил новый прогон, сохранила
+    другая вкладка) -> 409, файл не тронут. Без заголовка запись безусловная
+    (клиенты, которые ещё не передают ревизию). Ответ несёт новую `revision`.
     """
     result = await db.execute(select(Diagram).where(Diagram.uid == uid))
     diagram = result.scalar_one_or_none()
@@ -1062,16 +1192,47 @@ async def save_validated_graph(
             f"expected 'built' or 'validating_graph'",
         )
 
+    # Ревизия и тело разбираются ДО смены статуса: отказ (400/409) не должен
+    # оставлять за собой полузаписанное состояние.
+    try:
+        base_revision = graph_store.parse_if_match(if_match)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"If-Match: ожидался номер ревизии графа, пришло {if_match!r}")
+    content = await file.read()
+    try:
+        graph = json.loads(content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400,
+                            detail=f"Граф не читается как JSON: {exc}")
+    if not isinstance(graph, dict):
+        raise HTTPException(status_code=400, detail="Граф — не JSON-объект")
+
+    # Сохраняем файл — через одну точку записи графа (ревизия + замок).
+    storage = StorageService()
+    stage_path = storage.get_stage_path(uid, "graph")
+    graph_path = stage_path / "graph_validated.json"
+    try:
+        revision = await asyncio.to_thread(
+            graph_store.write_graph, graph_path, graph,
+            base_revision=base_revision, keep_text_layer=keep_text_layer)
+    except graph_store.RevisionConflict as exc:
+        raise HTTPException(status_code=409, detail=(
+            "Граф на сервере изменён после того, как вкладка его открыла "
+            f"(ревизия {exc.current}, у вкладки {exc.expected}): например, "
+            "повторное распознавание текста влило новый прогон. Сохранение "
+            "отклонено, чтобы не затереть эти изменения; вкладка перечитает "
+            "граф."))
+    except graph_store.GraphLockTimeout as exc:
+        raise HTTPException(status_code=503, detail=(
+            f"Граф сейчас записывает другой процесс, повторите сохранение: {exc}"))
+    file_path = str(graph_path.relative_to(storage.base_path))
+    file_size = graph_path.stat().st_size
+
     # Автоматически переводим в VALIDATING_GRAPH
     if diagram.status == DiagramStatus.BUILT:
         diagram.status = DiagramStatus.VALIDATING_GRAPH
-
-    # Сохраняем файл
-    storage = StorageService()
-    content = await file.read()
-    file_path, file_size = await storage.save_file(
-        uid, "graph", "graph_validated.json", content
-    )
 
     # Удаляем старый артефакт если есть
     old_result = await db.execute(
@@ -1100,6 +1261,7 @@ async def save_validated_graph(
     return {
         "status": "saved",
         "file_size": file_size,
+        "revision": revision,
         "uid": str(uid),
     }
 

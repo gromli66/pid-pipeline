@@ -31,6 +31,7 @@ from .config import Config
 from .dataset import TiledInferenceDataset
 from .metrics import extract_local_maxima
 from .model import JunctionSegModel
+from .nms import normalize_radius, suppress_within_radius
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
@@ -127,6 +128,27 @@ def create_visualization(
     return vis
 
 
+def apply_radius_nms(junction_points, bridge_points, nms_radius):
+    """П. 11 (J-S1): подавление повторов по радиусу — отдельно в каждой голове.
+
+    nms_radius ≤ 0 / None (по умолчанию; ключ `junction_seg.nms_radius` не задан) →
+    оба списка возвращаются как есть, выход прежний бит в бит. NMS идёт по точкам
+    после округления уверенности до 4 знаков — так же, как судья стенда считал по
+    `points.json`.
+    """
+    nms_radius = normalize_radius(nms_radius)
+    if nms_radius <= 0:
+        return junction_points, bridge_points
+    j_out = suppress_within_radius(junction_points, nms_radius)
+    b_out = suppress_within_radius(bridge_points, nms_radius)
+    logger.info(
+        "Radius NMS %.1f px: junctions %d -> %d, bridges %d -> %d",
+        float(nms_radius), len(junction_points), len(j_out),
+        len(bridge_points), len(b_out),
+    )
+    return j_out, b_out
+
+
 @torch.no_grad()
 def run_inference(
     model: JunctionSegModel,
@@ -141,6 +163,7 @@ def run_inference(
     bridge_threshold: float = 0.60,
     nms_kernel: int = 3,
     use_amp: bool = True,
+    nms_radius: float = 0,
 ) -> Dict:
     """
     Full tiled inference on one image.
@@ -200,8 +223,12 @@ def run_inference(
                 ) from exc
             raise InferenceError(str(exc), step="inference", cause=exc) from exc
 
-        weight_acc = np.maximum(weight_acc, 1e-8)
-        pred_hm = prob_acc / weight_acc  # [2, H, W]
+        # Нормализация на месте (п. 46): те же float32-операции без новых
+        # [H, W] и [2, H, W] на весь лист.
+        np.maximum(weight_acc, 1e-8, out=weight_acc)
+        np.divide(prob_acc, weight_acc, out=prob_acc)
+        pred_hm = prob_acc  # [2, H, W]
+        del weight_acc
 
     # Extract points
     with _obs_step("extract_points", logger):
@@ -212,6 +239,8 @@ def run_inference(
                            for x, y, c in sorted(j_peaks, key=lambda p: -p[2])]
         bridge_points = [{"x": int(x), "y": int(y), "confidence": round(float(c), 4)}
                          for x, y, c in sorted(b_peaks, key=lambda p: -p[2])]
+        junction_points, bridge_points = apply_radius_nms(
+            junction_points, bridge_points, nms_radius)
 
     elapsed = time.time() - t0
 

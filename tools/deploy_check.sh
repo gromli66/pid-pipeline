@@ -33,7 +33,7 @@ fi
 say "2. Схема базы"
 cur=$(docker compose -f ~/pid/docker-compose.yml run --rm api alembic current 2>/dev/null | tail -1)
 echo "  $cur"
-case "$cur" in *0013_add_prtx*) good "миграции на head" ;; *) bad "база не на 0013" ;; esac
+case "$cur" in *0014_sheet_meta_generation*) good "миграции на head" ;; *) bad "база не на 0014" ;; esac
 
 say "3. Сервисы"
 for c in pid_api pid_worker pid_worker_ocr pid_prtx pid_postgres pid_redis; do

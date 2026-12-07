@@ -5,7 +5,7 @@ Node Detector - YOLO + SAHI inference для P&ID схем.
 - Preprocessing идентичный обучению: NLM → CLAHE → Otsu → Erode
 - Адаптивный SAHI слайсинг под размер изображения
 - Поддержка CUDA/CPU
-- Обратная переиндексация классов (reverse_reindex): 34→35 (output), 35→38 (strelka)
+- Обратная переиндексация классов (reverse_reindex): финальные 34..38 → сырые 35, 37, 38, 40, 41; имя — по финальному id
 - Class-agnostic NMS для фильтрации дубликатов между разными классами
 """
 
@@ -14,6 +14,7 @@ import numpy as np
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Union
 
+from modules.pil_limits import apply_pil_pixel_limit
 from modules.yolo_detector.config import CLASS_NAMES, REVERSE_REINDEX
 
 
@@ -159,11 +160,10 @@ class NodeDetector:
         """
         Применить обратную переиндексацию классов.
 
-        Модель обучена на классах 0-35, где:
-        - 34 = output (изначально было 35 в разметке)
-        - 35 = strelka (изначально было 38 в разметке)
-
-        Этот метод возвращает class_id к исходным значениям разметки.
+        Модель выдаёт финальные id 0..38 (``config.CLASS_NAMES``); этот метод
+        возвращает 34..38 к сырым id разметки (cat_id-1): 35, 37, 38, 40, 41.
+        Имя остаётся именем класса по финальному id — меняется только номер
+        (раньше имя брали по сырому id: ``unknow`` → ``napravlenie``, п. 2 плана).
         """
         if not self.reverse_reindex:
             return detections
@@ -172,10 +172,8 @@ class NodeDetector:
             class_id = det["class_id"]
             if class_id in self.reverse_reindex:
                 det["class_id"] = self.reverse_reindex[class_id]
-                # Обновляем имя класса если есть
                 if det.get("class_name"):
-                    new_id = det["class_id"]
-                    det["class_name"] = self.class_names.get(new_id, f"class_{new_id}")
+                    det["class_name"] = self.class_names.get(class_id, f"class_{class_id}")
 
         return detections
 
@@ -214,8 +212,31 @@ class NodeDetector:
             img = cv2.imread(str(image))
             if img is None:
                 raise ValueError(f"Не удалось загрузить: {image}")
+        elif isinstance(image, np.ndarray):
+            # Кадр не копируем (п. 46): предобработка строит новые массивы
+            # (cvtColor/NLM/...), SAHI 0.11.x — свой PIL-образ (Image.fromarray).
+            # Но в sahi >= 0.12 slice_image режет ndarray БЕЗ копии — срезы
+            # смотрят в кадр вызывающего. Поэтому отдаём read-only вид (0 байт):
+            # попытка модели/SAHI писать в кадр — громкая ошибка, а не тихо
+            # испорченный вход следующей модели. Прямой путь ultralytics — с
+            # копией, как было.
+            if self.use_sahi or self.apply_preprocessing:
+                img = image.view()
+                img.flags.writeable = False
+            else:
+                img = image.copy()
         else:
-            img = image.copy()
+            # PIL-образ, собранный ансамблем один раз на все модели (п. 46):
+            # SAHI берёт его как есть (read_image_as_pil). Иначе — обратно в
+            # numpy тех же байтов (asarray PIL всегда новый массив).
+            img_width, img_height = image.size
+            if self.use_sahi and not self.apply_preprocessing:
+                detections = self._detect_with_sahi(image, img_width, img_height)
+                return self._finish_detections(
+                    detections, img_width, img_height,
+                    return_absolute, apply_reverse_mapping,
+                )
+            img = np.asarray(image)
 
         # Сохраняем оригинальные размеры
         img_height, img_width = img.shape[:2]
@@ -230,6 +251,20 @@ class NodeDetector:
         else:
             detections = self._detect_direct(img, img_width, img_height)
 
+        return self._finish_detections(
+            detections, img_width, img_height,
+            return_absolute, apply_reverse_mapping,
+        )
+
+    def _finish_detections(
+        self,
+        detections: List[Dict],
+        img_width: int,
+        img_height: int,
+        return_absolute: bool,
+        apply_reverse_mapping: bool,
+    ) -> List[Dict]:
+        """Обратная переиндексация и перевод координат (хвост detect())."""
         # Применяем обратную переиндексацию
         if apply_reverse_mapping:
             detections = self._apply_reverse_reindex(detections)
@@ -258,20 +293,25 @@ class NodeDetector:
         slice_size = self.sahi_slice_size
         overlap = self.sahi_overlap_ratio
 
-        result = get_sliced_prediction(
-            image=img,
-            detection_model=self._sahi_model,
-            slice_height=slice_size,
-            slice_width=slice_size,
-            overlap_height_ratio=overlap,
-            overlap_width_ratio=overlap,
-            perform_standard_pred=False,
-            postprocess_type="NMS",
-            postprocess_match_metric="IOU",
-            postprocess_match_threshold=self.iou_threshold,
-            postprocess_class_agnostic=self.class_agnostic_nms,
-            verbose=0,
-        )
+        try:
+            result = get_sliced_prediction(
+                image=img,
+                detection_model=self._sahi_model,
+                slice_height=slice_size,
+                slice_width=slice_size,
+                overlap_height_ratio=overlap,
+                overlap_width_ratio=overlap,
+                perform_standard_pred=False,
+                postprocess_type="NMS",
+                postprocess_match_metric="IOU",
+                postprocess_match_threshold=self.iou_threshold,
+                postprocess_class_agnostic=self.class_agnostic_nms,
+                verbose=0,
+            )
+        finally:
+            # SAHI (read_image_as_pil) ставит PIL `MAX_IMAGE_PIXELS = None` на
+            # весь процесс — потолок п. 51 (modules/pil_limits.py) вернуть.
+            apply_pil_pixel_limit()
 
         detections = []
 
@@ -402,6 +442,39 @@ def detections_to_coco(
         })
 
     return annotations
+
+
+def apply_per_class_confidence(
+    detections: List[Dict],
+    per_class_confidence: Dict[str, float],
+    base_confidence: float,
+    min_conf: Optional[float] = None,
+) -> List[Dict]:
+    """Порог уверенности по имени класса (``class_name``), иначе — общий.
+
+    Инференс идёт с ``min_conf`` = min(общий, поклассовые); здесь отсекается
+    лишнее. Пустой ``per_class_confidence`` — только общий порог, и только
+    если ``min_conf`` был ниже его (иначе список возвращается как есть).
+    """
+    if per_class_confidence:
+        return [
+            d for d in detections
+            if d.get("confidence", 1.0)
+            >= per_class_confidence.get(d.get("class_name", ""), base_confidence)
+        ]
+    if min_conf is not None and min_conf < base_confidence:
+        return [d for d in detections if d.get("confidence", 1.0) >= base_confidence]
+    return detections
+
+
+def unknown_class_keys(per_class_confidence: Dict[str, float]) -> List[str]:
+    """Ключи поклассового порога, которых нет среди имён классов модели.
+
+    Такой ключ молча не срабатывает (опечатка, имя из сырой нумерации или
+    из перевода CVAT) — воркер пишет предупреждение, выход не меняется.
+    """
+    known = set(CLASS_NAMES.values())
+    return sorted(k for k in per_class_confidence if k not in known)
 
 
 def resolve_overlaps(

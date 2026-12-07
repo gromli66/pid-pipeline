@@ -47,6 +47,7 @@ from xml.sax.saxutils import escape
 # ими же сажает концы труб ядро (сервер и «Ручная правка»), а ядро не должно
 # тянуть экспортёр. Здесь — реэкспорт тех же объектов под прежними именами.
 # ---------------------------------------------------------------------------
+from modules.graph.core.text_binding import live_bindings  # noqa: E402
 from modules.graph.core.contact import (  # noqa: E402  (реэкспорт)
     CLASS_NAME_TO_SKIN,
     DIRECTION_ORIENT_CLASSES,
@@ -327,9 +328,37 @@ def determine_side(point_xy, bbox):
     return side, rel_pos
 
 
-def get_node_connections(node_id, edges, nodes):
+def build_incidence(edges) -> dict:
+    """Индекс инцидентности: node_id -> рёбра узла в исходном порядке `edges`.
+
+    Ребро входит в список узла один раз (петля source == target — тоже один).
+    Предикат тот же, что у прежних обходов: e.get('source') / e.get('target').
+    Нужен, чтобы обход «все рёбра на каждый узел» (O(N·E)) стал O(N + E)
+    без смены порядка рёбер (п. 47 плана работ).
+    """
+    index: dict = {}
+    for e in edges or []:
+        s = e.get('source')
+        t = e.get('target')
+        index.setdefault(s, []).append(e)
+        if t != s:
+            index.setdefault(t, []).append(e)
+    return index
+
+
+def _incident_edges(node_id, edges, incidence):
+    """Рёбра узла в исходном порядке: из индекса, если он дан, иначе обходом."""
+    if incidence is not None:
+        return incidence.get(node_id, [])
+    return [e for e in (edges or [])
+            if e.get('source') == node_id or e.get('target') == node_id]
+
+
+def get_node_connections(node_id, edges, nodes, incidence=None):
     """
     Получает все подключения рёбер к узлу.
+
+    incidence — индекс build_incidence(edges); без него обходятся все рёбра.
     """
     connections = []
     node = nodes.get(node_id)
@@ -339,7 +368,7 @@ def get_node_connections(node_id, edges, nodes):
 
     bbox = node['bbox']
 
-    for edge in edges:
+    for edge in (incidence.get(node_id, []) if incidence is not None else edges):
         for role, pt_key, id_key in [
             ('source', 'source_point', 'source'),
             ('target', 'target_point', 'target')
@@ -598,6 +627,7 @@ def generate_flow_detectors(nodes, edges, graph_scale=1.0):
     for e in edges:
         adjacency.setdefault(e['source'], []).append(e['target'])
         adjacency.setdefault(e['target'], []).append(e['source'])
+    incidence = None    # индекс рёбер строится лениво — при первой шайбе
 
     # Типовой размер датчика — среднее по существующим датчикам схемы
     det_sizes = []
@@ -633,7 +663,9 @@ def generate_flow_detectors(nodes, edges, graph_scale=1.0):
         gap = det_h * FLOW_DETECTOR_GAP_FACTOR
 
         # Ориентация трубы у шайбы — по сторонам подключения рёбер
-        conns = get_node_connections(node_id, edges, nodes)
+        if incidence is None:
+            incidence = build_incidence(edges)
+        conns = get_node_connections(node_id, edges, nodes, incidence)
         sides = {c.side for c in conns}
         vertical_pipe = bool(sides) and not ({'LEFT', 'RIGHT'} & sides)
 
@@ -740,7 +772,9 @@ def build_node_kks_map(graph_data: dict) -> dict:
     Возвращает {node_id: text} (только непустой текст).
     """
     kks_map = {}
-    for b in (graph_data.get('bindings') or []):
+    # Привязки на блоках, помеченных удалёнными (привязка v3), не печатаются:
+    # они хранятся ради оператора, а не ради выгрузки.
+    for b in live_bindings(graph_data):
         if b.get('kind') == 'edge':
             continue
         nid = b.get('node_id')
@@ -1119,7 +1153,8 @@ def napravlenie_triangle_points(bbox, direction) -> Optional[list]:
     return [(x1, y2), (x2, y2), (cx, y1)]   # up
 
 
-def napravlenie_incoming_color(node, node_id, edges, nodes, direction) -> Optional[str]:
+def napravlenie_incoming_color(node, node_id, edges, nodes, direction,
+                               incidence=None) -> Optional[str]:
     """Цвет трубы, упирающейся в ОСНОВАНИЕ стрелки (входящей), или None.
 
     Стрелка красится в цвет своей трубы. «Входящая» = ребро, чья точка
@@ -1143,8 +1178,7 @@ def napravlenie_incoming_color(node, node_id, edges, nodes, direction) -> Option
         'up': (cx, y2),
     }[direction]
 
-    incident = [e for e in (edges or [])
-                if e.get('source') == node_id or e.get('target') == node_id]
+    incident = _incident_edges(node_id, edges, incidence)
 
     best, best_d = None, None
     for e in incident:
@@ -1164,7 +1198,7 @@ def napravlenie_incoming_color(node, node_id, edges, nodes, direction) -> Option
 
 
 def generate_fxml_triangle(node, node_id: str, graph_scale: float = 1.0, kks: str = None,
-                           edges=None, nodes=None) -> Optional[str]:
+                           edges=None, nodes=None, incidence=None) -> Optional[str]:
     """
     Генерирует FXML Polygon-треугольник для узла `napravlenie`.
 
@@ -1188,7 +1222,8 @@ def generate_fxml_triangle(node, node_id: str, graph_scale: float = 1.0, kks: st
 
     # Заливка — цвет своей трубы; обводка остаётся контрастной (#333333),
     # иначе стрелка сливается с линией.
-    color = (napravlenie_incoming_color(node, node_id, edges, nodes, direction)
+    color = (napravlenie_incoming_color(node, node_id, edges, nodes, direction,
+                                        incidence=incidence)
              or CLASS_COLORS.get(NAPRAVLENIE_CLASS_NAME, NAPRAVLENIE_COLOR))
     elem_stroke = max(0.3, 1.0 * graph_scale) if graph_scale < 1.0 else 1.0
 
@@ -1207,7 +1242,7 @@ def generate_fxml_triangle(node, node_id: str, graph_scale: float = 1.0, kks: st
     return f'        {comment}\n        <Polygon {" ".join(attrs)} />'
 
 
-def _infer_napravlenie_direction(node, node_id, edges, nodes):
+def _infer_napravlenie_direction(node, node_id, edges, nodes, incidence=None):
     """Направление стрелки для napravlenie-узла, у которого нет flow_direction.
 
     Ручной узел не проходит annotate_direction_nodes (нет классификатора),
@@ -1219,8 +1254,9 @@ def _infer_napravlenie_direction(node, node_id, edges, nodes):
         ПРОЧЬ от подключённого соседа (ребро входит в основание, а не в вершину).
     Центроиды в формате [y, x].
     """
-    incident = [e for e in edges
-                if e.get('source') == node_id or e.get('target') == node_id]
+    incident = (incidence.get(node_id, []) if incidence is not None
+                else [e for e in edges
+                      if e.get('source') == node_id or e.get('target') == node_id])
     if not incident:
         return 'up'
     for e in incident:
@@ -1305,6 +1341,20 @@ def _horizontality(a, b):
     return 0.5 if tot < 1e-9 else dx / tot
 
 
+# Запас рамки полилинии при отсеве пар рёбер в compute_bridge_cuts, px.
+# Рамки дальше друг от друга, чем на запас, не пересекаются геометрически, и
+# _segment_intersection на них даёт None; запас (≫ ошибки округления) держит
+# касания и пересечения на самой границе рамки в проверке (п. 47).
+_BRIDGE_BBOX_SLACK_PX = 1.0
+
+
+def _polyline_bbox(points, slack=_BRIDGE_BBOX_SLACK_PX):
+    """Рамка полилинии (x1, y1, x2, y2) с запасом slack, точки — (x, y)."""
+    xs = [q[0] for q in points]
+    ys = [q[1] for q in points]
+    return (min(xs) - slack, min(ys) - slack, max(xs) + slack, max(ys) + slack)
+
+
 def compute_bridge_cuts(edges, nodes, base_stroke, use_diameter, graph_scale,
                         bridge_gap_factor: float = BRIDGE_GAP_STROKE_FACTOR):
     """Найти мосты геометрически и вычислить разрывы.
@@ -1326,6 +1376,9 @@ def compute_bridge_cuts(edges, nodes, base_stroke, use_diameter, graph_scale,
         pl = _edge_polyline_xy(e, nodes)
         if pl and len(pl) >= 2:
             info.append((e, pl, _edge_stroke_width(e, base_stroke, use_diameter, graph_scale)))
+    # Пары с непересекающимися рамками полилиний пересечений не дают — их
+    # пропускаем, не перебирая сегменты (порядок и состав разрывов те же).
+    boxes = [_polyline_bbox(pl) for _e, pl, _w in info]
 
     def near_node(px, py):
         for nx, ny in node_xy:
@@ -1340,10 +1393,14 @@ def compute_bridge_cuts(edges, nodes, base_stroke, use_diameter, graph_scale,
     for i in range(n):
         ea, pa, wa = info[i]
         a_ends = {ea['source'], ea['target']}
+        ax1, ay1, ax2, ay2 = boxes[i]
         for j in range(i + 1, n):
             eb, pb, wb = info[j]
             # Рёбра с общим узлом соединены — это не мост
             if a_ends & {eb['source'], eb['target']}:
+                continue
+            bx1, by1, bx2, by2 = boxes[j]
+            if ax2 < bx1 or bx2 < ax1 or ay2 < by1 or by2 < ay1:
                 continue
             for ai in range(len(pa) - 1):
                 for bj in range(len(pb) - 1):
@@ -1748,12 +1805,14 @@ def generate_fxml(graph_data: dict, stroke_width: float = LINE_STROKE_WIDTH,
 
     nodes = {n['id']: n for n in graph_data['nodes']}
     edges = graph_data['links']
+    # Рёбра узла — из индекса, а не обходом всех рёбер на каждый узел (п. 47).
+    incidence = build_incidence(edges)
 
     # KKS оборудования — ТОЛЬКО из graph.bindings (node.kks_full не используется).
     kks_by_node = build_node_kks_map(graph_data)
     # Блоки с привязкой (к узлу или ребру) как <Text> не печатаем.
     bound_block_ids = {
-        b.get('block_id') for b in (graph_data.get('bindings') or [])
+        b.get('block_id') for b in live_bindings(graph_data)
         if b.get('block_id')
     }
 
@@ -1790,10 +1849,12 @@ def generate_fxml(graph_data: dict, stroke_width: float = LINE_STROKE_WIDTH,
         # по ребру. Иначе узел ошибочно рисуется прямоугольником.
         if node.get('class_name') == NAPRAVLENIE_CLASS_NAME or node.get('direction_node'):
             if not (node.get('flow_direction') or node.get('direction')):
-                node['direction'] = _infer_napravlenie_direction(node, node_id, edges, nodes)
+                node['direction'] = _infer_napravlenie_direction(
+                    node, node_id, edges, nodes, incidence)
             tri = generate_fxml_triangle(node, node_id, graph_scale,
                                          kks=kks_by_node.get(node_id),
-                                         edges=edges, nodes=nodes)
+                                         edges=edges, nodes=nodes,
+                                         incidence=incidence)
             if tri:
                 polygon_elements.append(tri)
                 stats['polygons'] += 1
@@ -1801,7 +1862,7 @@ def generate_fxml(graph_data: dict, stroke_width: float = LINE_STROKE_WIDTH,
                 continue
 
         # Получаем подключения
-        connections = get_node_connections(node_id, edges, nodes)
+        connections = get_node_connections(node_id, edges, nodes, incidence)
 
         # Вычисляем геометрию
         geometry = calculate_skin_geometry(node, connections)

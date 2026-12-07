@@ -113,10 +113,10 @@ def remove_skeleton_around_nodes(skeleton, nodes_mask, expansion=1, verbose=True
 def trace_from_endpoint(skeleton_binary, endpoint, max_length):
     """Трассировка от endpoint"""
     h, w = skeleton_binary.shape
-    visited = np.zeros_like(skeleton_binary, dtype=bool)
-
+    # Посещённые — множество точек пути (<= max_length), а не bool-маска на весь лист
+    # на каждый конец (п. 44: 30 мс на вызов на A0, тысячи концов).
     path = [tuple(endpoint)]
-    visited[endpoint[0], endpoint[1]] = True
+    visited = {(endpoint[0], endpoint[1])}
 
     current = tuple(endpoint)
 
@@ -132,7 +132,7 @@ def trace_from_endpoint(skeleton_binary, endpoint, max_length):
                 if not (0 <= ny < h and 0 <= nx < w):
                     continue
 
-                if skeleton_binary[ny, nx] > 0 and not visited[ny, nx]:
+                if skeleton_binary[ny, nx] > 0 and (ny, nx) not in visited:
                     neighbors.append((ny, nx))
 
         if len(neighbors) == 0:
@@ -143,7 +143,7 @@ def trace_from_endpoint(skeleton_binary, endpoint, max_length):
 
         current = neighbors[0]
         path.append(current)
-        visited[current[0], current[1]] = True
+        visited.add(current)
 
     return path, False
 
@@ -1018,10 +1018,13 @@ def bfs_connect_endpoints(remaining_endpoints, remaining_ep_indices, skeleton_fi
 
     h, w = skeleton_final.shape
 
+    # Коды признаков пикселя один раз в bytes, плоский индекс y*w+x, концы — словарь (п. 44;
+    # прототип speed_audit/scripts/pre_graph/fastbfs.py). Порядок обхода, условия и приоритет
+    # целей — те же, что в прежней версии с обращением к numpy по точке.
+    # bit0 труба (оригинал < 128), bit1 защитная маска, bit2 контур узлов, bit3 контур background,
+    # bit4 скелет.
     skeleton_binary = (skeleton_final > 127).astype(np.uint8)
     nodes_binary = (nodes_mask > 127).astype(np.uint8)
-    pipe_mask = (original_gray < 128).astype(np.uint8)
-    protection_binary = (protection_mask > 127).astype(np.uint8)
 
     # Контур узлов
     contours, _ = cv2.findContours(nodes_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -1035,13 +1038,22 @@ def bfs_connect_endpoints(remaining_endpoints, remaining_ep_indices, skeleton_fi
         bg_binary = (bg_mask > 127).astype(np.uint8)
         bg_contours, _ = cv2.findContours(bg_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(background_contour, bg_contours, -1, 1, thickness=1)
-    endpoint_mask = np.zeros((h, w), dtype=np.int32)
-    for ep_idx, ep in enumerate(all_endpoints):
-        y, x = ep[0], ep[1]
-        endpoint_mask[y, x] = ep_idx + 1
 
-    # 4-связность
-    directions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    code_arr = (original_gray < 128).astype(np.uint8)
+    code_arr |= (protection_mask > 127).astype(np.uint8) << 1
+    code_arr |= node_contour << 2
+    code_arr |= background_contour << 3
+    code_arr |= skeleton_binary << 4
+    code = code_arr.tobytes()
+    del code_arr
+
+    # Позже записанный конец в той же точке перекрывает ранний — как endpoint_mask[y, x] = idx + 1
+    endpoint_at = {}
+    for ep_idx, ep in enumerate(all_endpoints):
+        endpoint_at[int(ep[0]) * w + int(ep[1])] = ep_idx
+
+    # 4-связность: (dy, dx) в прежнем порядке
+    directions = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
     bfs_connections_mask = np.zeros(skeleton_final.shape, dtype=np.uint8)
     bfs_info = []
@@ -1067,20 +1079,19 @@ def bfs_connect_endpoints(remaining_endpoints, remaining_ep_indices, skeleton_fi
 
         debug_stats['total_bfs'] += 1
 
-        start_y, start_x = ep[0], ep[1]
+        start_y, start_x = int(ep[0]), int(ep[1])
         start_component = endpoint_to_component[ep_idx]
+        start_idx = start_y * w + start_x
 
         # BFS с подсчётом пикселей по маске
-        # visited хранит минимальное количество mask_count для достижения точки
-        visited = {}  # (y, x) → min_mask_count
-        parent = {}  # (y, x) → (parent_y, parent_x)
+        # visited: плоский индекс → min mask_count; parent: плоский индекс → плоский индекс родителя
+        start_mask = 1 if code[start_idx] & 2 else 0
+        visited = {start_idx: start_mask}
+        parent = {start_idx: None}
 
         queue = deque()
         # (y, x, depth, mask_count)
-        start_mask = 1 if protection_binary[start_y, start_x] > 0 else 0
         queue.append((start_y, start_x, 0, start_mask))
-        visited[(start_y, start_x)] = start_mask
-        parent[(start_y, start_x)] = None
 
         found_target = None
         found_type = None
@@ -1092,8 +1103,10 @@ def bfs_connect_endpoints(remaining_endpoints, remaining_ep_indices, skeleton_fi
             if depth >= BFS_MAX_DEPTH:
                 continue
 
+            c_idx = cy * w + cx
             # Пропускаем если уже нашли лучший путь к этой точке
-            if (cy, cx) in visited and visited[(cy, cx)] < mask_count:
+            v = visited.get(c_idx)
+            if v is not None and v < mask_count:
                 continue
 
             for dy, dx in directions:
@@ -1103,71 +1116,69 @@ def bfs_connect_endpoints(remaining_endpoints, remaining_ep_indices, skeleton_fi
                 if not (0 <= ny < h and 0 <= nx < w):
                     continue
 
+                n_idx = ny * w + nx
+                c = code[n_idx]
+
                 # Должны быть на трубе
-                if pipe_mask[ny, nx] == 0:
+                if not c & 1:
                     continue
 
                 # Считаем mask_count для нового пикселя
                 new_mask_count = mask_count
-                if protection_binary[ny, nx] > 0:
+                if c & 2:
                     new_mask_count += 1
                     # Превысили лимит
                     if new_mask_count > BFS_MASK_TOLERANCE:
                         continue
 
                 # Проверяем посещение с учётом mask_count
-                if (ny, nx) in visited and visited[(ny, nx)] <= new_mask_count:
+                v = visited.get(n_idx)
+                if v is not None and v <= new_mask_count:
                     continue
 
-                visited[(ny, nx)] = new_mask_count
-                parent[(ny, nx)] = (cy, cx)
+                visited[n_idx] = new_mask_count
+                parent[n_idx] = c_idx
 
-                # ========================================
-                # ПРОВЕРКА ЦЕЛЕЙ С ПРИОРИТЕТОМ
-                # Присоединение только к ЧУЖОЙ компоненте
-                # ========================================
-
+                # Цели с приоритетом; присоединение только к ЧУЖОЙ компоненте
                 # 1. Node contour (высший приоритет)
-                if node_contour[ny, nx] > 0:
+                if c & 4:
                     # Пропустить background-узлы
-                    if background_contour[ny, nx] > 0:
+                    if c & 8:
                         continue
-                    found_target = (ny, nx)
+                    found_target = n_idx
                     found_type = 'node_contour'
                     break
 
                 # 2. Endpoint другой компоненты
-                ep_at = endpoint_mask[ny, nx]
-                if ep_at > 0:
-                    target_ep_idx = ep_at - 1
-                    if target_ep_idx != ep_idx:
-                        target_component = endpoint_to_component.get(target_ep_idx, -1)
-                        if target_component != start_component and target_ep_idx not in connected_eps and target_ep_idx not in newly_connected:
-                            found_target = (ny, nx)
-                            found_type = 'endpoint'
-                            found_data = target_ep_idx
-                            break
+                target_ep_idx = endpoint_at.get(n_idx)
+                if target_ep_idx is not None and target_ep_idx != ep_idx:
+                    target_component = endpoint_to_component.get(target_ep_idx, -1)
+                    if target_component != start_component and target_ep_idx not in connected_eps and target_ep_idx not in newly_connected:
+                        found_target = n_idx
+                        found_type = 'endpoint'
+                        found_data = target_ep_idx
+                        break
 
                 # 3. Скелет ДРУГОЙ компоненты (только чужой!)
-                if skeleton_binary[ny, nx] > 0:
+                if c & 16:
                     pixel_component = labels[ny, nx]
                     if pixel_component != start_component and pixel_component > 0:
-                        found_target = (ny, nx)
+                        found_target = n_idx
                         found_type = 'other_skeleton'
                         found_data = pixel_component
                         break
 
                 queue.append((ny, nx, depth + 1, new_mask_count))
 
-            if found_target:
+            if found_target is not None:
                 break
 
         # Восстановить путь
-        if found_target:
+        if found_target is not None:
             path = []
             current = found_target
             while current is not None:
-                path.append(current)
+                path.append(divmod(current, w))
                 current = parent.get(current)
             path.reverse()
 

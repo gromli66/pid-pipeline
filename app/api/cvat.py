@@ -519,8 +519,10 @@ async def reopen_bbox_validation(
     """
     obs.bind(uid=str(uid), phase="cvat_validation")
 
-    result = await db.execute(select(Diagram).where(Diagram.uid == uid))
-    diagram = result.scalar_one_or_none()
+    # Строка листа FOR UPDATE первым запросом — до purge и bump: коммит бегущей
+    # задачи и переоткрытие идут по очереди (ревью Fable круга 3, R1).
+    from app.services.sheet_generation import lock_sheet
+    diagram = await lock_sheet(db, uid)
     if not diagram:
         raise HTTPException(status_code=404, detail="Diagram not found")
 
@@ -570,6 +572,10 @@ async def reopen_bbox_validation(
         diagram.status = DiagramStatus.VALIDATING_BBOX
         diagram.error_message = None
         diagram.error_stage = None
+        # Новое поколение листа (В4): задача, которую revoke не догнал (в очереди
+        # без строки стадии или уже дописывает), свои записи не закоммитит.
+        from app.services.sheet_generation import bump_generation
+        bump_generation(diagram)
         await db.commit()
 
         # 4. Диск — только после коммита: строку откатит транзакция, файл не вернуть.

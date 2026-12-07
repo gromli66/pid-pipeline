@@ -11,7 +11,12 @@ text_filter.py — пост-обработка распознанных бокс
 """
 from __future__ import annotations
 
+import logging
 import re
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
 
 _CYR = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя"
 _LAT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -65,23 +70,58 @@ def _norm(s):
     return re.sub(r"\s+", "", (s or "").lower())
 
 
+def _overlap_candidates(bboxes, pos, order):
+    """Позиции jj > pos (в порядке order), чьи рамки пересекаются с рамкой order[pos]
+    положительной площадью по обеим осям. Пары вне списка имеют inter == 0 (п. 45)."""
+    i = order[pos]
+    rest = order[pos + 1:]
+    b = bboxes[rest]
+    a = bboxes[i]
+    ok = ((np.minimum(a[2], b[:, 2]) > np.maximum(a[0], b[:, 0]))
+          & (np.minimum(a[3], b[:, 3]) > np.maximum(a[1], b[:, 1])))
+    return (np.nonzero(ok)[0] + pos + 1).tolist()
+
+
 def dedup(items, iou_thr=0.5, ioa_thr=0.6):
-    """items: [{bbox,text,conf,...}]. Помечает дубли. Возврат: (kept, dropped[(item,reason)])."""
+    """items: [{bbox,text,conf,...}]. Помечает дубли. Возврат: (kept, dropped[(item,reason)]).
+
+    Ускорение (п. 45 плана работ): пары с непересекающимися рамками пропускаются —
+    при inter == 0 iou = ioa = 0 и ни одно условие сброса не срабатывает (если пороги
+    > 0); нормализация текста — один раз на бокс. Результат и порядок — те же.
+    """
     n = len(items)
     drop = [False] * n
     order = sorted(range(n), key=lambda i: -(items[i].get("conf", 0)))  # сильные первыми
+    norms = [None] * n
+    fast = n > 1 and iou_thr > 0 and ioa_thr > 0
+    if fast:
+        try:
+            bboxes = np.asarray([items[i]["bbox"][:4] for i in range(n)], dtype=np.float64)
+            order_arr = np.asarray(order, dtype=np.intp)
+        except (TypeError, ValueError):
+            logger.debug("dedup: bbox не приводятся к массиву, полный перебор пар",
+                         exc_info=True)
+            fast = False
+        else:
+            if bboxes.ndim != 2 or bboxes.shape[1] != 4:
+                fast = False
     for ii in range(n):
         i = order[ii]
         if drop[i]:
             continue
         a = items[i]["bbox"]
-        for jj in range(ii + 1, n):
+        cand = _overlap_candidates(bboxes, ii, order_arr) if fast else range(ii + 1, n)
+        for jj in cand:
             j = order[jj]
             if drop[j]:
                 continue
             b = items[j]["bbox"]
             iou, ioa = _iou_ioa(a, b)
-            ti, tj = _norm(items[i].get("text")), _norm(items[j].get("text"))
+            if norms[i] is None:
+                norms[i] = _norm(items[i].get("text"))
+            if norms[j] is None:
+                norms[j] = _norm(items[j].get("text"))
+            ti, tj = norms[i], norms[j]
             text_dup = ti and tj and (ti == tj or ti in tj or tj in ti)
             if ioa >= ioa_thr or iou >= iou_thr or (text_dup and ioa > 0.2):
                 drop[j] = True            # i сильнее -> j дубль

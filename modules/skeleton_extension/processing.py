@@ -24,6 +24,7 @@ from .core import (
     remove_orphan_components,
     trim_orphan_components,
 )
+from .fast_ops import min_channels, read_mask_gray
 from .visualization import (
     visualize_protection_mask,
     visualize_all_lines,
@@ -64,8 +65,9 @@ def process_single_image(original_path, prediction_path, nodes_path, output_path
         _t_total = time.time()
 
         original = cv2.imread(original_path)
-        prediction = cv2.imread(prediction_path)
-        nodes = cv2.imread(nodes_path)
+        # Маски: серый 8-битный PNG — сразу IMREAD_GRAYSCALE, иначе старый путь (п. 44)
+        prediction = read_mask_gray(prediction_path)
+        nodes = read_mask_gray(nodes_path)
 
         if original is None or prediction is None or nodes is None:
             print(f"   ❌ Ошибка загрузки")
@@ -76,7 +78,7 @@ def process_single_image(original_path, prediction_path, nodes_path, output_path
             # Минимум по каналам - сохраняет ВСЕ цветные линии (зелёные, синие и т.д.)
             # Зелёная линия: R=0, G=255, B=0 → min=0 (чёрный) ✓
             # Белый фон: R=255, G=255, B=255 → min=255 (белый) ✓
-            original = np.min(original, axis=2)
+            original = min_channels(original)
         if len(prediction.shape) == 3:
             prediction = cv2.cvtColor(prediction, cv2.COLOR_BGR2GRAY)
         if len(nodes.shape) == 3:

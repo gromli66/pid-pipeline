@@ -64,6 +64,19 @@ class DetectionModelConfig:
     merge_strategy: str = "wbf"         # "wbf" | "nms" | "soft_nms"
     iou_threshold: float = 0.5          # Порог IoU при слиянии боксов
     skip_box_thr: float = 0.01          # Минимальный confidence для WBF
+    # Сырьё детекции (п. 1 плана работ): порог прогона голов, например 0.05.
+    # Голоса голов, слитый прогон при нём, sha весов и финальный выход с
+    # уверенностью пишутся в detection/yolo_raw.json; yolo_predicted.txt и CVAT —
+    # побайтно прежние. None (нет ключа) — сырья нет, путь прежний.
+    raw_confidence: Optional[float] = None
+    # п. 4: боевой порог `confidence` — ПОСЛЕ слияния голов (WBF), а не на
+    # каждой голове до него. Головы гоняются при raw_confidence (без него 0.05).
+    # Выход меняется намеренно; false (по умолчанию) — прежний выход побайтно.
+    filter_after_merge: bool = False
+    # п. 3: «плотный лист» — детекций слитого сырья с уверенностью
+    # [raw_confidence, confidence) не меньше порога. None — число пишется в
+    # метрики этапа, флаг не судится (dense_sheet = null) до калибровки.
+    dense_sheet_threshold: Optional[int] = None
 
 
 @dataclass
@@ -115,8 +128,10 @@ class SegmentationConfig:
     overlap: int = 128
     batch_size: int = 4
     threshold: float = 0.5
-    use_tta: bool = True              # Включён по умолчанию (было False)
-    binarize: bool = True
+    # П. 7 плана работ: закрытые варианты не включаются тихо, если ключ выпал
+    # из YAML (TTA — x4 времени на CPU; A_600 обучена на сыром RGB).
+    use_tta: bool = False
+    binarize: bool = False
     binarize_method: str = "adaptive"
 
     # ─── Постобработка ────────────────────────────────────
@@ -203,6 +218,9 @@ class JunctionSegConfig:
     bridge_threshold: float = 0.60
     nms_kernel: int = 3
     square_size: int = 15
+    # П. 11 (J-S1): жадный NMS по радиусу (px) внутри головы; 0 = выкл (выход прежний).
+    # Включать только после перемера на новой модели перекрёстков (31а.4).
+    nms_radius: float = 0
 
 
 @dataclass
@@ -255,6 +273,21 @@ class OcrConfig:
     tile2_overlap: int = 256
     tile3_size: int = 2560
     tile3_overlap: int = 384
+    # П. 20 плана работ: лечение OCR кодом в pipeline_clean (двойники до junk_reason,
+    # max_tokens Surya, второй проход по повёрнутому листу). Выкл = прежний выход.
+    code_fixes: bool = False
+
+
+def _strict_bool(section: str, key: str, value, default: bool) -> bool:
+    """Флаг из YAML — только настоящий bool. Строка "false" в кавычках иначе
+    молча превратилась бы в True."""
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{section}.{key}: ожидается true/false без кавычек, получено {value!r}"
+        )
+    return value
 
 
 @dataclass
@@ -369,6 +402,18 @@ class ProjectLoader:
                     merge_strategy=mdata.get("merge_strategy", "wbf"),
                     iou_threshold=float(mdata.get("iou_threshold", 0.5)),
                     skip_box_thr=float(mdata.get("skip_box_thr", 0.01)),
+                    raw_confidence=(
+                        float(mdata["raw_confidence"])
+                        if mdata.get("raw_confidence") is not None else None
+                    ),
+                    filter_after_merge=_strict_bool(
+                        f"detection.models.{mid}", "filter_after_merge",
+                        mdata.get("filter_after_merge"), False,
+                    ),
+                    dense_sheet_threshold=(
+                        int(mdata["dense_sheet_threshold"])
+                        if mdata.get("dense_sheet_threshold") is not None else None
+                    ),
                 )
             detection = DetectionConfig(
                 default_model=detection_data.get("default_model", "default"),
@@ -420,8 +465,8 @@ class ProjectLoader:
             overlap=seg_data.get("overlap", 128),
             batch_size=seg_data.get("batch_size", 4),
             threshold=seg_data.get("threshold", 0.5),
-            use_tta=seg_data.get("use_tta", True),
-            binarize=seg_data.get("binarize", True),
+            use_tta=seg_data.get("use_tta", False),
+            binarize=seg_data.get("binarize", False),
             binarize_method=seg_data.get("binarize_method", "adaptive"),
             postprocess=seg_data.get("postprocess", True),
             postprocess_config=seg_data.get("postprocess_config", {}),
@@ -471,6 +516,7 @@ class ProjectLoader:
             bridge_threshold=jseg_data.get("bridge_threshold", 0.60),
             nms_kernel=jseg_data.get("nms_kernel", 3),
             square_size=jseg_data.get("square_size", 15),
+            nms_radius=jseg_data.get("nms_radius", 0),
         )
 
         ocr_data = data.get("ocr", {})
@@ -494,6 +540,8 @@ class ProjectLoader:
             tile2_overlap=ocr_data.get("tile2_overlap", 256),
             tile3_size=ocr_data.get("tile3_size", 2560),
             tile3_overlap=ocr_data.get("tile3_overlap", 384),
+            code_fixes=_strict_bool("ocr", "code_fixes",
+                                    ocr_data.get("code_fixes"), False),
         )
 
         ce_data = data.get("contour_extraction", {})

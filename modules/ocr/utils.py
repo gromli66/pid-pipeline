@@ -16,8 +16,12 @@ from PIL import Image, ImageFont
 
 # ── Константы ─────────────────────────────────────────────
 
-# Убираем лимит PIL на огромные изображения (P&ID бывают 8000x6000)
-Image.MAX_IMAGE_PIXELS = None
+# Лимит PIL — общий потолок 16000² (modules/pil_limits.py, п. 51), а не снятие:
+# прежнее `None` при импорте OCR снимало защиту от PNG-«бомб» во всём процессе
+# (стык sw-p43 П51 ↔ OCR, сводка роя 07.12). Легальный лист ≤ 256 Мп открывается как раньше.
+from modules.pil_limits import apply_pil_pixel_limit
+
+apply_pil_pixel_limit()
 
 
 # ── Геометрия bbox ────────────────────────────────────────

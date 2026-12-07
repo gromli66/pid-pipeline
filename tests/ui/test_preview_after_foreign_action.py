@@ -136,7 +136,8 @@ class FakeAPI:
     def upload_canvas_graph(self, uid, path):
         return self._remember("canvas", uid, path)
 
-    def upload_validated_graph(self, uid, path):
+    def upload_validated_graph(self, uid, path, base_revision=None,
+                               keep_text_layer=False):
         return self._remember("validated", uid, path)
 
 

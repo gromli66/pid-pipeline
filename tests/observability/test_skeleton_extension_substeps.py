@@ -54,10 +54,17 @@ def proc(monkeypatch):
     monkeypatch.setitem(sys.modules, "skeleton_extension.core", MagicMock())
     monkeypatch.setitem(sys.modules, "skeleton_extension.visualization", MagicMock())
 
+    # fast_ops (п. 44) processing импортирует сам и держит свой cv2: из кэша он
+    # пришёл бы с моком ПРЕДЫДУЩЕГО теста (а модуль, импортированный здесь, —
+    # с моком этого и протёк бы соседям). Свежий импорт и возврат прежнего.
+    _fast_prev = sys.modules.pop("skeleton_extension.fast_ops", None)
     sys.modules.pop("skeleton_extension.processing", None)
     mod = importlib.import_module("skeleton_extension.processing")
     yield mod
     sys.modules.pop("skeleton_extension.processing", None)
+    sys.modules.pop("skeleton_extension.fast_ops", None)
+    if _fast_prev is not None:
+        sys.modules["skeleton_extension.fast_ops"] = _fast_prev
 
 
 def _z():
@@ -133,3 +140,18 @@ def test_skeletonize_failure_typed_in_logs_and_swallowed(proc, monkeypatch, capl
     events = {(getattr(r, "step", None), getattr(r, "event", None)) for r in caplog.records}
     assert ("skeletonize", "start") in events
     assert ("bfs", "start") not in events
+
+
+# --- 3. Изоляция: fast_ops не держит мок cv2 после фикстуры (п. 44) ---------------
+
+@pytest.mark.parametrize("_round", [1, 2])
+def test_fast_ops_cv2_is_this_tests_mock_and_does_not_leak(proc, _round):
+    """Каждый тест получает fast_ops со СВОИМ моком cv2 (раунд 2 = после раунда 1),
+    а после теардауна в кэше не остаётся модуля, привязанного к моку."""
+    fast = sys.modules["skeleton_extension.fast_ops"]
+    assert fast.cv2 is proc.cv2
+
+
+def test_fast_ops_not_left_mocked_after_fixture():
+    fast = sys.modules.get("skeleton_extension.fast_ops")
+    assert fast is None or not isinstance(fast.cv2, MagicMock)

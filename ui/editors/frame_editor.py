@@ -19,6 +19,7 @@ Frame Editor — переиспользуемый QGraphicsView-редактор
   status_callback                    callable(str) для сообщений
 """
 
+import logging
 import sys
 from collections import deque
 from pathlib import Path
@@ -40,6 +41,9 @@ from PySide6.QtGui import (
 )
 
 from ui.editors.polygon_overlay import PolygonVertexOverlay
+from ui.editors.region_undo import DiffPatch, RectPatch, image_view
+
+logger = logging.getLogger(__name__)
 
 
 class BrightPolygonOverlay(PolygonVertexOverlay):
@@ -368,7 +372,6 @@ class FrameRemoverView(QGraphicsView):
             self._status("Нужно минимум 3 точки.")
             return
 
-        backup = self.image.copy()
         bg = _detect_bg_color(self.image)
         inside = _build_polygon_mask(self.img_w, self.img_h, points)
 
@@ -377,12 +380,14 @@ class FrameRemoverView(QGraphicsView):
         arr[outside, 0] = bg.blue()
         arr[outside, 1] = bg.green()
         arr[outside, 2] = bg.red()
+        # Отмена — только изменённые пиксели, не копия листа (п. 49)
+        patch = DiffPatch.capture(self.image, arr)
         self.image = _np_to_qimg(arr)
         self.image.setDotsPerMeterX(self._dpm_x)
         self.image.setDotsPerMeterY(self._dpm_y)
 
         self._refresh_pixmap()
-        self.undo_stack.append(backup)
+        self.undo_stack.append(("diff", patch))
         self._status(
             f"Внешняя рамка удалена. Фон: RGB({bg.red()},{bg.green()},{bg.blue()})"
         )
@@ -432,7 +437,6 @@ class FrameRemoverView(QGraphicsView):
             self._status("Слишком маленький бокс, отменено.")
             return
 
-        backup = self.image.copy()
         bg = _detect_bg_color(self.image)
         inside = _build_rect_mask(self.img_w, self.img_h, x1, y1, x2, y2)
 
@@ -440,12 +444,14 @@ class FrameRemoverView(QGraphicsView):
         arr[inside, 0] = bg.blue()
         arr[inside, 1] = bg.green()
         arr[inside, 2] = bg.red()
+        # Отмена — только изменённые пиксели, не копия листа (п. 49)
+        patch = DiffPatch.capture(self.image, arr)
         self.image = _np_to_qimg(arr)
         self.image.setDotsPerMeterX(self._dpm_x)
         self.image.setDotsPerMeterY(self._dpm_y)
 
         self._refresh_pixmap()
-        self.undo_stack.append(backup)
+        self.undo_stack.append(("diff", patch))
         self._status(
             f"Внутренний блок удалён ({abs(x2-x1)}×{abs(y2-y1)}px). "
             f"Фон: RGB({bg.red()},{bg.green()},{bg.blue()})"
@@ -622,14 +628,24 @@ class FrameRemoverView(QGraphicsView):
             self._status("Слишком маленькая область обрезки, отменено.")
             return
 
-        backup = self.image.copy()
+        # Отмена — только срезанные полосы, не копия листа (п. 49):
+        # верх и низ во всю ширину, лево и право по высоте остатка.
+        full_w, full_h = self.img_w, self.img_h
+        strips = [
+            RectPatch.grab(self.image, 0, 0, full_w, t),
+            RectPatch.grab(self.image, 0, b, full_w, full_h),
+            RectPatch.grab(self.image, 0, t, l, b),
+            RectPatch.grab(self.image, r, t, full_w, b),
+        ]
+        crop_entry = ("crop", l, t, full_w, full_h, self.image.format(),
+                      [p for p in strips if p is not None])
         self.image = self.image.copy(QRect(l, t, w, h))
         self.image.setDotsPerMeterX(self._dpm_x)
         self.image.setDotsPerMeterY(self._dpm_y)
         self.img_w = self.image.width()
         self.img_h = self.image.height()
 
-        self.undo_stack.append(backup)
+        self.undo_stack.append(crop_entry)
         # Размер сцены изменился — пересобрать, сохранив историю
         # (заодно вернёт ScrollHandDrag/ArrowCursor)
         self._reset_scene_keep_undo()
@@ -653,10 +669,31 @@ class FrameRemoverView(QGraphicsView):
             self._status("Нечего отменять.")
             return
         popped = self.undo_stack.pop()
+        try:
+            if isinstance(popped, QImage):
+                # Полный снимок листа (старый формат записи) — как раньше
+                restored = popped
+            elif popped[0] == "diff":
+                popped[1].restore(self.image)
+                restored = self.image
+            elif popped[0] == "crop":
+                restored = self._uncrop(popped)
+            else:
+                raise ValueError(f"FrameEditor.undo: неизвестная запись {popped[0]!r}")
+        except ValueError as exc:
+            # Кусок не от этого листа (region_undo проверяет до записи):
+            # картинка не тронута, история о другом листе бесполезна
+            logger.error(
+                "FrameEditor: отмена не применена, стек отмены (%d записей) сброшен; "
+                "лист %d×%d: %s", len(self.undo_stack), self.img_w, self.img_h, exc,
+            )
+            self.undo_stack.clear()
+            self._status("Отмена невозможна: лист сменился — история отмены сброшена.")
+            return
         size_changed = (
-            popped.width() != self.img_w or popped.height() != self.img_h
+            restored.width() != self.img_w or restored.height() != self.img_h
         )
-        self.image = popped
+        self.image = restored
         if size_changed:
             # Отмена crop: восстановить размеры и сцену, undo_stack не трогать
             self.img_w = self.image.width()
@@ -666,6 +703,28 @@ class FrameRemoverView(QGraphicsView):
         else:
             self._refresh_pixmap()
             self._status("Отменено.")
+
+    def _uncrop(self, entry) -> QImage:
+        """Собрать лист до обрезки: текущая картинка в (l, t) + срезанные полосы."""
+        _, l, t, full_w, full_h, fmt, strips = entry
+        if (l + self.image.width() > full_w or t + self.image.height() > full_h
+                or self.image.format() != fmt):
+            raise ValueError(
+                f"обрезка снята с листа {full_w}×{full_h} в ({l}, {t}), а текущий "
+                f"лист {self.image.width()}×{self.image.height()} {self.image.format()} "
+                f"в него не помещается")
+        full = QImage(full_w, full_h, fmt)
+        full.fill(0)
+        dst = image_view(full, writable=True)
+        src = image_view(self.image, writable=False)
+        h, w = src.shape[:2]
+        dst[t:t + h, l:l + w] = src
+        del dst, src
+        for p in strips:
+            p.restore(full)
+        full.setDotsPerMeterX(self._dpm_x)
+        full.setDotsPerMeterY(self._dpm_y)
+        return full
 
     # ── Save ──────────────────────────────────────────────
 

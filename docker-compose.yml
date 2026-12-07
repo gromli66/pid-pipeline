@@ -167,6 +167,10 @@ services:
       - PID_DEVICE=${PID_DEVICE:-auto}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - HF_HOME=/models/.hf_cache
+      # Свёртка vc4 раскладки (docs/AUTO_LAYOUT.md, «Свёртка vc4»): пусто —
+      # по LayoutParams.fold (vlsi_compact); FOLD=none в .env — штатная
+      # раскладка (откат без пересборки, перезапуск воркера).
+      - FOLD=${FOLD:-}
     volumes:
       - ./worker:/app/worker
       - ./modules:/app/modules

@@ -26,7 +26,7 @@ REPO = Path(__file__).resolve().parents[1]
 SPEC = REPO / "deploy_ready" / "pid_client_windows.spec"
 
 
-def _run_spec():
+def _run_spec(spec: Path = SPEC, collected: list | None = None):
     """Исполнить спеку с заглушками PyInstaller -> (datas, binaries).
 
     Заглушки ставятся В sys.modules ДО exec: спека делает
@@ -35,8 +35,8 @@ def _run_spec():
     работы, а на машине без PyInstaller — ImportError). Нас интересует
     собственный код спеки, а не содержимое PySide6.
     """
-    if not SPEC.is_file():
-        pytest.skip(f"нет спеки клиента: {SPEC}")
+    if not spec.is_file():
+        pytest.skip(f"нет спеки клиента: {spec}")
 
     import sys
     import types
@@ -51,7 +51,12 @@ def _run_spec():
 
     hooks = types.ModuleType("PyInstaller.utils.hooks")
     hooks.collect_submodules = lambda *a, **k: []
-    hooks.collect_all = lambda *a, **k: ([], [], [])
+    def _collect_all(name, *a, **k):
+        if collected is not None:
+            collected.append(name)
+        return [], [], []
+
+    hooks.collect_all = _collect_all
     utils = types.ModuleType("PyInstaller.utils")
     utils.hooks = hooks
     root = types.ModuleType("PyInstaller")
@@ -61,15 +66,15 @@ def _run_spec():
     sys.modules.update({"PyInstaller": root, "PyInstaller.utils": utils,
                         "PyInstaller.utils.hooks": hooks})
     g = {
-        "__file__": str(SPEC),
-        "SPECPATH": str(SPEC.parent),
+        "__file__": str(spec),
+        "SPECPATH": str(spec.parent),
         "Analysis": _analysis,
         "PYZ": lambda *a, **k: None,
         "EXE": lambda *a, **k: None,
         "COLLECT": lambda *a, **k: None,
     }
     try:
-        exec(compile(SPEC.read_text(encoding="utf-8"), str(SPEC), "exec"), g)
+        exec(compile(spec.read_text(encoding="utf-8"), str(spec), "exec"), g)
     finally:
         for k, v in saved.items():
             if v is None:
@@ -149,3 +154,24 @@ def test_binding_pycache_not_packed():
     bad = [s for s, _ in datas + binaries
            if "adaptagrams" in s.replace("\\", "/") and "__pycache__" in s]
     assert not bad, f"в сборку попал __pycache__ биндинга: {bad[:3]}"
+
+
+SPEC_LINUX = REPO / "deploy_ready" / "astra_client" / "pid_client_linux.spec"
+
+
+@pytest.mark.parametrize("spec", [SPEC, SPEC_LINUX], ids=lambda p: p.name)
+def test_shapely_in_bundle(spec):
+    """П. 33 плана работ: shapely едет в собранный клиент (Windows и Astra).
+
+    Пакет раскладки (кнопка «Выровнять») импортирует shapely лениво — анализ
+    PyInstaller может его не увидеть, и в .exe кнопка падает ImportError.
+    Спека обязана забирать shapely целиком (collect_all) и падать при сборке,
+    если его нет в окружении (`import shapely` в теле спеки).
+    """
+    pytest.importorskip("shapely")
+    collected: list = []
+    _run_spec(spec, collected)
+    assert "shapely" in collected, f"{spec.name}: shapely не собирается в бандл"
+    assert "import shapely" in spec.read_text(encoding="utf-8"), (
+        f"{spec.name}: сборка без shapely в окружении пройдёт молча"
+    )

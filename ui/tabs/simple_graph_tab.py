@@ -31,6 +31,9 @@ class SimpleGraphTab(BaseGraphTab):
     Рёбра: point-to-point (без L-route).
     """
 
+    #: Текст не правит — слой берётся с сервера (см. `BaseGraphTab`).
+    OWNS_TEXT_LAYER = False
+
     def __init__(
         self,
         diagram_uid: str,

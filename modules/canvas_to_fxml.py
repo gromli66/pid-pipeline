@@ -60,6 +60,7 @@ from typing import Optional
 from xml.sax.saxutils import escape
 
 from modules.graph.core import contact
+from modules.graph.core.text_binding import live_bindings
 from modules.graph_to_fxml import (
     BOUND_TEXT_WRAPPING,
     BRIDGE_GAP_STROKE_FACTOR,
@@ -80,6 +81,7 @@ from modules.graph_to_fxml import (
     SkinGeometry,
     _infer_napravlenie_direction,
     apply_contact_offset,
+    build_incidence,
     build_node_kks_map,
     compute_bridge_cuts,
     generate_fxml_line,
@@ -252,6 +254,7 @@ def generate_flow_detectors_canvas(nodes, edges) -> tuple:
     for e in edges:
         adjacency.setdefault(e['source'], []).append(e['target'])
         adjacency.setdefault(e['target'], []).append(e['source'])
+    incidence = None    # индекс рёбер строится лениво — при первой шайбе
 
     det_w, det_h = _detector_size()
     controls, lines = [], []
@@ -268,7 +271,9 @@ def generate_flow_detectors_canvas(nodes, edges) -> tuple:
         cy = (b['y1'] + b['y2']) / 2
         gap = det_h * FLOW_DETECTOR_GAP_FACTOR
 
-        conns = get_node_connections(node_id, edges, nodes)
+        if incidence is None:
+            incidence = build_incidence(edges)
+        conns = get_node_connections(node_id, edges, nodes, incidence)
         sides = {c.side for c in conns}
         vertical_pipe = bool(sides) and not ({'LEFT', 'RIGHT'} & sides)
 
@@ -340,12 +345,14 @@ def generate_canvas_fxml(graph_data: dict,
 
     nodes = {n['id']: n for n in graph_data.get('nodes', [])}
     edges = graph_data.get('links', [])
+    # Рёбра узла — из индекса, а не обходом всех рёбер на каждый узел (п. 47).
+    incidence = build_incidence(edges)
 
     size = (graph_data.get('graph') or {}).get('image_size') or [1080, 1920]
     pane_h, pane_w = int(size[0]), int(size[1])
 
     kks_by_node = build_node_kks_map(graph_data)
-    bindings = graph_data.get('bindings') or []
+    bindings = live_bindings(graph_data)
     # Привязка к ребру (диаметр) как не печаталась текстом, так и не печатается.
     edge_bound_block_ids = {
         b.get('block_id') for b in bindings
@@ -386,14 +393,15 @@ def generate_canvas_fxml(graph_data: dict,
         if node.get('class_name') == NAPRAVLENIE_CLASS_NAME or node.get('direction_node'):
             if not (node.get('flow_direction') or node.get('direction')):
                 node['direction'] = _infer_napravlenie_direction(
-                    node, node_id, edges, nodes)
+                    node, node_id, edges, nodes, incidence)
             tri = generate_fxml_triangle(node, node_id, 1.0, kks=kks,
-                                         edges=edges, nodes=nodes)
+                                         edges=edges, nodes=nodes,
+                                         incidence=incidence)
             if tri:
                 _put(polygon_elements, tri)
                 continue
 
-        connections = get_node_connections(node_id, edges, nodes)
+        connections = get_node_connections(node_id, edges, nodes, incidence)
 
         fxml = generate_canvas_control(
             node, node_id, connections, kks=kks,

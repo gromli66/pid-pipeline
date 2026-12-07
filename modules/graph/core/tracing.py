@@ -12,7 +12,7 @@ import numpy as np
 from scipy import ndimage
 from typing import List, Dict, Tuple, Optional
 from .utils import get_8_neighbors
-from .nodes import identify_node_by_point, EXCLUDED_CLASS_IDS
+from .nodes import identify_node_by_point, EXCLUDED_CLASS_IDS, label_slices, label_coords
 
 
 def _polygon_centroid(xs, ys):
@@ -139,6 +139,9 @@ def trace_edges_v3(skeleton: np.ndarray,
     height, width = skeleton.shape
 
     visited = np.zeros_like(skeleton, dtype=bool)
+    # окна меток — один раз; координаты компоненты берутся в её окне (п. 43)
+    eq_slices = label_slices(labeled_equipment)
+    cn_slices = label_slices(labeled_connectors)
 
     edges = []
     edge_counter = 0
@@ -159,7 +162,8 @@ def trace_edges_v3(skeleton: np.ndarray,
             annotations=annotations,
             labeled_equipment=labeled_equipment,
             labeled_connectors=labeled_connectors,
-            buried_connectors=buried_connectors
+            buried_connectors=buried_connectors,
+            equipment_slices=eq_slices
         )
         
         if node_info is None:
@@ -210,7 +214,7 @@ def trace_edges_v3(skeleton: np.ndarray,
             # 3. Для connector — центроид из labeled_connectors
             elif node_info['class_name'] == 'connector' and node_info.get('label_id'):
                 label_id = node_info['label_id']
-                coords = np.argwhere(labeled_connectors == label_id)
+                coords = label_coords(labeled_connectors, cn_slices, label_id)
                 if len(coords) > 0:
                     centroid_y = int(np.mean(coords[:, 0]))
                     centroid_x = int(np.mean(coords[:, 1]))
@@ -219,7 +223,7 @@ def trace_edges_v3(skeleton: np.ndarray,
             # 4. Для unknown — центроид из labeled_equipment
             elif node_info.get('label_id'):
                 label_id = node_info['label_id']
-                coords = np.argwhere(labeled_equipment == label_id)
+                coords = label_coords(labeled_equipment, eq_slices, label_id)
                 if len(coords) > 0:
                     centroid_y = int(np.mean(coords[:, 0]))
                     centroid_x = int(np.mean(coords[:, 1]))
@@ -420,8 +424,7 @@ def trace_edges_v3(skeleton: np.ndarray,
             continue
 
         # Эта компонента не использована
-        comp_mask = (labeled_equipment == label_id)
-        coords = np.argwhere(comp_mask)
+        coords = label_coords(labeled_equipment, eq_slices, label_id)
         if len(coords) == 0:
             continue
 
@@ -460,8 +463,7 @@ def trace_edges_v3(skeleton: np.ndarray,
             continue
 
         # Эта компонента не использована
-        comp_mask = (labeled_connectors == label_id)
-        coords = np.argwhere(comp_mask)
+        coords = label_coords(labeled_connectors, cn_slices, label_id)
         if len(coords) == 0:
             continue
 
@@ -524,8 +526,10 @@ def trace_single_edge_v3(start_node_id: str,
     """
     height, width = skeleton.shape
 
-    # Локальный visited для текущей трассировки (можем откатывать)
-    local_visited = np.zeros_like(visited, dtype=bool)
+    # Локальный visited для текущей трассировки (можем откатывать).
+    # np.zeros, а не zeros_like: память берётся уже обнулённой (calloc) и не
+    # пишется на каждое ребро — на листе 26 Мп это 23 с из 139 (п. 43).
+    local_visited = np.zeros(visited.shape, dtype=bool)
 
     path = [start_point]
     current = start_point

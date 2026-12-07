@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -99,7 +100,11 @@ def main():
             continue
 
         t0 = time.perf_counter()
-        g, st = layout(g, LayoutParams())
+        # эталон стенда — штатная расстановка+раздвигание: свёртка vc4
+        # (LayoutParams.fold, FOLD) здесь выключена явно, иначе сравнивать
+        # было бы не с чем (docs/AUTO_LAYOUT.md, «Свёртка vc4»)
+        os.environ["FOLD"] = "none"
+        g, st = layout(g, LayoutParams(fold=""))
         dt = time.perf_counter() - t0
 
         got = json.dumps(g, ensure_ascii=False).encode("utf-8")

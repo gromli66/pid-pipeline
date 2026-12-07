@@ -86,6 +86,13 @@ class FakeDB:
         # Прошлого результата OCR нет (задача идёт впервые); граф — есть.
         return FakeQuery(None, self.graph_artifact)
 
+    def execute(self, stmt):
+        # Сторож поколения (`generation_guard.capture_for_task`) читает номер
+        # листа до старта задачи: лист есть, поколение NULL (не откатывали).
+        result = MagicMock()
+        result.first.return_value = (None,)
+        return result
+
     def add(self, obj):
         self.added.append(obj)
 
@@ -194,7 +201,7 @@ def bench(tmp_path, monkeypatch):
 
 
 def _ok_merge(calls):
-    def _merge(graph_path, ocr_path):
+    def _merge(graph_path, ocr_path, **_kw):
         calls.append("merge")
         return 1
     return _merge
@@ -259,3 +266,20 @@ def test_the_ocr_file_is_written_even_if_the_merge_fails(bench, tmp_path):
 
     assert (storage / UID / "ocr" / "ocr_result.json").exists()
     assert db.committed == []
+
+
+def test_stage_metrics_carry_model_sha(bench, monkeypatch):
+    """П. 45: в метрики стадии OCR уходит loaded_model_info() — sha реально
+    загруженных весов YOLO-text и чекпойнт Surya."""
+    calls, db, task_module, set_merge, _tmp = bench
+    set_merge(_ok_merge(calls))
+    info = {"yolo_text": {"sha256": "abc"}, "surya": {"checkpoint": "s3://x"}}
+    sys.modules["modules.ocr.pipeline_clean"].loaded_model_info.return_value = info
+    seen = []
+    monkeypatch.setattr(task_module, "complete_stage",
+                        lambda stage, payload=None: seen.append(payload))
+
+    task_module.task_run_ocr.apply(args=[UID], throw=True)
+
+    assert seen and seen[0]["models"] == info, seen
+    assert seen[0]["result_path"].endswith("ocr_result.json")

@@ -9,6 +9,7 @@ Segmentation Task — U2-Net++ сегментация труб.
 """
 
 import json
+import math
 import os
 import traceback
 from pathlib import Path
@@ -146,6 +147,161 @@ def _process_annotation(ann: dict, height: int, width: int) -> np.ndarray:
     return mask
 
 
+# ---------------------------------------------------------------------------
+# Быстрый путь node_mask: работа в окне аннотации (п. 40 плана работ)
+# ---------------------------------------------------------------------------
+# Раньше на КАЖДУЮ аннотацию строилась маска во весь лист и `np.maximum` по
+# листу — O(N·H·W), на A0 до 93 с. Теперь пишем только в окно аннотации.
+# ⚠ Полигоны рисуются PIL на ОДНОМ полноразмерном черновом холсте в
+# АБСОЛЮТНЫХ координатах: PIL не инвариантен к сдвигу при дробных координатах
+# (28 из 3 000 полигонов ±1 px), рисовать в кропе со сдвигом нельзя. Из
+# холста читается и обнуляется только окно — холст между аннотациями нулевой.
+# Результат побайтно равен старому (тест tests/test_node_mask_crop.py).
+
+#: Запас окна вокруг крайних координат: PIL округляет вершины и обводку,
+#: поэтому пиксель может лечь на 1 за floor/ceil; 2 — с запасом.
+_WINDOW_PAD = 2
+#: Дальше этого координаты считаем «битыми» и считаем старым путём (PIL на
+#: огромных числах ведёт себя по-своему, переполнения не воспроизводим).
+_COORD_LIMIT = 1_000_000
+
+
+class _ScratchCanvas:
+    """Черновой холст PIL во весь лист, создаётся лениво, нулевой между вызовами."""
+
+    def __init__(self, height: int, width: int):
+        self.height = height
+        self.width = width
+        self._img = None
+        self._draw = None
+
+    def draw(self):
+        if self._img is None:
+            self._img = Image.new("L", (self.width, self.height), 0)
+            self._draw = ImageDraw.Draw(self._img)
+        return self._draw
+
+    def read_and_clear(self, box) -> np.ndarray:
+        window = np.array(self._img.crop(box), dtype=np.uint8)
+        self._img.paste(0, box)
+        return window
+
+
+def _polygon_coords_window(polygons, height: int, width: int):
+    """Окно (x0, y0, x1, y1) под набор полигонов; None — координаты не для быстрого пути."""
+    xs_min = ys_min = float("inf")
+    xs_max = ys_max = float("-inf")
+    for coords in polygons:
+        for px, py in coords:
+            for v in (px, py):
+                if not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > _COORD_LIMIT:
+                    return None
+            xs_min = min(xs_min, px)
+            xs_max = max(xs_max, px)
+            ys_min = min(ys_min, py)
+            ys_max = max(ys_max, py)
+    x0 = max(0, math.floor(xs_min) - _WINDOW_PAD)
+    y0 = max(0, math.floor(ys_min) - _WINDOW_PAD)
+    x1 = min(width, math.ceil(xs_max) + _WINDOW_PAD + 1)
+    y1 = min(height, math.ceil(ys_max) + _WINDOW_PAD + 1)
+    return x0, y0, x1, y1
+
+
+def _bbox_into(mask: np.ndarray, bbox) -> None:
+    """`np.maximum(mask, _bbox_to_mask(bbox))` без маски во весь лист — та же арифметика срезов."""
+    height, width = mask.shape
+    x, y, w, h = [int(val) for val in bbox]
+    x2 = min(x + w, width)
+    y2 = min(y + h, height)
+    x = max(0, x)
+    y = max(0, y)
+    region = mask[y:y2, x:x2]
+    np.maximum(region, 1, out=region)
+
+
+def _bbox_fallback_into(ann: dict, mask: np.ndarray) -> None:
+    """Запасной bbox, как в `_process_annotation`: сбой — повтор в except, затем лог."""
+    if "bbox" not in ann:
+        return
+    try:
+        _bbox_into(mask, ann["bbox"])
+    except Exception:
+        logger.warning("annotation processing failed, falling back to bbox", exc_info=True)
+        try:
+            _bbox_into(mask, ann["bbox"])
+        except Exception:
+            logger.warning("bbox fallback failed for annotation id=%s", ann.get("id"), exc_info=True)
+
+
+def _paint_annotation_fast(ann: dict, mask: np.ndarray, canvas: _ScratchCanvas) -> bool:
+    """Дорисовать аннотацию в `mask` (0/1) только в её окне.
+
+    Повторяет `_process_annotation` побайтно. False — случай не для быстрого
+    пути (RLE, нестандартная сегментация, битые координаты): вызывающий
+    считает старым путём во весь лист.
+    """
+    has_segmentation = "segmentation" in ann and ann["segmentation"]
+    if not has_segmentation:
+        _bbox_fallback_into(ann, mask)
+        return True
+
+    seg = ann["segmentation"]
+    if not isinstance(seg, list):
+        return False
+    if isinstance(seg[0], (list, tuple)):
+        polygons_in = seg
+    elif isinstance(seg[0], (int, float)):
+        polygons_in = [seg]
+    else:
+        return False
+
+    try:
+        polygons = []
+        for polygon in polygons_in:
+            if len(polygon) >= 6:  # минимум 3 точки
+                polygons.append([
+                    (polygon[i], polygon[i + 1])
+                    for i in range(0, len(polygon), 2)
+                ])
+    except (TypeError, IndexError, KeyError, ValueError):
+        # Битый полигон: старый путь ловит то же исключение и уходит в bbox —
+        # пусть он и решает, чтобы совпасть с ним во всех мелочах.
+        return False
+
+    if not polygons:
+        _bbox_fallback_into(ann, mask)
+        return True
+
+    box = _polygon_coords_window(polygons, mask.shape[0], mask.shape[1])
+    if box is None:
+        return False
+    x0, y0, x1, y1 = box
+    if x0 >= x1 or y0 >= y1:
+        # Полигон целиком вне листа — PIL не нарисует ни пикселя.
+        _bbox_fallback_into(ann, mask)
+        return True
+
+    draw = canvas.draw()
+    try:
+        for coords in polygons:
+            draw.polygon(coords, outline=1, fill=1)
+    except Exception:
+        # Холст чистим (рисовать PIL мог только в окне) и отдаём аннотацию
+        # старому пути: он поймает то же исключение и уйдёт в bbox с логом.
+        logger.warning("fast polygon draw failed for annotation id=%s, recomputing full-frame",
+                       ann.get("id"), exc_info=True)
+        canvas.read_and_clear(box)
+        return False
+    window = canvas.read_and_clear(box)
+
+    if window.any():
+        region = mask[y0:y1, x0:x1]
+        np.maximum(region, window, out=region)
+    else:
+        _bbox_fallback_into(ann, mask)
+    return True
+
+
 def generate_node_mask(
     coco_json_path: Path,
     image_height: int,
@@ -182,6 +338,7 @@ def generate_node_mask(
     }
 
     mask = np.zeros((image_height, image_width), dtype=np.uint8)
+    canvas = _ScratchCanvas(image_height, image_width)
 
     for ann in coco.get("annotations", []):
         cat_id = ann.get("category_id")
@@ -191,8 +348,10 @@ def generate_node_mask(
             continue
 
         # Все остальные категории = узлы оборудования
-        ann_mask = _process_annotation(ann, image_height, image_width)
-        mask = np.maximum(mask, ann_mask)
+        if not _paint_annotation_fast(ann, mask, canvas):
+            # Редкий путь (RLE, битые координаты) — старый расчёт во весь лист.
+            ann_mask = _process_annotation(ann, image_height, image_width)
+            mask = np.maximum(mask, ann_mask)
 
     return mask * 255
 
@@ -327,6 +486,10 @@ def task_segment_pipes(
 
             h, w = image_bgr.shape[:2]
             image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+            if not project_config.save_visualizations:
+                # BGR нужен только оверлею визуализации — без неё не держать
+                # вторую копию листа всю задачу (п. 46)
+                del image_bgr
 
             if coco_path.exists():
                 node_mask = generate_node_mask(coco_path, h, w)

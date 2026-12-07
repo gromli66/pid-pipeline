@@ -6,6 +6,7 @@ POST /api/diagrams/{uid}/rollback?target_status=detected
   → Устанавливает статус = target_status
 """
 
+import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -17,6 +18,9 @@ import logging
 from app.db.session import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.layout_dispatch import dispatch_layout
+from app.services.sheet_generation import (
+    bump_generation, close_stale_stages, lock_sheet, revoke_stale_tasks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +167,10 @@ _CANVAS_FILES = ("graph_canvas.json", "residual_defects.json")
 #: причиной) тем же коммитом — сторож
 #: `tests/test_rollback_stage_files.py::test_every_written_file_is_registered`.
 _ARTIFACT_FILES = {
-    ArtifactType.YOLO_PREDICTED: (("detection", "yolo_predicted.txt"),),
+    # yolo_raw.json — сырьё детекции (п. 1 плана работ): строки нет, живёт и
+    # уходит вместе с yolo_predicted.txt, пару сверяет его yolo_predicted_sha256.
+    ArtifactType.YOLO_PREDICTED: (("detection", "yolo_predicted.txt"),
+                                  ("detection", "yolo_raw.json")),
     ArtifactType.COCO_PREDICTED: (("detection", "coco_predicted.json"),),
     ArtifactType.YOLO_VALIDATED: (("detection", "yolo_validated.txt"),),
     ArtifactType.COCO_VALIDATED: (("detection", "coco_validated.json"),),
@@ -386,9 +393,10 @@ async def rollback_diagram(
             detail=f"Cannot rollback to '{target_status}' — not a stable stage",
         )
 
-    # Найти диаграмму
-    result = await db.execute(select(Diagram).where(Diagram.uid == uid))
-    diagram = result.scalar_one_or_none()
+    # Найти диаграмму и взять её строку FOR UPDATE — первым запросом транзакции,
+    # до purge: коммит бегущей задачи (сторож читает номер под блокировкой) ждёт
+    # нас, а мы — его (ревью Fable круга 3, R1).
+    diagram = await lock_sheet(db, uid)
     if not diagram:
         raise HTTPException(status_code=404, detail="Diagram not found")
 
@@ -416,6 +424,14 @@ async def rollback_diagram(
     diagram.status = target
     diagram.error_message = None
     diagram.error_stage = None
+    # Новое поколение листа (В4): бегущая задача старого поколения свои записи
+    # уже не закоммитит. В той же транзакции, что и откат. Её незавершённую
+    # стадию закрываем здесь же: свой `fail_stage` она тоже не закоммитит, и
+    # строка осталась бы RUNNING навсегда (диспетчер раскладки отвечал бы
+    # ALREADY_RUNNING на каждый вызов — ревью road/sw-gen 07.12).
+    bump_generation(diagram)
+    stale_reason = f"stopped: rollback to {target.value}"
+    stale_tasks = await close_stale_stages(db, uid, stale_reason)
     await db.commit()
 
     # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
@@ -424,14 +440,33 @@ async def rollback_diagram(
     # Откат за этап рамки: вернуть сырое изображение в канонический image.png из
     # бэкапа image_raw.png (при очистке мы перезаписали image.png очищенным).
     if ArtifactType.ORIGINAL_CLEANED in art_types:
-        import shutil
+        import os
         from app.services.storage import StorageService
         orig = StorageService().base_path / str(uid) / "original"
         raw = orig / "image_raw.png"
         canon = orig / "image.png"
         if raw.exists():
-            shutil.copy2(str(raw), str(canon))
-            raw.unlink()
+            # Переименование вместо copy2+unlink (п. 41): мгновенно и атомарно —
+            # без копии сотен МБ в цикле событий и без окна, где image.png
+            # недописан. Байты и mtime — те же, что дал бы copy2.
+            # ⛔ Инлайн, не `to_thread` (red-team п. 41): между коммитом и
+            # восстановлением не должно быть `await` — иначе `/frame/save`
+            # того же листа успевает записать очищенное, и мы затираем его сырым.
+            # Поэтому и отзыв задач брокера (`revoke_stale_tasks`, сеть до
+            # Redis в потоке) стоит НИЖЕ, после диска, а не сразу за коммитом:
+            # он остаётся после коммита (поколение уже новое), но не открывает
+            # окно между коммитом и восстановлением (ревью Fable R1).
+            # ⚠ На Windows `os.replace` падает, если image.png кто-то держит
+            # открытым (скачивание); api живёт в Linux-контейнере.
+            try:
+                os.replace(raw, canon)
+            except OSError:
+                logger.error("rollback %s: image_raw.png не вернулся в image.png", uid,
+                             exc_info=True)
+                raise
+
+    # Отзыв задач старого поколения — после коммита И после диска (см. выше).
+    await asyncio.to_thread(revoke_stale_tasks, stale_tasks, uid, stale_reason)
 
     # Откат проходит мимо точек запуска раскладки: вернуться можно на бусину
     # привязки, а она ПОСЛЕ контуров, и `complete_contour_validation` второй

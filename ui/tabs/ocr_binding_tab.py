@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Slot, Qt, QThread, QTimer
 from PySide6.QtGui import QColor
 from ui.tabs.blind_overwrite import BlindOverwriteGuard
+from modules.graph.core import graph_revision, text_binding
 from ui.tabs.save_mode import NonInteractiveSaveMixin
 from ui.widgets.appearance_panel import AppearanceMixin
 
@@ -274,6 +275,35 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         self._graph_data = {}
         self._bindings = []
         self._saved = True
+        # Привязка v3 (п. 23): формат листа и привязки оператора на блоках,
+        # помеченных удалёнными (в редактор не идут, в граф возвращаются).
+        self._text_legacy = False
+        self._deferred_bindings: list[dict] = []
+        # Отпечаток сырого OCR, из которого вкладка сама раздала id (лист без
+        # текста в графе): с ним серверное слияние того же результата —
+        # no-op, а не повторный прогон поверх правок оператора.
+        self._raw_ocr_sha: Optional[str] = None
+        # Ревизия графа, от которой строится правка (починка ревью п. 23):
+        # уходит в `If-Match` при сохранении, и сервер отвечает 409, если
+        # граф успел измениться (повторный OCR влил новый прогон). None —
+        # граф с сервера не прочитан (запись вслепую подтверждена оператором
+        # дверью `BlindOverwriteGuard`) — тогда запись безусловная.
+        self._graph_revision: Optional[int] = None
+        # После 409 (red-team 07.12): пока граф перечитывается, буфер в
+        # редакторе устаревший — запись запрещена совсем (а не «без
+        # If-Match»); конфликт, пойманный таймером, держится до кнопки, чтобы
+        # тики не лили `ocr_binding.json` и не ловили 409 снова и снова.
+        self._reloading = False
+        self._graph_conflict: Optional[str] = None
+        # Что `binding/apply` впишет в `kks_full` узлов — для зеркала в буфере.
+        self._apply_kks: dict = {}
+        # Снимок блоков при загрузке (`text_binding.edit_baseline`): по нему
+        # сохранение помечает блоки, которые оператор поправил, — повторный
+        # OCR их не перезапишет (починка ревью п. 23, дефект 2).
+        self._edit_baseline: dict = {}
+        # Предупреждение повторного прогона (`text_binding.attention`) было
+        # показано оператору — следующее сохранение его снимает.
+        self._attention_shown = False
 
         # Classification / validation
         self._classifications = []       # list[BlockClassification]
@@ -816,6 +846,13 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
 
             with open(artifacts["graph"], encoding="utf-8") as f:
                 self._graph_data = json.load(f)
+            # Ревизия — из того же файла, что и граф: второй запрос дал бы
+            # гонку «скачал граф, потом спросил ревизию». Граф, не скачанный
+            # не по 404, неизвестен: запись вслепую подтверждает оператор
+            # (`BlindOverwriteGuard`), ревизии у неё нет.
+            self._graph_revision = (
+                None if artifacts.get("saved_graph_download_failed")
+                else graph_revision.revision_of(self._graph_data))
 
             if "binding" in artifacts:
                 with open(artifacts["binding"], encoding="utf-8") as f:
@@ -834,32 +871,36 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
 
             # Единый граф-JSON: если граф несёт text_blocks/bindings (сделано в
             # ручной правке или ранее здесь) — берём их как источник правды.
+            # Привязка v3 (п. 23): блоки несут устойчивые `id` графа, и
+            # сохранение возвращает их как есть — ни перенумерации, ни
+            # «привязка уехала на соседнюю подпись» после повторного OCR.
             _gtb = self._graph_data.get("text_blocks") or []
+            self._deferred_bindings = []
             if _gtb:
-                _id_to_idx = {}
-                self._ocr_blocks = []
-                for _i, _tb in enumerate(_gtb):
-                    _id_to_idx[_tb.get("id")] = _i
-                    self._ocr_blocks.append({
-                        "bbox": _tb.get("bbox"),
-                        "text": _tb.get("text", ""),
-                        "confidence": _tb.get("confidence", 0),
-                        "source": _tb.get("source", "graph"),
-                    })
-                self._bindings = []
-                for _gb in (self._graph_data.get("bindings") or []):
-                    _idx = _id_to_idx.get(_gb.get("block_id"))
-                    if _idx is None:
-                        continue
-                    _nb = {"ocr_block_idx": _idx, "text": _gb.get("text", ""),
-                           "bbox": self._ocr_blocks[_idx]["bbox"]}
-                    if _gb.get("node_id"):
-                        _nb["node_id"] = _gb["node_id"]
-                    elif _gb.get("edge_key"):
-                        _nb["edge_key"] = _gb["edge_key"]
-                    self._bindings.append(_nb)
-                logger.info("Загружено из графа (единый источник): %d блоков / %d привязок",
-                            len(self._ocr_blocks), len(self._bindings))
+                (self._ocr_blocks, self._bindings,
+                 self._deferred_bindings) = text_binding.editor_view(
+                    self._graph_data)
+                self._text_legacy = not text_binding.is_v3(self._graph_data)
+                logger.info("Загружено из графа (единый источник): %d блоков / "
+                            "%d привязок (+%d на удалённых блоках), формат %s",
+                            len(self._ocr_blocks), len(self._bindings),
+                            len(self._deferred_bindings),
+                            text_binding.format_of(self._graph_data))
+            elif self._bindings:
+                # Граф без текста, привязки — из старого ocr_binding.json:
+                # индексы привязок позиционные, лист остаётся старого формата.
+                self._text_legacy = True
+            else:
+                # Граф без текста, сырой OCR: блоки получают id первого
+                # прогона по месту на листе — тем же правилом, что у сервера.
+                self._text_legacy = False
+                _boxed = [b for b in self._ocr_blocks
+                          if b.get("bbox") and len(b["bbox"]) == 4]
+                for _blk, _bid in zip(_boxed,
+                                      text_binding.assign_ocr_ids(_boxed, 1)):
+                    _blk["id"] = _bid
+                self._raw_ocr_sha = text_binding.ocr_fingerprint(_boxed)
+            self._edit_baseline = text_binding.edit_baseline(self._ocr_blocks)
 
             # COCO
             coco_data = {}
@@ -952,6 +993,12 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self.loading_label.setVisible(False)
             self.editor.setVisible(True)
             self._on_sub_tab_changed(0)
+            if self._reloading:
+                # Перечитано после 409: буфер снова равен серверу.
+                self._reloading = False
+                self._graph_conflict = None
+                self._saved = True
+            self._show_rerun_attention()
 
         except Exception as exc:
             logger.error("Failed to load OCR data: %s", exc, exc_info=True)
@@ -959,6 +1006,24 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 self, "Ошибка",
                 f"Не удалось загрузить OCR данные:\n{exc}"
             )
+
+    def _show_rerun_attention(self) -> None:
+        """Повторный OCR не подтвердил подписи оператора — сказать ему.
+
+        Прогон их не хоронит (KKS остаётся в выгрузке), но оператор обязан
+        знать, что на этих местах новый OCR прочёл другое или ничего: лог
+        клиента оператор не читает (починка ревью п. 23, дефект 3).
+        """
+        msg = text_binding.attention_message(self._graph_data)
+        if not msg:
+            return
+        n = len(text_binding.attention(self._graph_data))
+        self.status_label.setText(
+            f"⚠ Повторный OCR не подтвердил {n} подпис(ь/и) оператора — "
+            "проверьте их")
+        QMessageBox.warning(self, "Повторное распознавание: проверьте подписи",
+                            msg)
+        self._attention_shown = True
 
     @Slot(str)
     def _on_download_error(self, error_msg: str):
@@ -1567,6 +1632,19 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self.status_label.setText(self.save_blocked_reason)
             return False
 
+        # Граф перечитывается после 409 — в редакторе устаревший буфер.
+        if self._reloading:
+            msg = ("⚠️ Граф перечитывается с сервера — сохранение недоступно "
+                   "до окончания загрузки")
+            if not self._save_interactive:
+                self._refuse_save(msg)
+            self.status_label.setText(msg)
+            return False
+        # Конфликт уже известен: таймер молчит, кнопка ведёт к перечитыванию
+        # без лишних заливок, заведомо получающих 409.
+        if self._graph_conflict:
+            return self._on_graph_conflict(APIError(self._graph_conflict, 409))
+
         if not self._confirm_blind_overwrite(*self._BLIND_WRITE_ARTIFACTS):
             self.status_label.setText("Сохранение отменено")
             return False
@@ -1577,37 +1655,31 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self._bindings = self.editor.get_bindings()
             ocr_blocks = self.editor._ocr_blocks
 
-            # === 1. Подготовить активные блоки и idx_map ===
-            active_blocks = []
-            idx_map = {}
-            for i, block in enumerate(ocr_blocks):
-                if block.get("merged_into") is not None:
-                    continue
-                # П3: пустые боксы (без текста) не сохраняем
-                if not (block.get("text") or "").strip():
-                    continue
-                idx_map[i] = len(active_blocks)
-                active_blocks.append({
-                    "bbox": block.get("bbox"),
-                    "text": block.get("text", ""),
-                    "confidence": block.get("confidence", 0),
-                    "source": block.get("source", "unknown"),
-                    "origin": block.get("origin", "unknown"),
-                })
-
-            # === 2. Сохранить привязки с пересчитанными индексами ===
+            # === 1-2. Блоки и привязки: один перевод на обе двери ===
+            # Привязка v3 (п. 23): id блоков не перенумеровываются, удалённый
+            # блок прогона OCR остаётся надгробием, у привязки есть `origin`.
+            # П3: пустые боксы (без текста) не сохраняем — как и раньше.
+            (graph_text_blocks, graph_bindings, active_blocks,
+             idx_map) = text_binding.graph_text_layer(
+                ocr_blocks, self._bindings,
+                deferred=self._deferred_bindings, legacy=self._text_legacy,
+                baseline=self._edit_baseline)
             clean_bindings = []
             for b in self._bindings:
                 old_idx = b.get("ocr_block_idx")
                 if old_idx is None or old_idx not in idx_map:
                     continue
                 cb = dict(b)
-                cb["ocr_block_idx"] = idx_map[old_idx]
                 new_idx = idx_map[old_idx]
+                cb["ocr_block_idx"] = new_idx
                 cb["text"] = active_blocks[new_idx]["text"]
                 cb["bbox"] = active_blocks[new_idx]["bbox"]
                 clean_bindings.append(cb)
 
+            # То же правило, что у `POST /ocr/binding/apply` (app/api/ocr.py).
+            self._apply_kks = {str(b["node_id"]): b["text"]
+                               for b in clean_bindings
+                               if b.get("node_id") and b.get("text")}
             binding_payload = {
                 "version": 2,
                 "bindings": clean_bindings,
@@ -1645,34 +1717,28 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             # === Единый граф-JSON: text_blocks + bindings (общий источник) ===
             # Ручная правка читает эти ключи → её «ОКР привязка» увидит то,
             # что сделано здесь, в «бусине».
-            self._graph_data["text_blocks"] = [
-                {
-                    "id": f"block_{i + 1}",
-                    "bbox": b.get("bbox"),
-                    "text": b.get("text", ""),
-                    "confidence": b.get("confidence", 0),
-                    "source": b.get("source", "unknown"),
-                    "merged_into": None,
-                }
-                for i, b in enumerate(active_blocks)
-            ]
-            _g_bindings = []
-            for cb in clean_bindings:
-                _bid = f"block_{cb.get('ocr_block_idx', -1) + 1}"
-                if cb.get("node_id"):
-                    _g_bindings.append({"block_id": _bid, "node_id": cb["node_id"],
-                                        "kind": "node", "text": cb.get("text", "")})
-                elif cb.get("edge_key"):
-                    _g_bindings.append({"block_id": _bid, "edge_key": cb["edge_key"],
-                                        "kind": "edge", "text": cb.get("text", "")})
-            self._graph_data["bindings"] = _g_bindings
+            self._graph_data["text_blocks"] = graph_text_blocks
+            self._graph_data["bindings"] = graph_bindings
+            # Предупреждение повторного прогона оператор видел при открытии.
+            if self._attention_shown:
+                text_binding.clear_attention(self._graph_data)
+            if not self._text_legacy and not text_binding.is_v3(self._graph_data):
+                self._graph_data[text_binding.HEADER_KEY] = {
+                    "version": text_binding.FORMAT_VERSION, "ocr_run": 1,
+                    "ocr_sha": self._raw_ocr_sha}
 
             # === 5. Сохранить обновлённый граф ===
             if self._graph_data.get("links") or kks_count or active_blocks:
                 graph_path = self.temp_dir / "graph_validated.json"
                 with open(graph_path, "w", encoding="utf-8") as f:
                     json.dump(self._graph_data, f, ensure_ascii=False, indent=2)
-                self.api_client.upload_validated_graph(self.uid, graph_path)
+                # ⛔ С ревизией (починка ревью п. 23): вкладка льёт граф
+                # ЦЕЛИКОМ, и без `If-Match` её сохранение (в том числе по
+                # таймеру) молча затирало прогон OCR, влитый воркером, пока
+                # вкладка была открыта. Конфликт — 409, разбор — в `except`.
+                saved = self.api_client.upload_validated_graph(
+                    self.uid, graph_path, base_revision=self._graph_revision)
+                self._adopt_graph_revision(saved)
 
             # === 6. Сохранить ocr_validation.json ===
             if self.editor._validation_results:
@@ -1709,29 +1775,96 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             self.status_label.setText(f"✅ Сохранено: {', '.join(parts)}")
             return True
 
+        except APIError as exc:
+            if exc.status_code != 409:
+                return self._save_failed(exc)
+            return self._on_graph_conflict(exc)
         except Exception as exc:
-            # Единственный след ошибки — файл лога клиента: в собранном .exe
-            # sys.stderr = None, и печать трассировки в консоль пропадает.
-            logger.error("Не удалось сохранить привязки OCR: %s", exc, exc_info=True)
-            # Гейт пересборки — не «не удалось», а «больше некуда»: привязка
-            # держит `node_id`, а узлы нового поколения о них не знают (блок 5).
-            # ⚠ Эта вкладка льёт ВЕСЬ граф через `/graph/save` (шаг 5 выше),
-            # то есть отбитой может оказаться любая из трёх её записей.
-            banner = self.rebuild_banner(exc)
-            # По таймеру — строкой, а не модалкой посреди работы (1-38).
-            if self._save_interactive:
-                QMessageBox.warning(
-                    self, "Схема пересобрана" if banner else "Ошибка",
-                    banner or f"Не удалось сохранить привязки:\n{exc}"
-                )
-            else:
-                self._refuse_save(
-                    banner or f"⚠️ Автосохранение не удалось: {exc}")
-            if banner:
-                self.status_label.setText(banner)
-            return False
+            return self._save_failed(exc)
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _adopt_graph_revision(self, reply) -> None:
+        """Принять ревизию, которую сервер присвоил нашей записи."""
+        rev = reply.get("revision") if isinstance(reply, dict) else None
+        if rev is None:
+            return
+        self._graph_revision = int(rev)
+        self._graph_data[graph_revision.REVISION_KEY] = int(rev)
+
+    #: что сказать оператору, когда граф на сервере изменился под вкладкой
+    _GRAPH_CONFLICT_TEXT = (
+        "Граф на сервере изменился, пока вкладка была открыта (например, "
+        "повторное распознавание текста влило новый прогон). Сохранение "
+        "отклонено, чтобы не затереть эти изменения.")
+
+    def _on_graph_conflict(self, exc: APIError) -> bool:
+        """409 на записи графа: показать оператору и перечитать граф.
+
+        По таймеру — строкой и БЕЗ перечитывания (правило 1-38: модалка и
+        снос буфера посреди работы — не дело тика). Вкладка остаётся грязной,
+        и ближайшее сохранение кнопкой получит тот же 409 уже с диалогом.
+        """
+        logger.warning("Граф изменён на сервере, сохранение вкладки привязки "
+                       "отклонено (ревизия вкладки %s): %s",
+                       self._graph_revision, exc.message)
+        if not self._save_interactive:
+            self._graph_conflict = exc.message
+            self._refuse_save(
+                "⚠️ Граф изменён на сервере (например, повторным "
+                "распознаванием) — автосохранение остановлено. Правки этой "
+                "вкладки после последнего сохранения записать уже нельзя: "
+                "при сохранении вкладка перечитает граф с сервера.")
+            self.status_label.setText(self.save_refusal)
+            return False
+        QMessageBox.warning(
+            self, "Граф изменён на сервере",
+            self._GRAPH_CONFLICT_TEXT + "\n\n"
+            "Вкладка перечитает граф с сервера. Правки, сделанные здесь "
+            "после последнего сохранения, придётся повторить.\n\n"
+            f"Ответ сервера: {exc.message}")
+        self.status_label.setText(
+            "⚠️ Граф изменён на сервере — вкладка перечитывает его")
+        self._reload_from_server()
+        return False
+
+    def _reload_from_server(self) -> None:
+        """Перечитать артефакты вкладки с сервера (тем же загрузчиком).
+
+        ⛔ Ревизия и «грязность» НЕ сбрасываются здесь (red-team 07.12): пока
+        загрузка идёт (или упала), в редакторе старый буфер, и запись без
+        `If-Match` молча затёрла бы новый прогон. Запись заперта флагом
+        `_reloading` до успешной загрузки — она и обновит всё разом.
+        """
+        self._reloading = True
+        self._retry_count = 0
+        self.editor.setVisible(False)
+        self.loading_label.setText("⏳ Граф изменён на сервере — загрузка...")
+        self.loading_label.setVisible(True)
+        self._start_download()
+
+    def _save_failed(self, exc: Exception) -> bool:
+        """Отказ записи (не конфликт ревизии): показать и остаться грязной."""
+        # Единственный след ошибки — файл лога клиента: в собранном .exe
+        # sys.stderr = None, и печать трассировки в консоль пропадает.
+        logger.error("Не удалось сохранить привязки OCR: %s", exc, exc_info=True)
+        # Гейт пересборки — не «не удалось», а «больше некуда»: привязка
+        # держит `node_id`, а узлы нового поколения о них не знают (блок 5).
+        # ⚠ Эта вкладка льёт ВЕСЬ граф через `/graph/save` (шаг 5 выше),
+        # то есть отбитой может оказаться любая из трёх её записей.
+        banner = self.rebuild_banner(exc)
+        # По таймеру — строкой, а не модалкой посреди работы (1-38).
+        if self._save_interactive:
+            QMessageBox.warning(
+                self, "Схема пересобрана" if banner else "Ошибка",
+                banner or f"Не удалось сохранить привязки:\n{exc}"
+            )
+        else:
+            self._refuse_save(
+                banner or f"⚠️ Автосохранение не удалось: {exc}")
+        if banner:
+            self.status_label.setText(banner)
+        return False
 
     @Slot()
     def _on_confirm(self):
@@ -1744,6 +1877,20 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         try:
             result = self.api_client.apply_ocr_binding(self.uid)
             updated = result.get("updated_nodes", 0)
+            # apply пишет граф через ту же точку и поднимает ревизию. Легла
+            # ровно поверх нашей записи — принимаем её (иначе следующее
+            # сохранение ложно упёрлось бы в 409); иначе между нами успел
+            # писать кто-то ещё, и 409 на следующем сохранении — правда.
+            if (isinstance(result, dict) and self._graph_revision is not None
+                    and result.get("revision") is not None
+                    and result.get("base_revision") == self._graph_revision):
+                self._adopt_graph_revision(result)
+                # ...и её правку — в буфер, иначе следующее сохранение
+                # стёрло бы `kks_full`, вписанный apply (red-team 07.12).
+                for node in self._graph_data.get("nodes", []):
+                    text = self._apply_kks.get(str(node.get("id", "")))
+                    if text:
+                        node["kks_full"] = text
             self.status_message.emit(f"✅ Привязки применены ({updated} узлов обновлено)")
         except APIError as exc:
             QMessageBox.warning(

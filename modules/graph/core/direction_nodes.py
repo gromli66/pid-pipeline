@@ -25,6 +25,7 @@ Direction nodes — обработка боксов `napravlenie` (стрелк�
 centroid/точки/path рёбер — [y, x].
 """
 
+import math
 from typing import Dict, List, Optional, Tuple
 
 NAPRAVLENIE_CLASS_ID = 40
@@ -1125,15 +1126,58 @@ def flag_connector_clusters(nodes, radius: int = _CLUSTER_RADIUS,
     """Пометить `cluster_suspect` у коннекторов, сбившихся в кучу."""
     stats = {"flagged": 0}
     conns = [n for n in nodes if n.get("type") == "connector" and n.get("centroid")]
-    for n in conns:
-        near = sum(1 for m in conns
-                   if m is not n and _dist(n["centroid"], m["centroid"]) <= radius)
+    near_counts = _near_counts_grid(conns, radius)
+    for i, n in enumerate(conns):
+        if near_counts is not None:
+            near = near_counts[i]
+        else:
+            near = sum(1 for m in conns
+                       if m is not n and _dist(n["centroid"], m["centroid"]) <= radius)
         if near >= min_size - 1:
             n["cluster_suspect"] = True
             stats["flagged"] += 1
     if debug:
         print(f"[direction_nodes] flag_clusters {stats}")
     return stats
+
+
+def _near_counts_grid(conns, radius):
+    """Число соседей ближе `radius` у каждого коннектора — по сетке с ячейкой
+    `radius` (п. 43): сосед на расстоянии <= radius лежит не дальше соседней
+    ячейки, предикат тот же (`_dist <= radius`), поэтому счёт тот же, что у
+    перебора всех пар. None — сетка неприменима (радиус <= 0 или нечисловой
+    центроид) → считать перебором, как раньше."""
+    try:
+        cell = float(radius)
+        if not (cell > 0 and math.isfinite(cell)):
+            return None
+        keys = []
+        for n in conns:
+            c = n["centroid"]
+            cy, cx = float(c[0]), float(c[1])
+            if not (math.isfinite(cy) and math.isfinite(cx)):
+                return None
+            keys.append((math.floor(cy / cell), math.floor(cx / cell)))
+    except (TypeError, ValueError, IndexError):
+        return None
+    grid: Dict[Tuple[int, int], List[int]] = {}
+    for i, k in enumerate(keys):
+        grid.setdefault(k, []).append(i)
+    counts = []
+    for i, n in enumerate(conns):
+        gy, gx = keys[i]
+        c = n["centroid"]
+        near = 0
+        # ±2 ячейки, а не ±1: запас на округление деления на `cell` — сосед
+        # на расстоянии ровно radius не теряется ни при каком float
+        for dy in (-2, -1, 0, 1, 2):
+            for dx in (-2, -1, 0, 1, 2):
+                for j in grid.get((gy + dy, gx + dx), ()):
+                    m = conns[j]
+                    if m is not n and _dist(c, m["centroid"]) <= radius:
+                        near += 1
+        counts.append(near)
+    return counts
 
 
 # --------------------------------------------------------------------------- #
@@ -1171,6 +1215,11 @@ def merge_straight_chains(nodes, edges, tol: float = _CHAIN_TOL,
     stats = {"merged": 0, "nodes_dropped": 0}
     edge_counter = _max_suffix(edges, "edge_") + 1
 
+    # Отклонение цепочки от хорды зависит только от якоря и самих рёбер по
+    # порядку; рёбра здесь не меняются, а выброшенные держит кэш (их id() не
+    # переиспользуется) → после каждого слияния отвергнутые цепочки заново не
+    # считаются (п. 43).
+    dev_cache: Dict[Tuple, Tuple[float, List[Dict]]] = {}
     changed = True
     while changed:
         changed = False
@@ -1192,9 +1241,11 @@ def merge_straight_chains(nodes, edges, tol: float = _CHAIN_TOL,
             for first in list(incid.get(anchor, ())):
                 path: List = []
                 interior: List[str] = []
+                chain: List[Dict] = []
                 cur, e = anchor, first
                 while True:
                     path += _oriented_from(e, cur)
+                    chain.append(e)
                     nxt = e["to"] if e.get("from") == cur else e.get("from")
                     if nxt is None or not movable(nxt):
                         break
@@ -1205,11 +1256,11 @@ def merge_straight_chains(nodes, edges, tol: float = _CHAIN_TOL,
                 if not interior or len(path) < 2 or nxt == anchor:
                     continue
                 if (len(interior) < _ZIGZAG_MIN_BENDS
-                        and _max_deviation(path) > tol):
+                        and _chain_deviation(dev_cache, anchor, chain, path) > tol):
                     continue                  # настоящий поворот — оставляем
 
-                keep = [x for x in edges
-                        if x["id"] not in {y["id"] for y in _chain_edges(incid, interior)}]
+                drop_ids = {y["id"] for y in _chain_edges(incid, interior)}
+                keep = [x for x in edges if x["id"] not in drop_ids]
                 merged = {
                     "id": f"edge_{edge_counter}", "from": anchor, "to": nxt,
                     "source_point": list(path[0]), "target_point": list(path[-1]),
@@ -1231,6 +1282,14 @@ def merge_straight_chains(nodes, edges, tol: float = _CHAIN_TOL,
     if debug:
         print(f"[direction_nodes] merge_straight_chains {stats}")
     return stats
+
+
+def _chain_deviation(cache, anchor, chain, path) -> float:
+    key = (anchor, tuple(id(e) for e in chain))
+    hit = cache.get(key)
+    if hit is None:
+        hit = cache[key] = (_max_deviation(path), list(chain))
+    return hit[0]
 
 
 def _oriented_from(edge, start) -> List:

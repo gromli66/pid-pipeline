@@ -29,6 +29,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import Qt, QRectF, QPointF, Signal
 
+from modules.graph.core import text_binding
+
 logger = logging.getLogger(__name__)
 
 # ─── Цвета ───────────────────────────────────────────────────────
@@ -2510,6 +2512,9 @@ class OcrBindingEditor(QGraphicsView):
         if not ok:
             return
         new = _clean_text(new)
+        if new != current_text:
+            # Правка оператора: повторный OCR её не перезапишет (R2-2).
+            text_binding.mark_edited(block)
         block["text"] = new
         bbox = block.get("bbox", [0, 0, 0, 0])
         self._move_ocr_visuals(ocr_idx, *bbox, new)
@@ -3516,6 +3521,8 @@ class OcrBindingEditor(QGraphicsView):
             # Обновить bbox в привязках
             block = self._ocr_blocks[idx]
             new_bbox = block.get("bbox", [])
+            # Рамку выбрал оператор: повторный OCR её не вернёт (R2-2).
+            text_binding.mark_edited(block)
             for b in self._bindings:
                 if b.get("ocr_block_idx") == idx:
                     b["bbox"] = new_bbox
@@ -3645,6 +3652,8 @@ class OcrBindingEditor(QGraphicsView):
         nb = [ncx - bw / 2, ncy - bh / 2, ncx + bw / 2, ncy + bh / 2]
         if idx < len(self._ocr_blocks):
             self._ocr_blocks[idx]["bbox"] = nb
+            # Рамку выбрал оператор: повторный OCR её не вернёт (R2-2).
+            text_binding.mark_edited(self._ocr_blocks[idx])
         for b in self._bindings:
             if b.get("ocr_block_idx") == idx:
                 b["bbox"] = nb

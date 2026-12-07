@@ -8,3 +8,5 @@ ML Modules для P&ID Pipeline.
 - (junction: классификация перекрёстков - Phase 4)
 - (graph: построение графа - Phase 5)
 """
+
+from . import pil_limits  # noqa: F401  потолок PIL на число пикселей (п. 51)

@@ -257,12 +257,16 @@ class TiledInference:
         
         # stitch: нормализация накопителей + бинаризация + постобработка маски
         with step("stitch", logger, threshold=self.threshold, postprocess=postprocess):
-            # Нормализуем по весам
-            weight_accumulator = np.maximum(weight_accumulator, 1e-8)
-            prob_map = prob_accumulator / weight_accumulator
+            # Нормализуем по весам — на месте (п. 46): те же float32-операции,
+            # без двух новых карт на весь лист.
+            np.maximum(weight_accumulator, 1e-8, out=weight_accumulator)
+            np.divide(prob_accumulator, weight_accumulator, out=prob_accumulator)
+            prob_map = prob_accumulator
+            del weight_accumulator
 
-            # Бинаризация
-            binary_mask = (prob_map > self.threshold).astype(np.uint8) * 255
+            # Бинаризация: bool → uint8 0/1 без копии, ×255 на месте
+            binary_mask = (prob_map > self.threshold).view(np.uint8)
+            binary_mask *= 255
 
             # Постобработка
             if postprocess:
@@ -273,13 +277,16 @@ class TiledInference:
                 )
         
         elapsed_time = time.time() - start_time
-        
+
+        # Передний план — по итоговой маске (после постобработки), одна маска
+        # на coverage и mean_confidence (п. 46; RT16-М26)
+        fg = binary_mask > 0
         result = {
             'mask': binary_mask,
             'n_tiles': len(positions),
             'time_sec': elapsed_time,
-            'coverage_pct': np.mean(binary_mask > 0) * 100,
-            'mean_confidence': float(prob_map[binary_mask > 0].mean()) if binary_mask.max() > 0 else 0.0,
+            'coverage_pct': np.mean(fg) * 100,
+            'mean_confidence': float(prob_map[fg].mean()) if fg.any() else 0.0,
             'binarized': self.binarize
         }
         

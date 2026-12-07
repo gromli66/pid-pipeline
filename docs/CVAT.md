@@ -208,6 +208,7 @@ annotations/
 | Артефакт | Путь | Формат | Описание |
 |----------|------|--------|----------|
 | `yolo_predicted.txt` | `{uid}/detection/` | YOLO txt | Автодетекции для импорта в CVAT |
+| `yolo_raw.json` | `{uid}/detection/` | JSON | Сырьё детекции (только при флаге `raw_confidence`); в CVAT НЕ идёт, импорт не меняется ни на байт |
 
 ### CVAT → артефакты pipeline (импорт)
 

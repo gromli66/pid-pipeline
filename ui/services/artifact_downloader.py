@@ -36,6 +36,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -136,8 +137,13 @@ class ArtifactDownloader(QObject):
     progress = Signal(str)
 
     def __init__(self, api_client, uid: str, temp_dir: Path,
-                 jobs: Sequence[Job]):
+                 jobs: Sequence[Job], prepare=None):
         super().__init__()
+        #: Подготовка скачанного в ЭТОМ (рабочем) потоке, до `finished`
+        #: (пункт 48): `prepare(artifacts)` → объект под ключом `prepared_key`.
+        #: Только `QImage`/numpy — ни `QPixmap`, ни виджетов. Сбой подготовки
+        #: не валит загрузку: вкладка посчитает то же сама, в GUI-потоке.
+        self.prepare = prepare
         self.api_client = api_client
         self.uid = uid
         self.temp_dir = Path(temp_dir)
@@ -214,6 +220,35 @@ class ArtifactDownloader(QObject):
                     job.fetches[-1].source, last)
         return {}, None
 
+    # -- подготовка (пункт 48) -------------------------------------------
+
+    def _run_prepare(self, artifacts: dict) -> None:
+        from ui.editors.mask_prep import PREPARED_KEY
+        if self._stop.is_set():
+            raise Stopped("подготовка не нужна — вкладки больше нет")
+        self.progress.emit("Подготовка изображений...")
+        # Подготовка листа идёт секунды; кто умеет, проверяет остановку между
+        # шагами сам (`should_stop`) и выходит `Stopped` (red-team п. 48).
+        try:
+            accepts_stop = "should_stop" in inspect.signature(self.prepare).parameters
+        except (TypeError, ValueError):
+            accepts_stop = False      # встроенная/C-функция: подписи нет
+        kwargs = {"should_stop": self._stop.is_set} if accepts_stop else {}
+        try:
+            prepared = self.prepare(artifacts, **kwargs)
+        except Stopped:
+            raise
+        except Exception as exc:  # noqa: BLE001 — вкладка повторит в GUI-потоке
+            logger.warning("подготовка изображений %s в потоке не удалась "
+                           "(вкладка посчитает сама): %s", self.uid[:8], exc,
+                           exc_info=True)
+            return
+        # Вкладку закрыли, пока лист готовился: отдавать некому (red-team
+        # п. 48) — тот же исход, что у остановки во время скачивания.
+        if self._stop.is_set():
+            raise Stopped("лист подготовлен, но вкладки больше нет")
+        artifacts[PREPARED_KEY] = prepared
+
     # -- прогон -----------------------------------------------------------
 
     def run(self):
@@ -227,6 +262,8 @@ class ArtifactDownloader(QObject):
                     artifacts.update(found)
                     if done_key:
                         self.progress.emit(f"Загружен {done_key}")
+            if self.prepare is not None:
+                self._run_prepare(artifacts)
             self.finished.emit(artifacts)
         except Stopped as exc:
             # Ни `finished`, ни `error`: получателя нет — вкладку разрушили,

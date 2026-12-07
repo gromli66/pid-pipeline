@@ -131,7 +131,8 @@ class GraphAPI:
         self.uploads.append(("canvas", Path(path).name))
         return True
 
-    def upload_validated_graph(self, uid, path):
+    def upload_validated_graph(self, uid, path, base_revision=None,
+                               keep_text_layer=False):
         self.uploads.append(("validated", Path(path).name))
         return True
 

@@ -46,7 +46,7 @@ from __future__ import annotations
 import math
 from copy import deepcopy
 
-from . import contact
+from . import contact, text_binding
 from .canvas_input import to_canvas
 
 # Порог якоря: дальше этого ближайший элемент подписи не «свой», и блок
@@ -317,7 +317,9 @@ def import_text(canvas_graph, validated_graph, *, anchor_max=ANCHOR_MAX,
     byid_pre, ekey_pre, elist_pre = _index(pre)
     byid_new, ekey_new, elist_new = _index(canvas_graph)
 
-    bindings = deepcopy(validated_graph.get("bindings") or [])
+    # Привязки на блоках, помеченных удалёнными (привязка v3), на холст не
+    # едут: их блока там нет (`_active`), и привязка повисла бы в воздухе.
+    bindings = deepcopy(text_binding.live_bindings(validated_graph))
     by_block = {b.get("block_id"): b for b in bindings if b.get("block_id")}
 
     stats = {"blocks": len(blocks), "bound": 0, "anchored_node": 0,

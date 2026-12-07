@@ -55,6 +55,36 @@ def pick_graph_artifact(db, diagram_uid):
     )
 
 
+def ocr_code_fixes(project_code) -> bool:
+    """Флаг проекта `ocr.code_fixes` (п. 20). Один для авто- и ручного пути.
+
+    Проекта нет в конфигах → выкл (прежнее поведение). Кривое значение флага
+    (не bool) — ValueError из загрузчика, этап падает честно, а не включается молча.
+    """
+    from app.services.project_loader import get_project_loader
+    pc = get_project_loader().load(project_code) if project_code else None
+    # Только настоящий True: truthy-значение (строка "false", заглушка конфига)
+    # не включает лечение молча — red-team п. 20.
+    return pc is not None and pc.ocr.code_fixes is True
+
+
+def _diagram_project_code(diagram_uid):
+    """project_code листа — ручному пути нужен флаг проекта (п. 20)."""
+    import uuid
+
+    from app.db.session import SessionLocal
+    from app.models import Diagram
+
+    db = SessionLocal()
+    try:
+        d = db.query(Diagram).filter(Diagram.uid == uuid.UUID(str(diagram_uid))).first()
+        if d is None:
+            raise ArtifactMissingError(f"Diagram not found: {diagram_uid}")
+        return d.project_code
+    finally:
+        db.close()
+
+
 @celery_app.task(
     bind=True,
     name="worker.tasks.ocr.task_run_ocr",
@@ -64,12 +94,14 @@ def pick_graph_artifact(db, diagram_uid):
     soft_time_limit=3300,  # 55 мин warning
     acks_late=True,
 )
-def task_run_ocr(self, diagram_uid: str):
+def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
     """
     Чистый OCR pipeline для одной диаграммы.
 
     Запускается параллельно с task_build_graph после complete_junction_validation,
     или отдельно через start_ocr endpoint. Не меняет DiagramStatus.
+    `force_replace` — оператор подтвердил замену текста старого листа,
+    расходящегося с прежним OCR (`POST /ocr/start?force=true`, ревью R2-1).
     """
     # Surya читает TORCH_DEVICE из окружения — проставляем по PID_DEVICE
     from worker.utils.device import apply_torch_device_env
@@ -127,11 +159,25 @@ def task_run_ocr(self, diagram_uid: str):
         logger.info("OCR started for %s", diagram_uid)
         ocr_dir.mkdir(parents=True, exist_ok=True)
 
+        # Прежний сырой результат — ДО перезаписи: из него собран лист
+        # старого формата, и только по нему видна правка текста оператора без
+        # привязок (ревью Fable R1). `POST /ocr/start` сносит строку
+        # OCR_RESULT, файл остаётся на диске.
+        prior_ocr = None
+        prior_path = ocr_dir / "ocr_result.json"
+        if prior_path.exists():
+            try:
+                with open(prior_path, encoding="utf-8") as f:
+                    prior_ocr = json.load(f)
+            except (OSError, ValueError) as exc:
+                logger.warning("[%s] прежний OCR %s не прочитан: %s",
+                               diagram_uid, prior_path, exc)
+
         # === П2: ЧИСТЫЙ OCR — доменная детекция YOLO (тайлинг+merge) + Surya из коробки ===
         # Старый путь (профили/конфиг/reclustering/маски/3 итерации) отключён.
         # Логика: modules/ocr/pipeline_clean.py. Модель детекции — TEXT_YOLO_WEIGHTS.
         from worker.utils.device import resolve_device
-        from modules.ocr.pipeline_clean import run_ocr_pipeline_clean
+        from modules.ocr.pipeline_clean import loaded_model_info, run_ocr_pipeline_clean
 
         with obs.step("load_inputs", logger):
             original_image = diagram_dir / "original" / "image.png"
@@ -145,9 +191,10 @@ def task_run_ocr(self, diagram_uid: str):
         whiten = os.getenv("OCR_WHITEN", "0") == "1"
         expand_frac = float(os.getenv("OCR_EXPAND_FRAC", "0.07"))
         pad_frac = float(os.getenv("OCR_PAD_FRAC", "0.25"))
+        code_fixes = ocr_code_fixes(diagram.project_code)
         logger.info(
-            "[%s] Clean OCR: model=%s device=%s whiten=%s expand=%.2f pad=%.2f",
-            diagram_uid, model_path, device, whiten, expand_frac, pad_frac,
+            "[%s] Clean OCR: model=%s device=%s whiten=%s expand=%.2f pad=%.2f code_fixes=%s",
+            diagram_uid, model_path, device, whiten, expand_frac, pad_frac, code_fixes,
         )
 
         with obs.step("compute", logger):
@@ -159,6 +206,7 @@ def task_run_ocr(self, diagram_uid: str):
                 expand_frac=expand_frac,
                 pad_frac=pad_frac,
                 whiten=whiten,
+                code_fixes=code_fixes,
             )
 
         # === Освободить GPU ===
@@ -207,8 +255,16 @@ def task_run_ocr(self, diagram_uid: str):
             from app.services.ocr_graph_merge import merge_ocr_result_into_graph
             graph_art = pick_graph_artifact(db, diagram_uid)
             if graph_art:
+                # `new_run=True`: результат свежий — повторный прогон
+                # сопоставляется со старым по месту (привязка v3, п. 23).
+                tab_saved = db.query(Artifact).filter(
+                    Artifact.diagram_uid == diagram_uid,
+                    Artifact.artifact_type == ArtifactType.OCR_BINDING,
+                ).first() is not None
                 n_merged = merge_ocr_result_into_graph(
                     storage_path / graph_art.file_path, ocr_result_path,
+                    new_run=True, prior_ocr=prior_ocr, tab_saved=tab_saved,
+                    accept_differs=force_replace,
                 )
                 if n_merged:
                     logger.info("[%s] merged %d OCR blocks into graph", diagram_uid, n_merged)
@@ -231,7 +287,8 @@ def task_run_ocr(self, diagram_uid: str):
                 file_size=ocr_result_path.stat().st_size,
             )
             db.add(artifact)
-            complete_stage(stage, {"result_path": rel_path})
+            # sha весов YOLO-text и чекпойнт Surya, реально загруженные в процессе (п. 45)
+            complete_stage(stage, {"result_path": rel_path, "models": loaded_model_info()})
             db.commit()
 
         logger.info("[%s] OCR completed successfully", diagram_uid)
@@ -292,9 +349,11 @@ def task_recognize_boxes(diagram_uid: str, boxes: list):
     whiten = os.getenv("OCR_WHITEN", "0") == "1"
     expand_frac = float(os.getenv("OCR_EXPAND_FRAC", "0.07"))
     pad_frac = float(os.getenv("OCR_PAD_FRAC", "0.25"))
+    code_fixes = ocr_code_fixes(_diagram_project_code(diagram_uid))
     items = recognize_given_boxes(
         image, bxs, device=device,
         expand_frac=expand_frac, pad_frac=pad_frac, whiten=whiten,
+        code_fixes=code_fixes,
     )
     try:
         import torch

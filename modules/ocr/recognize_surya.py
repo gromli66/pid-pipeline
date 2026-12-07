@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from modules.ocr.box_orient import is_vertical_box
 from modules.ocr.text_clean import cleanup
 
 REC_KW = dict(math_mode=False, drop_repeated_text=True)
@@ -73,7 +74,7 @@ def _crop_oriented(bgr, box, expand_frac: float, whiten: bool):
         return None
     if whiten:
         crop = _whiten(crop)
-    if (by1 - by0) > 1.4 * (bx1 - bx0):     # вертикальный -> распрямляем вправо
+    if is_vertical_box(box):                # вертикальный -> распрямляем вправо
         crop = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
     return crop
 
@@ -118,8 +119,11 @@ def _split_horizontal_gaps(img, seg_target: int = 250, thr: int = 160):
 
 def recognize_boxes(rec, bgr, boxes, expand_frac: float = 0.15,
                     pad_frac: float = 0.25, whiten: bool = False, batch=None,
-                    max_line_px: int = 350, seg_target: int = 250):
+                    max_line_px: int = 350, seg_target: int = 250, max_tokens=None):
     """boxes: [[x0,y0,x1,y1], ...]. Возврат: [(text, conf)] в исходном порядке.
+
+    max_tokens — потолок длины ответа Surya на кусок (п. 20, флаг проекта
+    ocr.code_fixes). None — аргумент в Surya не передаётся вовсе (прежний вызов).
 
     Каждый бокс -> расширение/выбеление -> (вертикаль: поворот вправо) -> длинную
     строку режем по провалам чернил на куски -> паддинг -> Surya (одним батчем) ->
@@ -128,6 +132,8 @@ def recognize_boxes(rec, bgr, boxes, expand_frac: float = 0.15,
     if not boxes:
         return []
     bs = {"recognition_batch_size": batch} if batch else {}
+    if max_tokens is not None:
+        bs["max_tokens"] = int(max_tokens)
 
     # 1) собрать куски (crops) на каждый бокс
     box_crops = []                       # bi -> [crop, ...]

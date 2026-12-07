@@ -45,6 +45,7 @@ from app.api.rollback import (
     rollback_diagram,
 )
 from app.models import Artifact, ArtifactType, Diagram, DiagramStatus
+from app.models.stage import ProcessingStage
 
 UID = uuid.UUID("50110bac-1111-2222-3333-444455556666")
 
@@ -128,6 +129,9 @@ class FakeDB:
         entity = stmt.column_descriptions[0]["entity"]
         if entity is Diagram:
             return _FakeResult(self.diagram)
+        if entity is ProcessingStage:
+            # незавершённые стадии листа: откат закрывает их вместе с поколением
+            return _StagesResult()
         return _FakeResult(None)
 
     async def commit(self):

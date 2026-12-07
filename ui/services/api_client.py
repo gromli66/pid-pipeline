@@ -5,6 +5,12 @@ Persistent connection + retry при потере связи.
 """
 
 import httpx
+import hashlib
+import os
+import re
+import shutil
+import tempfile
+import threading
 import time
 import logging
 from pathlib import Path
@@ -17,6 +23,41 @@ logger = logging.getLogger(__name__)
 # TTL кэша бюджетов прогресса на клиенте (сек): p50-длительности стадий меняются
 # медленно, тянем раз в ~10 мин на инстанс APIClient (= на сессию).
 _STAGE_DURATIONS_TTL_SEC = 600.0
+
+# Сессионный кэш скачанных артефактов (п. 50 плана работ): тип → кэшируется.
+# Только оригинал листа — он большой (A0 — сотни МБ) и качается каждой
+# вкладкой заново, а меняется редко (очистка рамки, откат, перезагрузка).
+# Свежесть решает сервер: запрос идёт всегда, с If-None-Match, и неизменный
+# лист приходит ответом 304 без тела.
+_CACHED_ARTIFACT_TYPES = frozenset({"original_image"})
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def _unlink_cache_copy(path, key: tuple) -> None:
+    """Убрать копию из сессионного кэша; занятую — оставить до `close()`.
+
+    На Windows файл, который соседний поток сейчас копирует, не удаляется
+    (`PermissionError`). Это не отказ загрузки: копия ляжет в каталог кэша,
+    который `close()` сносит целиком.
+    """
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.info("download %s/%s: копию кэша %s не удалил (%s) — уберёт close()",
+                    key[0], key[1], path, exc)
+
+
+def _etag_is_digest_of(etag: Optional[str], content: bytes) -> bool:
+    """Сильный ETag сервера — `"<sha256 hex>"` содержимого (diagrams.py::_file_etag).
+
+    Тег считается отдельным чтением до отдачи файла: запись между хэшем и
+    отдачей даёт тег старых байтов при новом теле. Такую пару кэшировать нельзя.
+    """
+    if not etag or len(etag) != 66 or etag[0] != '"' or etag[-1] != '"':
+        return False
+    return etag[1:-1] == hashlib.sha256(content).hexdigest()
 
 
 # ── Политика повторов ────────────────────────────────────────────────────
@@ -145,8 +186,28 @@ class APIClient:
         self.max_retries = max_retries
         self.retry_delay = retry_delay
 
-        # Persistent client с connection pooling
-        self._client = httpx.Client(
+        # Persistent client с connection pooling. С п. 42 его зовут два потока
+        # (нить опроса статуса и GUI-поток): пересоздание после обрыва идёт
+        # под замком и только один раз на обрыв — см. `_renew_client`.
+        self._client_lock = threading.Lock()
+        self._closed = False
+        self._client = self._new_client()
+
+        # Кэш бюджетов прогресса (p50 из /api/stats/stage-durations): на сессию,
+        # с TTL — реальный HTTP раз в _STAGE_DURATIONS_TTL_SEC, даже если метод
+        # дёргают на каждом обновлении стадий.
+        self._stage_durations_cache: Optional[Dict[str, float]] = None
+        self._stage_durations_expiry: float = 0.0
+
+        # Сессионный кэш артефактов (п. 50): (uid, тип) → (ETag, копия на диске).
+        # Копия — в своём временном каталоге, а не `dest_path` вызывающего: тот
+        # файл чужой, его могут перезаписать. Каталог живёт до `close()`.
+        self._artifact_cache: Dict[tuple, tuple] = {}
+        self._artifact_cache_lock = threading.Lock()
+        self._artifact_cache_dir: Optional[Path] = None
+
+    def _new_client(self) -> httpx.Client:
+        return httpx.Client(
             base_url=self.base_url,
             timeout=self.timeout,
             limits=httpx.Limits(
@@ -155,15 +216,63 @@ class APIClient:
             ),
         )
 
-        # Кэш бюджетов прогресса (p50 из /api/stats/stage-durations): на сессию,
-        # с TTL — реальный HTTP раз в _STAGE_DURATIONS_TTL_SEC, даже если метод
-        # дёргают на каждом обновлении стадий.
-        self._stage_durations_cache: Optional[Dict[str, float]] = None
-        self._stage_durations_expiry: float = 0.0
-
     def close(self):
-        """Закрыть HTTP соединения."""
-        self._client.close()
+        """Закрыть HTTP соединения и сессионный кэш артефактов."""
+        with self._client_lock:
+            self._closed = True
+            client = self._client
+        client.close()
+        with self._artifact_cache_lock:
+            cache_dir = self._artifact_cache_dir
+            self._artifact_cache_dir = None
+            self._artifact_cache.clear()
+        if cache_dir is not None:
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def _renew_client(self, used: httpx.Client) -> None:
+        """Пересоздать клиент после обрыва связи на клиенте ``used``.
+
+        Пересоздаёт только тот поток, чей клиент ещё стоит: второй поток,
+        поймавший тот же обрыв, видит, что клиент уже новый, и просто
+        повторяет на нём. Новый клиент ставится ДО закрытия старого: другой
+        поток, взявший ``self._client`` в это время, получает рабочий клиент,
+        а не закрытый. После ``close()`` не пересоздаёт ничего.
+        """
+        with self._client_lock:
+            if self._closed or self._client is not used:
+                return
+            self._client = self._new_client()
+        try:
+            used.close()
+        except httpx.HTTPError as exc:
+            # Закрывается уже оборванный пул — отказ закрытия не мешает
+            # повтору на новом клиенте, но след остаётся.
+            logger.warning("старый HTTP-клиент не закрылся после обрыва %s: %r",
+                           self.base_url, exc)
+
+    def _request_once(self, used: list, method: str, endpoint: str,
+                      **kwargs) -> httpx.Response:
+        """Один запрос на текущем клиенте.
+
+        Клиент закрыли под запросом (другой поток пересоздал его после обрыва)
+        — повтор на новом, это не попытка и не ошибка оператора. Закрыт сам
+        `APIClient` (`close()` на выходе) — `RuntimeError` уходит как есть.
+        В ``used[0]`` — клиент, на котором ушёл последний запрос: по нему
+        `_renew_client` решает, пересоздавать ли.
+        """
+        for _ in range(3):
+            client = used[0] = self._client
+            try:
+                return client.request(method, endpoint, **kwargs)
+            except RuntimeError:
+                with self._client_lock:
+                    renewed = not self._closed and self._client is not client
+                if not (client.is_closed and renewed):
+                    raise
+                logger.info("%s %s: HTTP-клиент пересоздан другим потоком — "
+                            "повтор на новом", method.upper(), endpoint)
+        client = used[0] = self._client
+        return client.request(method, endpoint, **kwargs)
 
     def _send(
         self,
@@ -182,8 +291,9 @@ class APIClient:
         last_error = None
         attempts_made = 0
         for attempt in range(max_retries + 1):
+            used: list = [self._client]
             try:
-                response = self._client.request(method, endpoint, **kwargs)
+                response = self._request_once(used, method, endpoint, **kwargs)
 
                 if response.status_code >= 400:
                     try:
@@ -215,19 +325,9 @@ class APIClient:
                         f"retrying in {delay:.1f}s: {exc}"
                     )
                     time.sleep(delay)
-                    # Пересоздаём client при connection reset
-                    try:
-                        self._client.close()
-                    except Exception:
-                        pass
-                    self._client = httpx.Client(
-                        base_url=self.base_url,
-                        timeout=self.timeout,
-                        limits=httpx.Limits(
-                            max_connections=10,
-                            max_keepalive_connections=5,
-                        ),
-                    )
+                    # Пересоздаём client при connection reset — один раз на
+                    # обрыв, даже если его поймали оба потока.
+                    self._renew_client(used[0])
 
         # Число ФАКТИЧЕСКИХ попыток, а не потолок: после отказа без повтора
         # «after 4 attempts» было бы неправдой ровно в том сообщении, по
@@ -442,17 +542,101 @@ class APIClient:
         Returns:
             Path к сохранённому файлу
         """
-        response = self._request_raw(
-            "GET",
-            f"/api/diagrams/{uid}/download/{artifact_type}",
-            timeout=120.0,
-        )
-
         dest_path = Path(dest_path)
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_bytes(response.content)
+        endpoint = f"/api/diagrams/{uid}/download/{artifact_type}"
+        if artifact_type not in _CACHED_ARTIFACT_TYPES:
+            response = self._request_raw("GET", endpoint, timeout=120.0)
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(response.content)
+            return dest_path
 
+        key = (str(uid), artifact_type)
+        with self._artifact_cache_lock:
+            cached = self._artifact_cache.get(key)
+        if cached is not None:
+            etag, cached_path = cached
+            response = self._request_raw(
+                "GET", endpoint, timeout=120.0, headers={"If-None-Match": etag},
+            )
+            if response.status_code == 304:
+                try:
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(cached_path, dest_path)
+                    return dest_path
+                except OSError as exc:
+                    # Копию снял параллельный поток или чистильщик temp —
+                    # качаем заново, без условия.
+                    logger.warning(
+                        "download %s/%s: 304, но копии в кэше нет (%s) — качаю заново",
+                        uid, artifact_type, exc,
+                    )
+                    self._forget_cached(key)
+                    response = self._request_raw("GET", endpoint, timeout=120.0)
+        else:
+            response = self._request_raw("GET", endpoint, timeout=120.0)
+
+        content = response.content
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(content)
+        self._remember_cached(key, response.headers.get("etag"), content)
         return dest_path
+
+    def _forget_cached(self, key: tuple) -> None:
+        with self._artifact_cache_lock:
+            entry = self._artifact_cache.pop(key, None)
+        if entry is not None:
+            _unlink_cache_copy(entry[1], key)
+
+    def _remember_cached(self, key: tuple, etag: Optional[str], content: bytes) -> None:
+        """Положить ответ в сессионный кэш. Без ETag — забыть прежнюю запись.
+
+        Имя копии зависит от тега: два потока с разными версиями листа не
+        перепишут файл друг друга, и запись (тег, файл) всегда согласована.
+        """
+        if not etag:
+            self._forget_cached(key)
+            return
+        if not _etag_is_digest_of(etag, content):
+            # Тело не от этого тега (лист писали между хэшем и отдачей) —
+            # отдаём как есть, но не кэшируем: иначе 304 закрепит чужие байты.
+            logger.info("download %s/%s: ETag не совпал с sha256 тела — без кэша",
+                        key[0], key[1])
+            self._forget_cached(key)
+            return
+        try:
+            with self._artifact_cache_lock:
+                if self._artifact_cache_dir is None:
+                    self._artifact_cache_dir = Path(
+                        tempfile.mkdtemp(prefix="pid_artifact_cache_"))
+                cache_dir = self._artifact_cache_dir
+            tag = hashlib.sha1(etag.encode("utf-8", "replace")).hexdigest()[:16]
+            name = _SAFE_NAME.sub("_", f"{key[0]}_{key[1]}_{tag}.bin")
+            path = cache_dir / name
+            # Имя — от тега, тег проверен как sha256 тела: копия с этим именем
+            # уже несёт ровно эти байты. Не перезаписываем её — на Windows
+            # os.replace поверх файла, который соседний поток сейчас копирует,
+            # падает «Отказано в доступе» (вкладки качают лист одновременно).
+            if not path.exists():
+                tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
+                tmp.write_bytes(content)
+                try:
+                    os.replace(tmp, path)
+                except OSError:
+                    _unlink_cache_copy(tmp, key)
+                    if not path.exists():
+                        raise
+                    # Соседний поток положил ту же копию первым — она годится.
+        except OSError as exc:
+            # Кэш — ускорение, не зависимость: без него следующий раз просто
+            # скачаем лист целиком, как до п. 50.
+            logger.warning("download %s/%s: не положил в кэш (%s)", key[0], key[1], exc)
+            self._forget_cached(key)
+            return
+        with self._artifact_cache_lock:
+            old = self._artifact_cache.get(key)
+            self._artifact_cache[key] = (etag, path)
+        if old is not None and old[1] != path:
+            _unlink_cache_copy(old[1], key)
 
     # === Frame removal (Phase 0) ===
 
@@ -627,15 +811,33 @@ class APIClient:
         """Начать валидацию графа (BUILT → VALIDATING_GRAPH)."""
         return self._request("POST", f"/api/validation/{uid}/graph/start")
 
-    def upload_validated_graph(self, uid: str, file_path: Path) -> Dict[str, Any]:
+    def upload_validated_graph(self, uid: str, file_path: Path,
+                               base_revision: Optional[int] = None,
+                               keep_text_layer: bool = False,
+                               ) -> Dict[str, Any]:
         """
         Загрузить валидированный граф.
 
         Args:
             uid: UUID диаграммы
             file_path: путь к JSON файлу графа
+            base_revision: ревизия графа (`graph_revision`), от которой
+                строилась правка. Уходит заголовком `If-Match`: граф на
+                сервере успел измениться -> `APIError` с кодом 409, файл на
+                сервере не тронут. None — безусловная запись.
+            keep_text_layer: вкладка текстовый слой не правит — сервер берёт
+                его с диска, а `base_revision` сверяет с ревизией структуры
+                (`graph_struct_revision`).
+
+        Returns:
+            ответ сервера; `revision` — ревизия записанного графа.
         """
         file_path = Path(file_path)
+        kwargs: Dict[str, Any] = {}
+        if base_revision is not None:
+            kwargs["headers"] = {"If-Match": f'"{int(base_revision)}"'}
+        if keep_text_layer:
+            kwargs["params"] = {"keep_text_layer": "true"}
         with open(file_path, "rb") as f:
             files = {"file": (file_path.name, f, "application/json")}
             return self._request(
@@ -643,6 +845,7 @@ class APIClient:
                 f"/api/validation/{uid}/graph/save",
                 files=files,
                 timeout=120.0,
+                **kwargs,
             )
 
     def upload_canvas_graph(self, uid: str, file_path: Path) -> Dict[str, Any]:
@@ -752,8 +955,15 @@ class APIClient:
         """
         return self._request("POST", f"/api/validation/{uid}/graph/complete-simple")
 
-    def start_ocr(self, uid: str) -> Dict[str, Any]:
-        """Ручной запуск/retry OCR."""
+    def start_ocr(self, uid: str, force: bool = False) -> Dict[str, Any]:
+        """Ручной запуск/retry OCR.
+
+        `force` — оператор подтвердил «текст листа будет заменён свежим OCR»
+        (старый лист, расходящийся с прежним OCR; ревью Fable R2-1).
+        """
+        if force:
+            return self._request("POST", f"/api/ocr/{uid}/start",
+                                 params={"force": "true"})
         return self._request("POST", f"/api/ocr/{uid}/start")
 
     def get_ocr_status(self, uid: str) -> Dict[str, Any]:

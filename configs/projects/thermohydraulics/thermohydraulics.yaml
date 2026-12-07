@@ -337,6 +337,12 @@ detection:
       #   per_class_weights:    {12: {tile640: 3.0, tile1280: 0.1, tile2048: 0.1}}  # class_id → {модель: вес}
       per_class_confidence: {}
       per_class_weights: {}
+      # ─── Сырьё и порог после слияния (п. 1, 3, 4 плана работ) ────
+      # Все выключены (ключей нет). Включать после сверки на реальном листе:
+      # yolo_predicted.txt с сырьём и без — побайтно равны (SWARM_REPORT).
+      #   raw_confidence: 0.05          # сырьё → detection/yolo_raw.json
+      #   filter_after_merge: false     # true — порог 0.5 после WBF (выход меняется)
+      #   dense_sheet_threshold: null   # «плотный лист»: порог low_conf_count
       # weight/sahi_overlap — перенести из <experiment>_ensemble.yaml,
       # который генерирует ensemble-train
       ensemble_models:

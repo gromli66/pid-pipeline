@@ -260,6 +260,9 @@ detection:
 | `models.{id}.per_class_confidence` | dict | `{}` | Пороги confidence per-class (имя класса → float) |
 | `models.{id}.sahi_slice_size` | int | `1280` | Размер тайла SAHI (px) |
 | `models.{id}.sahi_overlap_ratio` | float | `0.25` | Перекрытие тайлов SAHI |
+| `models.{id}.raw_confidence` | float \| null | `null` | Сырьё детекции (п. 1 плана работ): головы ансамбля гоняются при этом пороге (0.05), голоса, слитый прогон, sha весов и финал с уверенностью пишутся в `detection/yolo_raw.json`. `yolo_predicted.txt` и CVAT побайтно прежние. Строго в `(0, 1)`, иначе `ConfigError`; не ниже порога голов — сырья нет (предупреждение в логе) |
+| `models.{id}.filter_after_merge` | bool | `false` | п. 4: боевой порог `confidence` — ПОСЛЕ слияния голов (WBF), слабые голоса участвуют в слиянии. Головы при `raw_confidence` (без него 0.05). Выход меняется намеренно; `false` — прежний побайтно. Только YAML-булево (`"false"` строкой — ошибка загрузки) |
+| `models.{id}.dense_sheet_threshold` | int \| null | `null` | п. 3: «плотный лист» — в метрики этапа идут `low_conf_count` (детекций слитого сырья с уверенностью `[raw_confidence, confidence)`), `low_conf_band`, `dense_sheet` (`low_conf_count >= порога`; без порога `null`). Только при включённом сырье |
 
 **class_mapping.** Маппинг YOLO class_id (0-based, после reverse_reindex) в CVAT category_id (1-based). Для 36 классов: class_id 0–33 → category_id 1–34 (прямое +1), class_id 35 → category_id 36 (output), class_id 38 → category_id 39 (strelka). Классы 34, 36, 37 (annotation, truba, background) отсутствуют — они не детектируются YOLO.
 
@@ -419,6 +422,7 @@ ocr:
 | `tile2_overlap` | int | `256` | Перекрытие тайлов второго прохода (px) |
 | `tile3_size` | int | `2560` | Размер тайла третьего прохода OCR (px) |
 | `tile3_overlap` | int | `384` | Перекрытие тайлов третьего прохода (px) |
+| `code_fixes` | bool | `false` | П. 20: лечение OCR кодом в боевом `modules/ocr/pipeline_clean.py` — двойники Α/A/А приводятся к алфавиту слова до фильтра мусора, Surya с `max_tokens=64`, второй проход YOLO-text по листу, повёрнутому на 90° (вертикальный текст). Авто- и ручной путь. Только `true`/`false` без кавычек, иначе ошибка загрузки проекта. Выкл — выход прежний побайтно. Нужен рестарт `worker_ocr` |
 
 **Приоритет загрузки профиля:** `domain_profile_path` (v2.0) → `profile_path` (v1.x .py) → auto-detect `domain_profile.yaml` рядом с project YAML.
 

@@ -15,6 +15,61 @@ from pathlib import Path
 import json
 
 
+# --------------------------------------------------------------------------- #
+# Работа в срезах по меткам (п. 43 плана работ): вместо полнокадровых проходов
+# `labeled == id` на каждую метку — окно bbox из ndimage.find_objects. Результат
+# побайтно тот же: argwhere в окне + сдвиг окна даёт те же координаты в том же
+# порядке (строка, столбец), что и argwhere по всему листу.
+# --------------------------------------------------------------------------- #
+def label_slices(labeled: np.ndarray) -> List:
+    """Окна bbox меток 1..max (индекс = label_id - 1; None — метки нет на листе)."""
+    return ndimage.find_objects(labeled)
+
+
+def _label_window(slices, label_id: int):
+    if slices is None or label_id < 1 or label_id > len(slices):
+        return None
+    return slices[label_id - 1]
+
+
+def label_coords(labeled: np.ndarray, slices, label_id: int) -> np.ndarray:
+    """То же, что `np.argwhere(labeled == label_id)`, но в окне метки.
+
+    Координаты `[y, x]` в системе листа, порядок строк как у полнокадрового argwhere.
+    Нет окна (метки нет / slices=None) → полнокадровый путь: поведение то же.
+    """
+    sl = _label_window(slices, label_id)
+    if sl is None:
+        return np.argwhere(labeled == label_id)
+    coords = np.argwhere(labeled[sl] == label_id)
+    coords += np.array([sl[0].start, sl[1].start], dtype=coords.dtype)
+    return coords
+
+
+def _contact_coords_in_window(labeled: np.ndarray, label_id: int, sl,
+                              skeleton_u8: np.ndarray, kernel, dilation: int) -> np.ndarray:
+    """Точки скелета на внешнем контуре дилатированной метки — в окне bbox.
+
+    Поле окна `dilation + 2` px: дилатация (≤ dilation px) и контур целиком внутри
+    окна, а за окном остаются нулевые пиксели — как в полном кадре. У края листа
+    окно обрезается краем листа, т.е. граница та же, что у полного кадра.
+    """
+    import cv2
+    height, width = labeled.shape
+    m = int(dilation) + 2
+    y0 = max(0, sl[0].start - m); y1 = min(height, sl[0].stop + m)
+    x0 = max(0, sl[1].start - m); x1 = min(width, sl[1].stop + m)
+    node_mask = (labeled[y0:y1, x0:x1] == label_id).astype(np.uint8) * 255
+    dilated_node = cv2.dilate(node_mask, kernel, iterations=dilation)
+    contours, _ = cv2.findContours(dilated_node, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    boundary_mask = np.zeros(node_mask.shape, dtype=np.uint8)
+    cv2.drawContours(boundary_mask, contours, -1, 255, 1)
+    contact_mask = cv2.bitwise_and(skeleton_u8[y0:y1, x0:x1], boundary_mask)
+    coords = np.argwhere(contact_mask > 0)
+    coords += np.array([y0, x0], dtype=coords.dtype)
+    return coords
+
+
 # Имена классов из YOLO разметки (индекс = class_id)
 CLASS_NAMES = {
     0: 'armatura_ruchn',
@@ -207,7 +262,8 @@ def identify_node_by_point(
     labeled_equipment: np.ndarray = None,
     labeled_connectors: np.ndarray = None,
     exclude_classes: set = None,
-    buried_connectors: set = None
+    buried_connectors: set = None,
+    equipment_slices: List = None
 ) -> Optional[Dict]:
     """
     Идентифицировать узел по координатам точки контакта.
@@ -343,7 +399,8 @@ def identify_node_by_point(
             if labeled_equipment is not None:
                 eq_label_id = labeled_equipment[check_y, check_x]
                 if eq_label_id > 0:
-                    coords = np.argwhere(labeled_equipment == eq_label_id)
+                    coords = label_coords(labeled_equipment, equipment_slices,
+                                          int(eq_label_id))
                     y_min, x_min = coords.min(axis=0)
                     y_max, x_max = coords.max(axis=0)
                     comp_bbox = (int(x_min), int(y_min), int(x_max), int(y_max))
@@ -705,6 +762,10 @@ def prepare_tracing_data(skeleton: np.ndarray,
 
     contact_map = np.zeros((height, width), dtype=np.int32)
     total_contacts = 0
+    # окна меток и маска скелета — один раз на лист, а не на каждую метку
+    eq_slices = label_slices(labeled_equipment)
+    cn_slices = label_slices(labeled_connectors)
+    skeleton_uint8 = (skeleton.astype(np.uint8)) * 255
 
     direction_axis = direction_axis or {}
     # синтетические телепорты для сквозных перпендикуляров через бокс napravlenie
@@ -716,14 +777,12 @@ def prepare_tracing_data(skeleton: np.ndarray,
     # Контакты для equipment (label_id: 1..num_equipment)
     num_equipment = labeled_equipment.max()
     for label_id in range(1, num_equipment + 1):
-        node_mask = (labeled_equipment == label_id).astype(np.uint8) * 255
-        dilated_node = cv2.dilate(node_mask, kernel, iterations=dilation)
-        contours, _ = cv2.findContours(dilated_node, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        boundary_mask = np.zeros((height, width), dtype=np.uint8)
-        cv2.drawContours(boundary_mask, contours, -1, 255, 1)
-        skeleton_uint8 = (skeleton.astype(np.uint8)) * 255
-        contact_mask = cv2.bitwise_and(skeleton_uint8, boundary_mask)
-        contact_coords = np.argwhere(contact_mask > 0)
+        _sl = _label_window(eq_slices, label_id)
+        if _sl is None:   # метки нет на листе (бокс перекрыт другим) → контактов нет
+            contact_coords = np.empty((0, 2), dtype=np.intp)
+        else:
+            contact_coords = _contact_coords_in_window(
+                labeled_equipment, label_id, _sl, skeleton_uint8, kernel, dilation)
 
         axis = direction_axis.get(label_id)
         if axis is None:
@@ -734,7 +793,17 @@ def prepare_tracing_data(skeleton: np.ndarray,
             continue
 
         # ===== БОКС NAPRAVLENIE: цепляем только осевые трубы =====
-        ys, xs = np.where(labeled_equipment == label_id)
+        if _sl is None:
+            # Бокс целиком перекрыт другим боксом napravlenie (дубль разметки):
+            # своей метки на листе нет → контактов и осевых труб нет. Раньше здесь
+            # падал xs.min() на пустом массиве и ронял весь этап графа (red-team
+            # п. 43); на листах, где метка есть, путь не меняется.
+            if debug:
+                print(f"[prepare_tracing] napravlenie label {label_id}: "
+                      f"перекрыт другим боксом, пропуск")
+            continue
+        _yx = label_coords(labeled_equipment, eq_slices, label_id)
+        ys, xs = _yx[:, 0], _yx[:, 1]
         bx1, by1, bx2, by2 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
         bcy, bcx = ys.mean(), xs.mean()
 
@@ -820,14 +889,12 @@ def prepare_tracing_data(skeleton: np.ndarray,
     # Контакты для connectors (label_id: N+1..N+M)
     num_connectors = labeled_connectors.max()
     for label_id in range(1, num_connectors + 1):
-        node_mask = (labeled_connectors == label_id).astype(np.uint8) * 255
-        dilated_node = cv2.dilate(node_mask, kernel, iterations=dilation)
-        contours, _ = cv2.findContours(dilated_node, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        boundary_mask = np.zeros((height, width), dtype=np.uint8)
-        cv2.drawContours(boundary_mask, contours, -1, 255, 1)
-        skeleton_uint8 = (skeleton.astype(np.uint8)) * 255
-        contact_mask = cv2.bitwise_and(skeleton_uint8, boundary_mask)
-        contact_coords = np.argwhere(contact_mask > 0)
+        _sl = _label_window(cn_slices, label_id)
+        if _sl is None:
+            contact_coords = np.empty((0, 2), dtype=np.intp)
+        else:
+            contact_coords = _contact_coords_in_window(
+                labeled_connectors, label_id, _sl, skeleton_uint8, kernel, dilation)
         for y, x in contact_coords:
             # Connector: N+1..N+M (со сдвигом)
             contact_map[y, x] = label_id + connector_offset
@@ -1030,8 +1097,14 @@ def buried_connector_labels(equipment_mask: np.ndarray,
     """Метки стыков, чья доля пикселей на маске оборудования >= min_frac."""
     if not num_connectors:
         return set()
-    idx = range(1, num_connectors + 1)
-    inside = np.atleast_1d(ndimage.sum(equipment_mask, labeled_connectors, index=idx))
+    if equipment_mask.dtype == bool and equipment_mask.shape == labeled_connectors.shape:
+        # число пикселей метки на маске элемента — один bincount вместо ndimage.sum
+        # по индексам (п. 43); целые счётчики, деление то же
+        inside = np.bincount(labeled_connectors[equipment_mask],
+                             minlength=num_connectors + 1)[1:num_connectors + 1]
+    else:
+        idx = range(1, num_connectors + 1)
+        inside = np.atleast_1d(ndimage.sum(equipment_mask, labeled_connectors, index=idx))
     total = np.bincount(labeled_connectors.ravel(),
                         minlength=num_connectors + 1)[1:num_connectors + 1]
     return {i for i, (ins, tot) in enumerate(zip(inside, total), start=1)
