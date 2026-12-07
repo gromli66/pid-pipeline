@@ -247,8 +247,8 @@ detection:
 | `default_model` | str | `"default"` | ID модели по умолчанию |
 | `models.{id}.name` | str | `""` | Название для UI |
 | `models.{id}.weights` | str | `""` | Путь к весам (внутри Docker: `/models/...`) |
-| `models.{id}.num_classes` | int | `36` | Количество YOLO-классов |
-| `models.{id}.confidence` | float | `0.8` | Глобальный порог confidence |
+| `models.{id}.num_classes` | int | `39` | Количество YOLO-классов |
+| `models.{id}.confidence` | float | `0.5` | Глобальный порог confidence (умолчание = боевому порогу ансамбля после WBF, п. 39; legacy-формат `yolo:` — по-прежнему 0.8) |
 | `models.{id}.class_mapping` | dict | `{}` | YOLO class_id → CVAT category_id (1-based) |
 | `models.{id}.description` | str | `""` | Описание для UI tooltip |
 | `models.{id}.per_class_confidence` | dict | `{}` | Пороги confidence per-class (имя класса → float) |
@@ -287,11 +287,11 @@ segmentation:
 | `overlap` | int | `128` | Перекрытие тайлов (px) |
 | `batch_size` | int | `4` | Batch size инференса |
 | `threshold` | float | `0.5` | Порог бинаризации предсказания |
-| `use_tta` | bool | `true` | Test-Time Augmentation (flip-аугментации) |
-| `binarize` | bool | `true` | Бинаризовать выходную маску |
+| `use_tta` | bool | `false` | Test-Time Augmentation (flip-аугментации). Выкл: x4 времени на CPU (п. 7) |
+| `binarize` | bool | `false` | Бинаризовать вход (A_600 обучена на сыром RGB — выкл, п. 7) |
 | `binarize_method` | str | `"adaptive"` | Метод бинаризации: `"adaptive"` / `"global"` |
 | `postprocess` | bool | `true` | Включить постобработку |
-| `ignore_categories` | list | `["annotation"]` | Категории, исключаемые из node mask |
+| `ignore_categories` | list | `["annotation", "background"]` | Категории, исключаемые из node mask |
 
 **postprocess_config** — вложенная структура постобработки сегментации:
 
@@ -319,12 +319,12 @@ segmentation:
 | `mask_width` | int | `8` | Ширина маски для extend (px) |
 | `extend_radius` | int | `5` | Радиус поиска при extension скелета к узлам (px) |
 | `direction_trace_length` | int | `5` | Длина трассировки для определения направления (px) |
-| `max_line_length` | int | `600` | Макс. длина ребра графа (px). Dataclass fallback = 1000, но YAML проекта задаёт 600. **Приоритет:** значение из YAML всегда переопределяет dataclass default |
+| `max_line_length` | int | `600` | Макс. длина ребра графа (px). Умолчание загрузчика = боевому YAML (п. 39) |
 | `endpoint_search_radius` | int | `5` | Радиус поиска endpoint'ов (px) |
 | `endpoint_line_white_tolerance` | int | `2` | Допуск белых пикселей при поиске endpoint (px) |
 | `skeleton_search_radius` | int | `5` | Радиус поиска пикселей скелета (px) |
 | `skeleton_line_white_tolerance` | int | `2` | Допуск белых пикселей на скелете (px) |
-| `bfs_max_depth` | int | `1000` | Макс. глубина BFS при трассировке (в dataclass default=2000) |
+| `bfs_max_depth` | int | `1000` | Макс. глубина BFS при трассировке |
 | `bfs_iterations` | int | `1` | Количество итераций BFS |
 | `bfs_mask_tolerance` | int | `5` | Допуск маски при BFS (px) |
 | `remove_orphans` | bool | `false` | Удалять orphan-ветки |
@@ -338,7 +338,7 @@ segmentation:
 | `mask_adaptive` | bool | `true` | Адаптивная толщина из реальной ширины труб |
 | `mask_min_thickness` | int | `2` | Минимальный диаметр (px) |
 | `mask_max_thickness` | int | `40` | Максимальный диаметр (px) |
-| `mask_thickness` | int | `4` | Fallback толщина для фиксированного режима (в dataclass default=12) |
+| `mask_thickness` | int | `4` | Fallback толщина для фиксированного режима |
 | `mask_prune_spurs` | int | `5` | Длина шпор для удаления (0 = отключить) |
 | `mask_smooth_size` | int | `5` | Ядро closing-сглаживания (0 = отключить) |
 
@@ -352,8 +352,8 @@ CenterNet-модель для классификации junction (T/X/L-сое�
 | `tile_size` | int | `512` | Размер тайла (px) |
 | `overlap` | int | `128` | Перекрытие тайлов (px) |
 | `batch_size` | int | `8` | Batch size |
-| `junction_threshold` | float | `0.40` | Порог heatmap для junction (в dataclass default=0.55) |
-| `bridge_threshold` | float | `0.45` | Порог heatmap для bridge (в dataclass default=0.60) |
+| `junction_threshold` | float | `0.40` | Порог heatmap для junction |
+| `bridge_threshold` | float | `0.45` | Порог heatmap для bridge |
 | `nms_kernel` | int | `3` | Ядро NMS (px) |
 | `square_size` | int | `15` | Размер квадрата junction-области (px) |
 
@@ -379,7 +379,7 @@ contour_extraction:
 
 | Параметр | Тип | Default | Описание |
 |----------|-----|---------|----------|
-| `enabled` | bool | `false` | Включить контурную экстракцию |
+| `enabled` | bool | — | Включить контурную экстракцию. Обязателен, если секция задана (иначе ошибка загрузки, п. 39); нет секции — этап выключен |
 | `checkpoint` | str | `""` | Путь к fine-tuned SAM2 чекпоинту |
 | `confidence_threshold` | float | `0.85` | Минимальный confidence для принятия контура |
 | `snap_dp_eps` | float | `0.15` | Douglas-Peucker epsilon как доля периметра bbox |

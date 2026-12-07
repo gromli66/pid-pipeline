@@ -44,7 +44,8 @@ class DetectionModelConfig:
     type: str = "yolo"                  # Тип модели: "yolo" | "ensemble"
     weights: str = ""                   # Путь к весам (для type=yolo)
     num_classes: int = 39
-    confidence: float = 0.8             # Глобальный порог confidence
+    # П. 39: умолчание = боевому значению ансамбля (порог после WBF, thermohydraulics.yaml).
+    confidence: float = 0.5             # Глобальный порог confidence
     class_mapping: Dict[int, int] = field(default_factory=dict)
     description: str = ""               # Описание для UI tooltip
     # TODO: Настроить per-class пороги по результатам валидации.
@@ -145,8 +146,9 @@ class SegmentationConfig:
     pipe_categories: List[str] = field(
         default_factory=lambda: ["truba"]
     )
+    # П. 39: умолчание = боевому YAML (background тоже вне node_mask скелета).
     ignore_categories: List[str] = field(
-        default_factory=lambda: ["annotation"]
+        default_factory=lambda: ["annotation", "background"]
     )
 
 
@@ -163,19 +165,19 @@ class SkeletonConfig:
     mask_width: int = 8
     extend_radius: int = 5
     direction_trace_length: int = 5
-    max_line_length: int = 1000
+    max_line_length: int = 600              # п. 39: = боевому YAML
     endpoint_search_radius: int = 5
     endpoint_line_white_tolerance: int = 2
     skeleton_search_radius: int = 5
     skeleton_line_white_tolerance: int = 2
-    bfs_max_depth: int = 2000
+    bfs_max_depth: int = 1000               # п. 39: = боевому YAML
     bfs_iterations: int = 1
     bfs_mask_tolerance: int = 5
     remove_orphans: bool = False
     orphan_trim_length: int = 5
     orphan_touch_distance: int = 3
     # Параметры mask_generation (skeleton → mask)
-    mask_thickness: int = 12
+    mask_thickness: int = 4                 # п. 39: = боевому YAML
     mask_adaptive: bool = True
     mask_min_thickness: int = 2
     mask_max_thickness: int = 40
@@ -214,8 +216,9 @@ class JunctionSegConfig:
     tile_size: int = 512
     overlap: int = 128
     batch_size: int = 8
-    junction_threshold: float = 0.55
-    bridge_threshold: float = 0.60
+    # П. 39: умолчания = боевому YAML (пороги под текущую модель перекрёстков).
+    junction_threshold: float = 0.40
+    bridge_threshold: float = 0.45
     nms_kernel: int = 3
     square_size: int = 15
     # П. 11 (J-S1): жадный NMS по радиусу (px) внутри головы; 0 = выкл (выход прежний).
@@ -276,6 +279,24 @@ class OcrConfig:
     # П. 20 плана работ: лечение OCR кодом в pipeline_clean (двойники до junk_reason,
     # max_tokens Surya, второй проход по повёрнутому листу). Выкл = прежний выход.
     code_fixes: bool = False
+
+
+def _required_enabled(section: str, data: dict) -> bool:
+    """`enabled` этапа, который в бою включён (п. 39 плана работ).
+
+    Нет секции вовсе — этап выключен (проект без модели этапа). Секция есть,
+    а ключа `enabled` в ней нет — ошибка загрузки: тихое умолчание здесь либо
+    выключало бы боевой этап (контуры, направление), либо включало бы
+    этап без весов.
+    """
+    if not data:
+        return False
+    if "enabled" not in data:
+        raise ValueError(
+            f"{section}.enabled: ключ обязателен, если секция {section} задана "
+            f"(true/false без кавычек)"
+        )
+    return _strict_bool(section, "enabled", data["enabled"], False)
 
 
 def _strict_bool(section: str, key: str, value, default: bool) -> bool:
@@ -372,7 +393,7 @@ class ProjectLoader:
                     type=mdata.get("type", "yolo"),
                     weights=mdata.get("weights", ""),
                     num_classes=mdata.get("num_classes", 39),
-                    confidence=mdata.get("confidence", 0.8),
+                    confidence=mdata.get("confidence", 0.5),
                     class_mapping={
                         int(k): int(v)
                         for k, v in mdata.get("class_mapping", {}).items()
@@ -472,7 +493,7 @@ class ProjectLoader:
             postprocess_config=seg_data.get("postprocess_config", {}),
             pipe_categories=seg_data.get("pipe_categories", ["truba"]),
             ignore_categories=seg_data.get(
-                "ignore_categories", ["annotation"]
+                "ignore_categories", ["annotation", "background"]
             ),
         )
 
@@ -484,7 +505,7 @@ class ProjectLoader:
             mask_width=skel_data.get("mask_width", 8),
             extend_radius=skel_data.get("extend_radius", 5),
             direction_trace_length=skel_data.get("direction_trace_length", 5),
-            max_line_length=skel_data.get("max_line_length", 1000),
+            max_line_length=skel_data.get("max_line_length", 600),
             endpoint_search_radius=skel_data.get("endpoint_search_radius", 5),
             endpoint_line_white_tolerance=skel_data.get(
                 "endpoint_line_white_tolerance", 2
@@ -493,13 +514,13 @@ class ProjectLoader:
             skeleton_line_white_tolerance=skel_data.get(
                 "skeleton_line_white_tolerance", 2
             ),
-            bfs_max_depth=skel_data.get("bfs_max_depth", 2000),
+            bfs_max_depth=skel_data.get("bfs_max_depth", 1000),
             bfs_iterations=skel_data.get("bfs_iterations", 1),
             bfs_mask_tolerance=skel_data.get("bfs_mask_tolerance", 5),
             remove_orphans=skel_data.get("remove_orphans", False),
             orphan_trim_length=skel_data.get("orphan_trim_length", 5),
             orphan_touch_distance=skel_data.get("orphan_touch_distance", 3),
-            mask_thickness=skel_data.get("mask_thickness", 12),
+            mask_thickness=skel_data.get("mask_thickness", 4),
             mask_adaptive=skel_data.get("mask_adaptive", True),
             mask_min_thickness=skel_data.get("mask_min_thickness", 2),
             mask_max_thickness=skel_data.get("mask_max_thickness", 40),
@@ -512,8 +533,8 @@ class ProjectLoader:
             tile_size=jseg_data.get("tile_size", 512),
             overlap=jseg_data.get("overlap", 128),
             batch_size=jseg_data.get("batch_size", 8),
-            junction_threshold=jseg_data.get("junction_threshold", 0.55),
-            bridge_threshold=jseg_data.get("bridge_threshold", 0.60),
+            junction_threshold=jseg_data.get("junction_threshold", 0.40),
+            bridge_threshold=jseg_data.get("bridge_threshold", 0.45),
             nms_kernel=jseg_data.get("nms_kernel", 3),
             square_size=jseg_data.get("square_size", 15),
             nms_radius=jseg_data.get("nms_radius", 0),
@@ -545,7 +566,7 @@ class ProjectLoader:
 
         ce_data = data.get("contour_extraction", {})
         contour_extraction = ContourExtractionConfig(
-            enabled=ce_data.get("enabled", False),
+            enabled=_required_enabled("contour_extraction", ce_data),
             checkpoint=ce_data.get("checkpoint", ""),
             base_weights=ce_data.get("base_weights", ""),
             confidence_threshold=ce_data.get("confidence_threshold", 0.85),
@@ -557,7 +578,7 @@ class ProjectLoader:
 
         dc_data = data.get("direction_classification", {})
         direction_classification = DirectionClassificationConfig(
-            enabled=dc_data.get("enabled", False),
+            enabled=_required_enabled("direction_classification", dc_data),
             weights=dc_data.get("weights", ""),
             device=dc_data.get("device", "cuda"),
             img_size=dc_data.get("img_size", 128),
