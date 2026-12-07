@@ -58,13 +58,7 @@ ui/services/ui_settings.py ← настройки UI (QSettings, хранятс�
 | `app/config.py` | Env-переменные инфраструктуры |
 | `ui/services/ui_settings.py` | Настройки UI-приложения |
 
-**Проект "ТЭЦ Котельная" (tec_boiler):**
-
-| Файл | Назначение |
-|------|-----------|
-| `configs/projects/tec_boiler/domain_profile.yaml` | Domain profile для ТЭЦ-котельных схем |
-
-Проект `tec_boiler` использует ту же структуру конфигурации, что и `thermohydraulics`. `ProjectLoader` автоматически обнаруживает все проекты в `PROJECTS_CONFIG_DIR`.
+Проектом считается только каталог с одноимённым YAML (`{code}/{code}.yaml`) или плоский `{code}.yaml`: `ProjectLoader.load_all()`/`list_codes()` видят лишь их. Сейчас проект один — `thermohydraulics`; бывший каталог `tec_boiler/` (только domain profile, без project YAML) снят в п. 39 — его OCR-часть один в один лежит в начале `domain_profile_cyrillic.yaml`.
 
 ---
 
