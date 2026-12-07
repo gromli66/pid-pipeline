@@ -33,6 +33,22 @@ _CACHED_ARTIFACT_TYPES = frozenset({"original_image"})
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 
 
+def _unlink_cache_copy(path, key: tuple) -> None:
+    """Убрать копию из сессионного кэша; занятую — оставить до `close()`.
+
+    На Windows файл, который соседний поток сейчас копирует, не удаляется
+    (`PermissionError`). Это не отказ загрузки: копия ляжет в каталог кэша,
+    который `close()` сносит целиком.
+    """
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.info("download %s/%s: копию кэша %s не удалил (%s) — уберёт close()",
+                    key[0], key[1], path, exc)
+
+
 def _etag_is_digest_of(etag: Optional[str], content: bytes) -> bool:
     """Сильный ETag сервера — `"<sha256 hex>"` содержимого (diagrams.py::_file_etag).
 
@@ -569,10 +585,7 @@ class APIClient:
         with self._artifact_cache_lock:
             entry = self._artifact_cache.pop(key, None)
         if entry is not None:
-            try:
-                os.unlink(entry[1])
-            except FileNotFoundError:
-                pass
+            _unlink_cache_copy(entry[1], key)
 
     def _remember_cached(self, key: tuple, etag: Optional[str], content: bytes) -> None:
         """Положить ответ в сессионный кэш. Без ETag — забыть прежнюю запись.
@@ -599,9 +612,20 @@ class APIClient:
             tag = hashlib.sha1(etag.encode("utf-8", "replace")).hexdigest()[:16]
             name = _SAFE_NAME.sub("_", f"{key[0]}_{key[1]}_{tag}.bin")
             path = cache_dir / name
-            tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
-            tmp.write_bytes(content)
-            os.replace(tmp, path)
+            # Имя — от тега, тег проверен как sha256 тела: копия с этим именем
+            # уже несёт ровно эти байты. Не перезаписываем её — на Windows
+            # os.replace поверх файла, который соседний поток сейчас копирует,
+            # падает «Отказано в доступе» (вкладки качают лист одновременно).
+            if not path.exists():
+                tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
+                tmp.write_bytes(content)
+                try:
+                    os.replace(tmp, path)
+                except OSError:
+                    _unlink_cache_copy(tmp, key)
+                    if not path.exists():
+                        raise
+                    # Соседний поток положил ту же копию первым — она годится.
         except OSError as exc:
             # Кэш — ускорение, не зависимость: без него следующий раз просто
             # скачаем лист целиком, как до п. 50.
@@ -612,10 +636,7 @@ class APIClient:
             old = self._artifact_cache.get(key)
             self._artifact_cache[key] = (etag, path)
         if old is not None and old[1] != path:
-            try:
-                os.unlink(old[1])
-            except FileNotFoundError:
-                pass
+            _unlink_cache_copy(old[1], key)
 
     # === Frame removal (Phase 0) ===
 
