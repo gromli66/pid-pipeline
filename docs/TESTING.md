@@ -208,7 +208,7 @@ python -X utf8 tools/smooth_bench.py --population edited@model --runs 5 --write-
 
 ### test_refactoring_v2.py (382 строки)
 
-Верификация рефакторинга OCR + Binding. Проверяет: парсинг `domain_profile.yaml`, `ConfigDrivenProfile`, classify/is_noise/is_target/category_role, split_inline, `DomainBindingConfig`, `UnifiedMatcher` (KKS + диаметры), `BindingValidator` (unit↔class).
+Верификация рефакторинга OCR + Binding. Проверяет: парсинг `domain_profile_kks.yaml` (до п. 39 — его байтовой копии `domain_profile.yaml`), явный `ocr.domain_profile_path` без автопоиска, `ConfigDrivenProfile`, classify/is_noise/is_target/category_role, split_inline, `DomainBindingConfig`, `UnifiedMatcher` (KKS + диаметры), `BindingValidator` (unit↔class).
 
 ### test_b5_fixes.py (171 строка)
 

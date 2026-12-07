@@ -943,8 +943,8 @@ class OcrBindingEditor(QGraphicsView):
                     self._diameter_rules = LineRules.from_project_yaml(y)
                     break
                 except Exception as exc:   # секции нет или таблица не полна
-                    # Молча: в каталоге лежат и чужие профили (`domain_profile`,
-                    # `ocr_profile`), у них секции `diameter_lines` нет и быть
+                    # Молча: в каталоге лежат и чужие профили (`domain_profile_kks`,
+                    # `domain_profile_cyrillic`), у них секции `diameter_lines` нет и быть
                     # не должно. Жалоба одна — если не подошёл НИ ОДИН.
                     last_error = exc
         if self._diameter_rules is None:

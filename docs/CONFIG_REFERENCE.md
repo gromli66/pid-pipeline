@@ -594,7 +594,7 @@ fragment_head match_only    → FRAG
 
 ### 4.4 Переключение профиля
 
-Переключение между KKS и кириллическим профилем — одна строка в `thermohydraulics.yaml`:
+Переключение между KKS и кириллическим профилем — одна строка в `thermohydraulics.yaml`. Действует только на legacy-путь привязки в клиенте (вкладка привязки текста): боевой OCR (`worker_ocr`) профиля не читает, распознавание от строки не меняется.
 
 ```yaml
 ocr:
@@ -604,11 +604,7 @@ ocr:
 # domain_profile_path: "configs/projects/thermohydraulics/domain_profile_cyrillic.yaml"
 ```
 
-После изменения — рестарт OCR-воркера:
-
-```bash
-docker-compose restart worker_ocr
-```
+Рестарт воркеров не нужен; клиент перечитывает project YAML при открытии вкладки (в собранном клиенте — `configs/` рядом с exe).
 
 ---
 

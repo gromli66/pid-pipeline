@@ -53,6 +53,8 @@ original_image + pipe_mask + node_mask + junction/bridge points
 
 ## 2. 3-проходный Surya Pipeline
 
+> ⚠ Legacy (сверено в п. 39 плана работ, 2026-12): боевой OCR — `modules/ocr/pipeline_clean.py` (YOLO-text + Surya), его зовёт `worker/tasks/ocr.py`. Описанный ниже `run_ocr_pipeline()` боевой путь не вызывает; его ключи тайлинга из project YAML сняты.
+
 Точка входа — `run_ocr_pipeline()` в `modules/ocr/pipeline.py`. Принимает изображение, маски, точки junction/bridge и domain profile. Возвращает dict с target- и secondary-блоками.
 
 ### 2.1 Подготовка изображения
@@ -234,7 +236,7 @@ Domain profile инкапсулирует всю доменную логику O
 
 Для нового домена достаточно одного YAML-файла:
 
-1. Создать `configs/projects/<project>/domain_profile.yaml` по структуре (см. §12).
+1. Создать `configs/projects/<project>/domain_profile_<имя>.yaml` по структуре (см. §12).
 2. Определить секции: meta, patterns, units, classify (rules + roles), noise (rules + thresholds), grouping (passes), postprocess.
 3. В project YAML указать `ocr.domain_profile_path`.
 4. Pipeline автоматически создаст `ConfigDrivenProfile`.
@@ -265,7 +267,7 @@ Domain profile инкапсулирует всю доменную логику O
 - **File-path (CLI):** `"path/to/profile.py:ClassName"` или `"path/to/profile.py:ClassName:config.yaml"`
 - **Module-path (server):** `"modules.ocr.profiles.kks_rosatom:KKSProfile"`
 
-В Celery task загрузка идёт по приоритету: `domain_profile_path` (v2.0, ConfigDrivenProfile) → `profile_path` (v1.x, file import) → `profile_module` (legacy, module import).
+Боевой `task_run_ocr` (`worker/tasks/ocr.py` → `modules/ocr/pipeline_clean.py`) профилей не загружает вовсе: из project YAML он читает только `ocr.enabled` и `ocr.code_fixes`. `load_profile` — для CLI и legacy-пути (п. 39 плана работ).
 
 ---
 
@@ -622,15 +624,11 @@ OCR-коррекции:
 
 | Параметр | Тип | Default | Описание |
 |----------|-----|---------|----------|
-| `domain_profile_path` | string | — | Путь к domain_profile.yaml (v2.0, приоритетный) |
-| `profile_path` | string | — | Путь к Python-профилю (v1.x) |
-| `profile_module` | string | — | Module path для import (legacy) |
-| `profile_class` | string | — | Имя класса в Python-профиле |
-| `no_protection` | bool | true | Не строить text protection mask |
-| `tile2_size` | int | 1536 | Размер тайла итерации 2 |
-| `tile2_overlap` | int | 256 | Overlap тайлов итерации 2 |
-| `tile3_size` | int | 2560 | Размер тайла итерации 3 |
-| `tile3_overlap` | int | 384 | Overlap тайлов итерации 3 |
+| `enabled` | bool | true | `false` — этап OCR пропускается |
+| `code_fixes` | bool | false | П. 20: лечение OCR кодом в `pipeline_clean` |
+| `domain_profile_path` | string | — | Доменный профиль привязки (`domain_profile_kks.yaml` / `_cyrillic.yaml`); читает только legacy-путь клиента, на распознавание не влияет |
+
+Ключи `profile_path`, `profile_module`, `profile_class`, `no_protection`, `tile2_*`, `tile3_*` боевым OCR не читались и сняты из YAML в п. 39; тайлинг итераций 2–3 — аргументы `run_ocr_pipeline` старого 3-проходного `modules/ocr/pipeline.py` (боевой путь его не вызывает). Справочник — `CONFIG_REFERENCE.md` §3.8.
 
 > **Примечание:** Параметры итерации 1 (`tile1_size=2048`, `tile1_overlap=256`) зафиксированы в `CONFIG` внутри `clean_and_ocr.py` и не конфигурируются через project YAML.
 
@@ -713,11 +711,7 @@ ocr_corrections:
 
 ### 12.3 Загрузка профиля в task
 
-Приоритет в `task_run_ocr`:
-
-1. `domain_profile_path` → `ConfigDrivenProfile(yaml_path=...)` — рекомендуемый путь.
-2. `profile_path` → `importlib.util.spec_from_file_location(...)` → `ProfileClass()`.
-3. `profile_module` → `importlib.import_module(...)` → `ProfileClass()`.
+Боевой `task_run_ocr` профиль не загружает (см. §12.1). Явный `domain_profile_path` → `ConfigDrivenProfile(yaml_path=...)` / `DomainBindingConfig.from_yaml(...)` — путь CLI и legacy-привязки клиента. Автопоиска `domain_profile.yaml` рядом с project YAML нет.
 
 ### 12.4 Celery task параметры
 
