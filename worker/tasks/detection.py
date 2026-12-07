@@ -49,7 +49,7 @@ def detections_to_yolo_txt(detections: list) -> str:
 
 
 def _persist_raw(raw, final, detection_dir, yolo_path, *, model_cfg, model_id,
-                 base_confidence, weights_of):
+                 base_confidence):
     """Записать ``yolo_raw.json`` (п. 1) и вернуть метрики плотного листа (п. 3).
 
     Сырья нет (флаги выкл) — снять ``yolo_raw.json`` прошлого прогона, если он
@@ -74,10 +74,6 @@ def _persist_raw(raw, final, detection_dir, yolo_path, *, model_cfg, model_id,
         raw["merged"], raw["confidence"], base_confidence,
         threshold=model_cfg.dense_sheet_threshold,
     )
-    weights_by_label = {
-        f"tile{m.tile_size}": str(weights_of(m.weights))
-        for m in model_cfg.ensemble_models
-    }
     try:
         payload = raw_mod.build_payload(
             raw, final,
@@ -85,7 +81,6 @@ def _persist_raw(raw, final, detection_dir, yolo_path, *, model_cfg, model_id,
             merge_strategy=model_cfg.merge_strategy,
             iou_threshold=model_cfg.iou_threshold,
             skip_box_thr=model_cfg.skip_box_thr,
-            weights_by_label=weights_by_label,
             yolo_predicted_bytes=yolo_path.read_bytes(),
             dense=dense,
         )
@@ -404,7 +399,7 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
             raw_metrics = _persist_raw(
                 raw, detections, detection_dir, yolo_path,
                 model_cfg=model_cfg, model_id=effective_model_id,
-                base_confidence=base_confidence, weights_of=_abs_weights,
+                base_confidence=base_confidence,
             )
             if raw_metrics is not None:
                 stage_metrics.update(raw_metrics)
