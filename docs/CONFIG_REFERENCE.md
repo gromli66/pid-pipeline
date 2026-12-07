@@ -291,7 +291,6 @@ segmentation:
 | `binarize` | bool | `true` | Бинаризовать выходную маску |
 | `binarize_method` | str | `"adaptive"` | Метод бинаризации: `"adaptive"` / `"global"` |
 | `postprocess` | bool | `true` | Включить постобработку |
-| `pipe_categories` | list | `["truba"]` | Категории, формирующие pipe mask |
 | `ignore_categories` | list | `["annotation"]` | Категории, исключаемые из node mask |
 
 **postprocess_config** — вложенная структура постобработки сегментации:

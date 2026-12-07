@@ -394,8 +394,8 @@ segmentation:
       enabled: true
       max_hole_size: 500
 
-  # ─── Категории для node_mask (без изменений) ───
-  pipe_categories: ["truba"]
+  # ─── Категории, исключаемые из node_mask (worker/tasks/skeleton.py) ───
+  # Труба (truba) задана в воркере константой — ключ pipe_categories снят в п. 39.
   ignore_categories: ["annotation", "background"]
 
 # =============================================================================
