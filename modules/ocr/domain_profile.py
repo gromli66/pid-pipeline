@@ -374,8 +374,8 @@ def load_profile(profile_spec: str) -> BaseDomainProfile:
 
     Форматы:
       File-path (CLI):
-        "configs/projects/thermohydraulics/ocr_profile.py:KKSProfile"
-        "configs/projects/thermohydraulics/ocr_profile.py:KKSProfile:ocr_profile.yaml"
+        "modules/ocr/profiles/kks_rosatom.py:KKSProfile"
+        "modules/ocr/profiles/kks_rosatom.py:KKSProfile:modules/ocr/profiles/kks_rosatom.yaml"
 
       Module-path (server, legacy):
         "modules.ocr.profiles.isa_s5:ISAS5Profile"

@@ -403,8 +403,6 @@ contour_extraction:
 ```yaml
 ocr:
   domain_profile_path: "configs/projects/thermohydraulics/domain_profile_kks.yaml"
-  profile_path: "configs/projects/thermohydraulics/ocr_profile.py"   # legacy 1.x
-  profile_class: "KKSProfile"                                        # legacy 1.x
   no_protection: true
   tile2_size: 1536
   tile2_overlap: 256

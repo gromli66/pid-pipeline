@@ -496,10 +496,6 @@ ocr:
   # Кириллический (ТЭЦ):
 #  domain_profile_path: "configs/projects/thermohydraulics/domain_profile_cyrillic.yaml"
 
-  # 1.x legacy (используется если domain_profile_path не задан):
-  profile_path: "configs/projects/thermohydraulics/ocr_profile.py"
-  profile_class: "KKSProfile"
-
   # Параметры pipeline:
   no_protection: true
   tile2_size: 1536
