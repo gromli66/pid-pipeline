@@ -1484,46 +1484,59 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
 
 
     def _try_load_domain_binding_config(self):
-        """Попробовать загрузить DomainBindingConfig из domain_profile.yaml.
+        """Попробовать загрузить DomainBindingConfig из ocr.domain_profile_path.
 
-        Возвращает DomainBindingConfig или None (если нет domain_profile).
+        Возвращает DomainBindingConfig или None (если профиль не задан/не найден).
         Это нужно чтобы UI работал и с KKS (Latin), и с кириллическим профилем.
+
+        П. 39: только явный путь из project YAML. Автопоиска domain_profile.yaml
+        рядом с project YAML нет (файл был байтовой копией domain_profile_kks.yaml
+        и снят). Относительный путь пишется от корня, где лежит `configs/`:
+        в собранном клиенте это каталог exe (configs кладётся рядом с ним), а
+        рабочий каталог — `_internal`/_MEIPASS (client_main.py), поэтому
+        разрешение от cwd там промахивалось и спасал только автопоиск.
         """
         try:
             from modules.binding.config import DomainBindingConfig
-            from pathlib import Path as _Path
 
-            # 1. Через project config → ocr.domain_profile_path
-            if self._project_config_path:
-                import yaml
-                with open(self._project_config_path, encoding="utf-8") as f:
-                    proj = yaml.safe_load(f)
-                dp_path = (proj.get("ocr", {}) or {}).get("domain_profile_path")
-                if dp_path:
-                    p = _Path(dp_path)
-                    if not p.is_absolute():
-                        p = _Path(self._project_config_path).parent / dp_path
-                    if not p.exists():
-                        # Попробовать от корня проекта
-                        p = _Path(dp_path)
-                    if p.exists():
-                        cfg = DomainBindingConfig.from_yaml(str(p))
-                        if cfg.code_types:
-                            logger.info("Loaded DomainBindingConfig from %s (%d code_types)",
-                                        p, len(cfg.code_types))
-                            return cfg
-
-            # 2. Auto-detect domain_profile.yaml рядом с project config
-            if self._project_config_path:
-                dp = _Path(self._project_config_path).parent / "domain_profile.yaml"
-                if dp.exists():
-                    cfg = DomainBindingConfig.from_yaml(str(dp))
-                    if cfg.code_types:
-                        logger.info("Auto-detected DomainBindingConfig from %s", dp)
-                        return cfg
+            if not self._project_config_path:
+                return None
+            import yaml
+            with open(self._project_config_path, encoding="utf-8") as f:
+                proj = yaml.safe_load(f) or {}
+            dp_path = (proj.get("ocr", {}) or {}).get("domain_profile_path")
+            if not dp_path:
+                return None
+            p = self._resolve_profile_path(dp_path)
+            if p is None:
+                logger.warning("ocr.domain_profile_path не найден: %s", dp_path)
+                return None
+            cfg = DomainBindingConfig.from_yaml(str(p))
+            if cfg.code_types:
+                logger.info("Loaded DomainBindingConfig from %s (%d code_types)",
+                            p, len(cfg.code_types))
+                return cfg
 
         except Exception as exc:
             logger.debug("DomainBindingConfig not available: %s", exc)
+        return None
+
+    def _resolve_profile_path(self, dp_path):
+        """Путь профиля из project YAML → существующий файл или None.
+
+        Порядок: абсолютный как есть; от корня с `configs/` (предок каталога
+        `configs` в пути project YAML); от каталога project YAML; от cwd.
+        """
+        from pathlib import Path as _Path
+        p = _Path(dp_path)
+        if p.is_absolute():
+            return p if p.exists() else None
+        proj = _Path(self._project_config_path).resolve()
+        candidates = [a.parent / p for a in proj.parents if a.name == "configs"][:1]
+        candidates += [proj.parent / p, p]
+        for c in candidates:
+            if c.exists():
+                return c
         return None
 
     def _domain_binding_to_cls_config(self, bcfg):
