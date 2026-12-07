@@ -245,7 +245,7 @@ class DirectionClassificationConfig:
     """
     enabled: bool = False
     weights: str = ""                       # путь к best.pt (YOLOv8-cls)
-    device: str = "cuda"
+    device: str = "cuda"                    # не читается: воркер берёт resolve_device() (п. 39)
     img_size: int = 128                     # должен совпадать с обучением
     pad_frac: float = 0.20                  # паддинг кропа (как extract_crops.py)
     # Имена классов объектов, для которых проставляем направление.

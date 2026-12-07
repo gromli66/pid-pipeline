@@ -469,7 +469,8 @@ direction_classification:
   # Веса YOLOv8-cls (обучены пакетом pid_direction_classifier, best.pt).
   # Положи файл и пропиши путь (в Docker модели монтируются в /models).
   weights: "/models/direction/best.pt"
-  device: "cuda"
+  # Устройство не настраивается здесь: воркер берёт его из resolve_device()
+  # (env воркера; боевой сервер — CPU). Ключ device снят в п. 39.
   img_size: 128          # должен совпадать с обучением
   pad_frac: 0.20         # паддинг кропа (как в extract_crops.py)
   confidence_threshold: 0.5
