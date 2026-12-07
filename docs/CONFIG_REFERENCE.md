@@ -410,18 +410,10 @@ ocr:
 
 ### 3.9 `text_recognition` (legacy)
 
-Секция `text_recognition` внутри project YAML — legacy-механизм привязки OCR-результатов к графу. В v2.0 эта логика перенесена в domain profile (секции `code_types` и `binding`). Если `domain_profile_path` задан, `text_recognition` игнорируется.
+Секция `text_recognition` внутри project YAML — legacy-механизм привязки OCR-результатов к графу. В v2.0 эта логика перенесена в domain profile (секции `code_types` и `binding`). Читается только подсекция `pipe_diameter` (`TextRecognitionConfig.from_dict`, legacy-путь клиента) и только когда domain profile не загрузился. Подсекция `kks` снята в п. 39 — её не читал никто.
 
 ```yaml
 text_recognition:
-  kks:
-    patterns:
-      - name: "standard_kks"
-        regex: "..."
-    binding:
-      target: "equipment"
-      method: "nearest_bbox"
-      max_distance: 150
   pipe_diameter:
     ocr_corrections:
       - pattern: "^0([yYvVуУ])"

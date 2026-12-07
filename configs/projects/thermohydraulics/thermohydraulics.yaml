@@ -501,21 +501,9 @@ ocr:
 # =============================================================================
 # Распознавание текста (OCR → привязка к графу)
 # =============================================================================
+# Читается только pipe_diameter (modules/text_binding/config.py, legacy-путь
+# клиента). Блок kks снят в п. 39 — читателя у него не было.
 text_recognition:
-
-  # --- KKS (Kraftwerk-Kennzeichensystem) ---
-  kks:
-    patterns:
-      - name: "standard_kks"
-        # Блок(0-2ц) + Система(2-3б) + FN(2-3ц) + [пробел] + Агрегат(2б) + Счётчик(2-4ц)
-        # Примеры: 10LFN10 AA017, 10LAB30AA201, 2LAC03CT002
-        regex: "(?P<block>\\d{0,2})(?P<system>[A-Za-z]{2,3})(?P<fn>\\d{2,3})\\s*(?P<unit>[A-Za-z]{2})(?P<unit_num>\\d{2,4})"
-        flags: "IGNORECASE"
-        description: "Стандартный KKS: блок + система + агрегат"
-    binding:
-      target: "equipment"
-      method: "nearest_bbox"
-      max_distance: 150
 
   # --- Диаметр трубы ---
   pipe_diameter:
