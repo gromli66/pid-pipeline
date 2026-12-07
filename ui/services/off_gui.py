@@ -108,6 +108,10 @@ class OffGuiFetch(QObject):
         self._fn = fn
         self._name = name
         self._thread: threading.Thread | None = None
+        #: От `start()` до доставки ответа в GUI-поток (`_on_done`). Не по
+        #: живости нити: нить уже кончилась, а ответ ещё лежит в очереди Qt —
+        #: в этом окне новый запрос обогнал бы старый ответ (ревью ветки).
+        self._in_flight = False
         self._closed = threading.Event()
         self._emit_lock = threading.Lock()
         closed, lock = self._closed, self._emit_lock
@@ -124,8 +128,8 @@ class OffGuiFetch(QObject):
         self._done.connect(self._on_done, Qt.ConnectionType.QueuedConnection)
 
     def busy(self) -> bool:
-        """Запрос в полёте (нить ещё не вернулась)."""
-        return self._thread is not None and self._thread.is_alive()
+        """Запрос в полёте: начат и его ответ ещё не доставлен."""
+        return self._in_flight
 
     def start(self) -> bool:
         """Запустить запрос. `False` — закрыт или прошлый ещё в полёте."""
@@ -134,6 +138,7 @@ class OffGuiFetch(QObject):
         if self.busy():
             logger.debug("%s: прошлый запрос ещё в полёте, новый не начат", self._name)
             return False
+        self._in_flight = True
         self._thread = threading.Thread(target=self._worker, name=self._name,
                                         daemon=True)
         self._thread.start()
@@ -145,8 +150,9 @@ class OffGuiFetch(QObject):
             return
         with self._emit_lock:
             self._closed.set()
+        alive = self._thread is not None and self._thread.is_alive()
         logger.info("%s остановлен (выход клиента), запрос в полёте: %s",
-                    self._name, "да" if self.busy() else "нет")
+                    self._name, "да" if alive else "нет")
 
     def wait(self, timeout: float | None = None) -> bool:
         """Дождаться конца запроса (для тестов). `True` — нити нет."""
@@ -177,6 +183,7 @@ class OffGuiFetch(QObject):
 
     @Slot(object, object)
     def _on_done(self, result, error) -> None:
+        self._in_flight = False
         if self._closed.is_set():
             return
         self.finished.emit(result, error)

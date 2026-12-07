@@ -75,6 +75,8 @@ class MainWindow(QMainWindow):
 
         # State
         self._projects: list = []
+        #: Последний ответ проверки связи; `None` — ещё не проверяли.
+        self._api_up: Optional[bool] = None
 
         # Запросы вне GUI-потока (механизм п. 42 — `OffGuiFetch`): без API
         # окно не замирает, в полёте не больше одного запроса каждого вида.
@@ -223,14 +225,26 @@ class MainWindow(QMainWindow):
 
     @Slot(object, object)
     def _on_health_checked(self, healthy, error):
-        """GUI-поток: ответ `health_check` → значок «API»."""
+        """GUI-поток: ответ `health_check` → значок «API».
+
+        API вернулся (значок был красным) — список и проекты перезагружаются
+        сами: отказ, пока API лежал, оставил на экране старый список и
+        запасной перечень проектов, а просьбы того времени сброшены.
+        """
         if error is not None:
-            # `health_check` сам ловит отказы сети и отвечает `False`;
+            # `health_check` сам отвечает `False` на отказ сети и сервера;
             # сюда доходит только неожиданное — значок красный, след в логе.
             logger.warning("Проверка связи с API упала: %r", error)
-        self._set_connection(error is None and bool(healthy))
+        ok = error is None and bool(healthy)
+        came_back = ok and self._api_up is False
+        self._set_connection(ok)
+        if came_back:
+            logger.info("API снова доступен — перезагружаю список и проекты")
+            self._load_projects()
+            self.diagram_list.load_diagrams()
 
     def _set_connection(self, ok: bool) -> None:
+        self._api_up = ok
         if ok:
             self.connection_label.setText("🟢 API")
             self.connection_label.setStyleSheet("color: green;")
@@ -238,15 +252,18 @@ class MainWindow(QMainWindow):
             self.connection_label.setText("🔴 API недоступен")
             self.connection_label.setStyleSheet("color: red;")
 
-    @Slot(bool, object)
-    def _on_list_loaded(self, ok: bool, error):
-        """Список загрузился или нет — сверить значок сразу, не ждать таймера.
+    @Slot(bool)
+    def _on_list_loaded(self, ok: bool):
+        """Исход загрузки расходится со значком — сверить его сразу.
 
         Значок по-прежнему решает только `GET /health` (один источник правды),
         здесь лишь внеочередная проверка: отказ списка без неё был бы виден
-        в строке статуса, а значок оставался бы зелёным до 10 с.
+        в строке статуса, а значок оставался бы зелёным до 10 с. Когда исход
+        и значок согласны, проверки нет: список перезагружается на каждый
+        `status_updated`, и лишний `/health` на каждом тике ни к чему.
         """
-        self._check_connection()
+        if ok != bool(self._api_up):
+            self._check_connection()
 
     # === Progress ===
 

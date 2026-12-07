@@ -355,3 +355,48 @@ def test_window_destroyed_during_load_gets_no_answer(qapp, monkeypatch):
     assert not thread.is_alive()
     _spin(qapp, 0.2)
     assert loaded == [], f"ответ дошёл до снесённого окна: {loaded}"
+
+
+def test_list_reloads_by_itself_when_api_comes_back(window, qapp):
+    """Отказ, пока API лежал, — список догружается, когда значок зеленеет.
+
+    Ревью ветки: удаление/клик во время отказа сбрасывались вместе с ним,
+    и на экране оставался список времени отказа, пока оператор не нажмёт
+    «Обновить» сам.
+    """
+    window.api.down = True
+    window._on_refresh()
+    _spin(qapp, HANG_S + 2.0, until=lambda: _messages(window.status_log)
+          and window.connection_label.text() == DOWN)
+    assert window.connection_label.text() == DOWN
+    calls = window.api.list_calls
+
+    window.api.items = [_diagram(3, "после-возврата.png")]
+    window.api.down = False                  # без единого клика оператора
+    _spin(qapp, 2.0, until=lambda: _rows(window) == ["после-возврата.png"])
+    assert window.connection_label.text() == UP
+    assert _rows(window) == ["после-возврата.png"]
+    assert window.api.list_calls > calls
+
+
+def test_answer_waiting_in_the_queue_is_still_in_flight(qapp):
+    """`busy()` — до доставки ответа, а не до конца нити (ревью ветки).
+
+    Нить уже кончилась, ответ лежит в очереди Qt: новый запрос в этом окне
+    обогнал бы старый ответ, а просьба о догрузке сбрасывалась бы им.
+    """
+    from ui.services.off_gui import OffGuiFetch
+
+    fetch = OffGuiFetch(lambda: 42, name="test-fetch")
+    got = []
+    fetch.finished.connect(lambda r, e: got.append((r, e)))
+    try:
+        assert fetch.start()
+        assert fetch.wait(5.0)              # нить кончилась, очередь не крутили
+        assert fetch.busy(), "ответ ещё в очереди, а запрос уже «не в полёте»"
+        assert not fetch.start(), "второй запрос обогнал недоставленный ответ"
+        _spin(qapp, 1.0, until=lambda: got)
+        assert got == [(42, None)]
+        assert not fetch.busy()
+    finally:
+        fetch.deleteLater()

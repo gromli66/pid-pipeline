@@ -370,7 +370,11 @@ class APIClient:
             result = self._request("GET", "/health", retries=0,
                                    timeout=self.HEALTH_TIMEOUT_S)
             return result.get("status") in ("healthy", "degraded")
-        except (APIError, Exception):
+        except (APIError, ValueError) as exc:
+            # Отказ сети/сервера или не-JSON ответ — «недоступен». Остальное
+            # (дефект клиента) уходит вызывающему: фоновая проверка значка
+            # пишет его в лог, а не прячет в красный значок.
+            logger.debug("health_check: API недоступен: %s", exc)
             return False
 
     # === Diagrams ===

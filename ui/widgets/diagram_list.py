@@ -108,8 +108,8 @@ class DiagramListWidget(QWidget):
     status_message = Signal(str, int)
     show_progress = Signal(str)
     hide_progress = Signal()
-    #: Загрузка списка кончилась: успех, исключение отказа (или None).
-    list_loaded = Signal(bool, object)
+    #: Загрузка списка кончилась: успех или отказ.
+    list_loaded = Signal(bool)
 
     COL_FILE = 0
     COL_PROJECT = 1
@@ -271,13 +271,18 @@ class DiagramListWidget(QWidget):
         Пока загрузка в полёте, новая не начинается: просьба запоминается,
         и после УСПЕШНОГО ответа список грузится ещё один раз — ответ,
         снятый до удаления/загрузки/смены статуса, иначе остался бы на экране.
-        После отказа повтор не ставится: оператор повторит сам, а цепочка
-        14-секундных попыток к упавшему API ничего бы не дала.
+        После отказа повтор не ставится: цепочка 14-секундных попыток к
+        упавшему API ничего бы не дала. Список перезагружает окно, когда
+        значок «API» снова зелёный (`MainWindow._on_health_checked`), — так
+        просьба, пришедшая во время отказа (удаление, клик), не теряется.
         """
         if self._list_fetch.start():
             self._reload_pending = False
+            self.status_message.emit("Загрузка списка…", 0)
         else:
             self._reload_pending = True
+            self.status_message.emit(
+                "Список уже загружается — обновлю после ответа", 3000)
 
     def is_loading(self) -> bool:
         """Загрузка списка в полёте."""
@@ -306,7 +311,7 @@ class DiagramListWidget(QWidget):
                 f"Не удалось загрузить список: {message}", 8000,
             )
             ok = False
-        self.list_loaded.emit(ok, error)
+        self.list_loaded.emit(ok)
         if ok and self._reload_pending:
             self._reload_pending = False
             self.load_diagrams()
