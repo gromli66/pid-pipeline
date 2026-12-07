@@ -485,23 +485,18 @@ direction_classification:
     - rashodomernaya_shaiba
 
 # =============================================================================
-# OCR Pipeline (Phase B) — 3-проходный Surya OCR
+# OCR (Phase B) — боевой путь modules/ocr/pipeline_clean.py (YOLO-text + Surya)
 # =============================================================================
+# Боевой OCR (worker_ocr) из этой секции читает только `enabled` и `code_fixes`
+# (п. 20, по умолчанию false); доменных профилей он не открывает.
 ocr:
   enabled: true    # OCR включён → нормальная последовательность: контуры → OCR → привязка → правка (без прыжка в OCR_BOUND)
-  # ══ 2.0: Переключение OCR-профиля — ОДНА СТРОКА ══
-  #  docker-compose restart worker_ocr
+  # Доменный профиль привязки (legacy-путь клиента, вкладка привязки текста;
+  # уходит в фазе 2). На распознавание НЕ влияет.
   # KKS (Росатом):
   domain_profile_path: "configs/projects/thermohydraulics/domain_profile_kks.yaml"
   # Кириллический (ТЭЦ):
 #  domain_profile_path: "configs/projects/thermohydraulics/domain_profile_cyrillic.yaml"
-
-  # Параметры pipeline:
-  no_protection: true
-  tile2_size: 1536
-  tile2_overlap: 256
-  tile3_size: 2560
-  tile3_overlap: 384
 
 # =============================================================================
 # Распознавание текста (OCR → привязка к графу)

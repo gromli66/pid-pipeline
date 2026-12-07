@@ -392,31 +392,21 @@ contour_extraction:
 
 ### 3.8 `ocr`
 
-Параметры OCR pipeline (3-проходный Surya OCR + PaddleOCR). Секция `ocr` в project YAML управляет выбором domain profile и тайлингом.
+Боевой OCR — `modules/ocr/pipeline_clean.py` (YOLO-text + Surya) в `worker_ocr`. Из секции `ocr` сервер читает только `enabled` и `code_fixes`; доменных профилей боевой OCR не открывает.
 
 ```yaml
 ocr:
+  enabled: true
   domain_profile_path: "configs/projects/thermohydraulics/domain_profile_kks.yaml"
-  no_protection: true
-  tile2_size: 1536
-  tile2_overlap: 256
-  tile3_size: 2560
-  tile3_overlap: 384
 ```
 
 | Параметр | Тип | Default | Описание |
 |----------|-----|---------|----------|
-| `domain_profile_path` | str \| None | `None` | Путь к domain profile YAML (v2.0, приоритет над всем) |
-| `profile_path` | str \| None | `None` | Legacy 1.x: путь к Python-файлу профиля |
-| `profile_class` | str | `"KKSProfile"` | Legacy 1.x: имя класса в Python-профиле |
-| `no_protection` | bool | `true` | Отключить protection padding вокруг текста |
-| `tile2_size` | int | `1536` | Размер тайла второго прохода OCR (px) |
-| `tile2_overlap` | int | `256` | Перекрытие тайлов второго прохода (px) |
-| `tile3_size` | int | `2560` | Размер тайла третьего прохода OCR (px) |
-| `tile3_overlap` | int | `384` | Перекрытие тайлов третьего прохода (px) |
+| `enabled` | bool | `true` | `false` — этап OCR пропускается (после контуров сразу привязка/правка) |
 | `code_fixes` | bool | `false` | П. 20: лечение OCR кодом в боевом `modules/ocr/pipeline_clean.py` — двойники Α/A/А приводятся к алфавиту слова до фильтра мусора, Surya с `max_tokens=64`, второй проход YOLO-text по листу, повёрнутому на 90° (вертикальный текст). Авто- и ручной путь. Только `true`/`false` без кавычек, иначе ошибка загрузки проекта. Выкл — выход прежний побайтно. Нужен рестарт `worker_ocr` |
+| `domain_profile_path` | str \| None | `None` | Доменный профиль привязки (`domain_profile_kks.yaml` / `domain_profile_cyrillic.yaml`). Читает только legacy-путь клиента во вкладке привязки текста; на распознавание не влияет. Только явный путь: автопоиска `domain_profile.yaml` рядом с project YAML нет (снят в п. 39) |
 
-**Приоритет загрузки профиля:** `domain_profile_path` (v2.0) → `profile_path` (v1.x .py) → auto-detect `domain_profile.yaml` рядом с project YAML.
+Ключи `profile_path`, `profile_class` (legacy 1.x), `no_protection`, `tile2_*`, `tile3_*` сняты из YAML в п. 39: читателя у них не было (тайлинг и защита текста — параметры старого 3-проходного `modules/ocr/pipeline.py`, который боевой путь не вызывает). Поля `OcrConfig` с прежними умолчаниями в загрузчике пока остались.
 
 ### 3.9 `text_recognition` (legacy)
 
