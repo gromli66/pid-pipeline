@@ -266,7 +266,7 @@ class OcrConfig:
     profile_class: str = "KKSProfile"
     profile_path: Optional[str] = None    # 1.x: путь к .py файлу профиля (приоритет над profile_module)
     profile_yaml: Optional[str] = None
-    # 2.0: путь к единому domain_profile.yaml (приоритет над всем)
+    # 2.0: путь к доменному профилю (domain_profile_kks/_cyrillic.yaml), только явный
     domain_profile_path: Optional[str] = None
     no_protection: bool = True
     tile2_size: int = 1536
@@ -521,12 +521,11 @@ class ProjectLoader:
 
         ocr_data = data.get("ocr", {})
 
-        # Auto-detect domain_profile.yaml рядом с project YAML
+        # Профиль — только явный ocr.domain_profile_path. Автопоиска
+        # domain_profile.yaml рядом с project YAML больше нет (п. 39): файл был
+        # байтовой копией domain_profile_kks.yaml и снят, а подхват по имени
+        # тихо менял бы профиль от лишнего файла в каталоге.
         domain_profile_path = ocr_data.get("domain_profile_path", None)
-        if domain_profile_path is None:
-            candidate = yaml_path.parent / "domain_profile.yaml"
-            if candidate.exists():
-                domain_profile_path = str(candidate)
 
         ocr = OcrConfig(
             enabled=ocr_data.get("enabled", True),
