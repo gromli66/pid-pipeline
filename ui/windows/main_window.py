@@ -19,6 +19,7 @@ from PySide6.QtCore import Qt, Slot, QTimer
 from PySide6.QtGui import QAction
 
 from ui.services.api_client import APIClient, APIError, DiagramStatus
+from ui.services.off_gui import OffGuiFetch
 from ui.services.progress_model import substep_status_line
 from ui.services.status_provider import StatusProvider
 from ui.widgets.diagram_list import DiagramListWidget
@@ -47,8 +48,16 @@ if APP_VERSION == "dev":
         pass  # без git заголовок остаётся прежним
 
 
+#: Проекты, если сервер их не отдал (прежний запасной список).
+_FALLBACK_PROJECTS = [{"code": "thermohydraulics", "name": "Термогидравлика"}]
+
+
 class MainWindow(QMainWindow):
     """Главное окно приложения."""
+
+    #: Период фоновой проверки связи для значка «API». Проверка — один
+    #: `GET /health` без повторов с коротким таймаутом, в фоновой нити.
+    CONNECTION_CHECK_MS = 10_000
 
     def __init__(self):
         super().__init__()
@@ -66,6 +75,16 @@ class MainWindow(QMainWindow):
 
         # State
         self._projects: list = []
+
+        # Запросы вне GUI-потока (механизм п. 42 — `OffGuiFetch`): без API
+        # окно не замирает, в полёте не больше одного запроса каждого вида.
+        api = self.api_client
+        self._health_fetch = OffGuiFetch(
+            lambda: api.health_check(), name="api-health", parent=self)
+        self._health_fetch.finished.connect(self._on_health_checked)
+        self._projects_fetch = OffGuiFetch(
+            lambda: api.list_projects(), name="project-list", parent=self)
+        self._projects_fetch.finished.connect(self._on_projects_loaded)
 
         # UI
         self._setup_ui()
@@ -112,6 +131,7 @@ class MainWindow(QMainWindow):
         self.diagram_list.status_message.connect(self._on_status_message)
         self.diagram_list.show_progress.connect(self._show_progress)
         self.diagram_list.hide_progress.connect(self._hide_progress)
+        self.diagram_list.list_loaded.connect(self._on_list_loaded)
         self.stack.addWidget(self.diagram_list)
 
         # Page 1: Diagram Workspace
@@ -162,9 +182,16 @@ class MainWindow(QMainWindow):
         self.substep_label.setStyleSheet("color: gray;")
         self.statusbar.addPermanentWidget(self.substep_label)
 
-        self.connection_label = QLabel()
+        self.connection_label = QLabel("⚪ API: проверка…")
+        self.connection_label.setStyleSheet("color: gray;")
         self.statusbar.addPermanentWidget(self.connection_label)
 
+        # Значок обязан следить за API всё время сеанса, а не только на
+        # старте: раньше при упавшем API он так и оставался зелёным.
+        self._connection_timer = QTimer(self)
+        self._connection_timer.setInterval(self.CONNECTION_CHECK_MS)
+        self._connection_timer.timeout.connect(self._check_connection)
+        self._connection_timer.start()
         self._check_connection()
 
     # === Navigation ===
@@ -189,17 +216,37 @@ class MainWindow(QMainWindow):
 
     # === Connection ===
 
+    @Slot()
     def _check_connection(self):
-        try:
-            if self.api_client.health_check():
-                self.connection_label.setText("🟢 API")
-                self.connection_label.setStyleSheet("color: green;")
-            else:
-                self.connection_label.setText("🔴 API недоступен")
-                self.connection_label.setStyleSheet("color: red;")
-        except Exception:
+        """Запустить проверку связи в фоне (прошлая в полёте — пропуск)."""
+        self._health_fetch.start()
+
+    @Slot(object, object)
+    def _on_health_checked(self, healthy, error):
+        """GUI-поток: ответ `health_check` → значок «API»."""
+        if error is not None:
+            # `health_check` сам ловит отказы сети и отвечает `False`;
+            # сюда доходит только неожиданное — значок красный, след в логе.
+            logger.warning("Проверка связи с API упала: %r", error)
+        self._set_connection(error is None and bool(healthy))
+
+    def _set_connection(self, ok: bool) -> None:
+        if ok:
+            self.connection_label.setText("🟢 API")
+            self.connection_label.setStyleSheet("color: green;")
+        else:
             self.connection_label.setText("🔴 API недоступен")
             self.connection_label.setStyleSheet("color: red;")
+
+    @Slot(bool, object)
+    def _on_list_loaded(self, ok: bool, error):
+        """Список загрузился или нет — сверить значок сразу, не ждать таймера.
+
+        Значок по-прежнему решает только `GET /health` (один источник правды),
+        здесь лишь внеочередная проверка: отказ списка без неё был бы виден
+        в строке статуса, а значок оставался бы зелёным до 10 с.
+        """
+        self._check_connection()
 
     # === Progress ===
 
@@ -221,12 +268,21 @@ class MainWindow(QMainWindow):
         self.diagram_list.load_diagrams()
 
     def _load_projects(self):
-        try:
-            self._projects = self.api_client.list_projects()
-        except APIError:
-            self._projects = [
-                {"code": "thermohydraulics", "name": "Термогидравлика"},
-            ]
+        """Проекты — в фоне: без API старт окна не замирает на ~14 с."""
+        self._projects_fetch.start()
+
+    @Slot(object, object)
+    def _on_projects_loaded(self, projects, error):
+        if error is None:
+            self._projects = projects
+        else:
+            if isinstance(error, APIError):
+                logger.warning("Проекты не загружены, запасной список: %s",
+                               error.message)
+            else:
+                logger.error("Проекты: отказ вне APIError, запасной список",
+                             exc_info=(type(error), error, error.__traceback__))
+            self._projects = [dict(p) for p in _FALLBACK_PROJECTS]
         self.diagram_list.set_projects(self._projects)
 
     # === Upload ===
@@ -234,9 +290,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def _on_upload_clicked(self):
         if not self._projects:
-            self._projects = [
-                {"code": "thermohydraulics", "name": "Термогидравлика"},
-            ]
+            self._projects = [dict(p) for p in _FALLBACK_PROJECTS]
 
         dialog = UploadDialog(self._projects, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:

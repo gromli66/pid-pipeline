@@ -360,10 +360,15 @@ class APIClient:
 
     # === Health ===
 
+    #: Таймаут `GET /health`: значок «API» проверяется периодически в фоне,
+    #: и чёрная дыра в сети не должна держать проверку общие 60 с.
+    HEALTH_TIMEOUT_S = 5.0
+
     def health_check(self) -> bool:
         """Проверить доступность API."""
         try:
-            result = self._request("GET", "/health", retries=0)
+            result = self._request("GET", "/health", retries=0,
+                                   timeout=self.HEALTH_TIMEOUT_S)
             return result.get("status") in ("healthy", "degraded")
         except (APIError, Exception):
             return False

@@ -335,6 +335,9 @@ def test_list_reload_does_not_starve_other_uids(qapp):
     provider.status_updated.connect(lambda uid, info: dlist.load_diagrams())
     try:
         dlist.load_diagrams()
+        # Список грузится вне GUI-потока (проверка 08.12, `OffGuiFetch`):
+        # подписки появляются, когда ответ применён в GUI-потоке.
+        _spin(qapp, 2.0, until=lambda: all(provider.is_watching(u) for u in uids))
         assert all(provider.is_watching(u) for u in uids)
 
         def all_seen():
