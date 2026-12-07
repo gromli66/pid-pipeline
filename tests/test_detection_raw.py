@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sys
 import uuid
 import zipfile
@@ -531,7 +532,7 @@ def worker(monkeypatch, tmp_path):
 
 def test_worker_off_matches_golden_and_writes_nothing_new(worker):
     out = worker()
-    assert out["yolo"].decode() == GOLDEN_OFF
+    assert out["yolo"].decode() == _GOLDEN_OFF_OS
     assert out["cvat"]["zip"]["obj_train_data/image.txt"] == GOLDEN_CVAT_LABELS
     assert out["cvat"]["format"] == "YOLO 1.1"
     assert not out["raw_path"].exists()
@@ -585,12 +586,12 @@ def test_worker_off_after_on_removes_stale_raw(worker):
     assert on["raw_path"].exists()
     off = worker()
     assert not off["raw_path"].exists()
-    assert off["yolo"].decode() == GOLDEN_OFF
+    assert off["yolo"].decode() == _GOLDEN_OFF_OS
 
 
 def test_worker_filter_after_merge_changes_output_only_when_on(worker):
     off = worker(filter_after_merge=False)
-    assert off["yolo"].decode() == GOLDEN_OFF
+    assert off["yolo"].decode() == _GOLDEN_OFF_OS
     on = worker(filter_after_merge=True)
     assert on["yolo"] != off["yolo"]
     raw = json.loads(on["raw_path"].read_text(encoding="utf-8"))
@@ -646,6 +647,8 @@ GOLDEN_OFF = (
     "40 0.802421 0.129842 0.100000 0.150000\n"
     "3 0.077473 0.204945 0.100000 0.200000"
 )
+# Воркер пишет yolo_predicted.txt в текстовом режиме (write_text, как на 06e1e74): на win32 — CRLF.
+_GOLDEN_OFF_OS = GOLDEN_OFF.replace("\n", os.linesep)
 GOLDEN_CVAT_LABELS = (
     b"3 0.077473 0.204945 0.100000 0.200000\n"
     b"40 0.802421 0.129842 0.100000 0.150000\n"
