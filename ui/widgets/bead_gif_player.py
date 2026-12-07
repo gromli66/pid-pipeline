@@ -37,14 +37,18 @@ class BeadGifPlayer(QLabel):
         # остановить прежнюю
         if self._movie is not None:
             self._movie.stop()
+            old = self._movie
             self._movie = None
+            self.setMovie(None)
+            old.deleteLater()
         self.setMovie(None)
 
         if not norm or not Path(norm).exists():
             self.setText(self._placeholder)
             return
 
-        movie = QMovie(norm)
+        # Родитель — сам плеер: анимация уходит вместе с виджетом.
+        movie = QMovie(norm, parent=self)
         if not movie.isValid():
             self.setText(self._placeholder)
             return
@@ -54,9 +58,24 @@ class BeadGifPlayer(QLabel):
         self.setMovie(movie)
         self._rescale()
         movie.start()
+        if not self.isVisible():
+            # Скрытый плеер (вкладка не на экране) кадры не декодирует:
+            # таймер QMovie крутит декодер GIF в GUI-потоке, и десяток
+            # невидимых плееров отнимал у цикла Qt секунды. Пойдёт с showEvent.
+            movie.setPaused(True)
 
     def clear_gif(self):
         self.set_gif(None)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._movie is not None:
+            self._movie.setPaused(False)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._movie is not None:
+            self._movie.setPaused(True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
