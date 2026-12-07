@@ -9,6 +9,7 @@
 """
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -238,6 +239,7 @@ def _run_worker_task(tmp_path, monkeypatch, nms_radius):
     """task_detect_junctions синхронно: БД, загрузчик, веса и модель — заглушки;
     run_inference — заглушка с фиксированными точками, но через НАСТОЯЩИЙ apply_radius_nms."""
     torch = pytest.importorskip("torch")
+    pytest.importorskip("segmentation_models_pytorch")  # пакет воркера (модель junction)
     import sys
     from unittest.mock import MagicMock
 
@@ -298,7 +300,7 @@ def _legacy_points_json(j, b):
     """Формат файла до п. 11 (06e1e74) — словарь в том же порядке ключей, json.dump indent=2."""
     return json.dumps({"junctions": j, "bridges": b, "junction_threshold": 0.55,
                        "bridge_threshold": 0.6, "n_tiles": 9, "time_sec": 1.23},
-                      indent=2).encode()
+                      indent=2).replace("\n", os.linesep).encode()  # воркер пишет в текстовом режиме
 
 
 @pytest.mark.parametrize("radius", [0, None, float("nan"), True, "мусор"])
