@@ -60,6 +60,7 @@ from typing import Optional
 from xml.sax.saxutils import escape
 
 from modules.graph.core import contact
+from modules.graph.core.text_binding import live_bindings
 from modules.graph_to_fxml import (
     BOUND_TEXT_WRAPPING,
     BRIDGE_GAP_STROKE_FACTOR,
@@ -351,7 +352,7 @@ def generate_canvas_fxml(graph_data: dict,
     pane_h, pane_w = int(size[0]), int(size[1])
 
     kks_by_node = build_node_kks_map(graph_data)
-    bindings = graph_data.get('bindings') or []
+    bindings = live_bindings(graph_data)
     # Привязка к ребру (диаметр) как не печаталась текстом, так и не печатается.
     edge_bound_block_ids = {
         b.get('block_id') for b in bindings

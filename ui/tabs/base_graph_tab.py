@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Signal, Slot, Qt, QThread
 
+from modules.graph.core import graph_revision
 from ui.services.api_client import APIClient, APIError
 from ui.services.layout_gate import (
     RETRY_DOOR, latest_layout as _latest_layout, layout_task_pending,
@@ -911,6 +912,11 @@ class BaseGraphTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
     # WYSIWYG: True → граф переводится в холст 1920x1080 (фикс-размеры).
     # False → вкладка работает в ОРИГИНАЛЬНЫХ координатах (Проверка схемы и др.).
     USE_CANVAS = False
+    #: Вкладка правит текстовый слой графа (`text_blocks`/`bindings`). Нет —
+    #: граф пишется с `keep_text_layer`: сервер берёт текст с диска и сверяет
+    #: ревизию структуры, и слияние OCR под открытой вкладкой не запирает её
+    #: сохранение 409-м (проверка починки 07.12). По умолчанию — строго.
+    OWNS_TEXT_LAYER = True
 
     confirmed = Signal()           # Пользователь подтвердил
     status_message = Signal(str)   # Сообщение для статусбара workspace
@@ -971,6 +977,10 @@ class BaseGraphTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         # Артефакты, чьё состояние на сервере НЕИЗВЕСТНО: скачать не удалось
         # не по 404. Запись в них ждёт явного «да» оператора (1.x9).
         self._init_blind_overwrite()
+        # Ревизия `graph_validated`, от которой строится правка (починка
+        # ревью п. 23): уходит в `If-Match`. None — граф с сервера не прочитан
+        # (запись вслепую подтверждает оператор) или вкладка пишет холст.
+        self._graph_revision: Optional[int] = None
 
         self._setup_ui()
         self._download_artifacts()
@@ -1194,6 +1204,18 @@ class BaseGraphTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 graph_path=str(graph_for_editor),
                 coco_path=str(artifacts.get("coco_validated", "")),
             )
+            # Ревизия — из того же графа, что лёг в редактор (модель держит
+            # его ключи как есть). Холст пишется в свой артефакт и ревизию
+            # `graph_validated` не несёт; граф, скачанный не по 404, неизвестен.
+            model_graph = getattr(getattr(editor, "model", None),
+                                  "graph_data", None)
+            revision_of = (graph_revision.revision_of if self.OWNS_TEXT_LAYER
+                           else graph_revision.struct_revision_of)
+            self._graph_revision = (
+                revision_of(model_graph)
+                if (not canvas_mode and isinstance(model_graph, dict)
+                    and not artifacts.get("saved_graph_download_failed"))
+                else None)
             # Вставить редактор перед status_label (последний виджет)
             self._editor_layout.insertWidget(
                 self._editor_layout.count() - 1, editor
@@ -1745,33 +1767,78 @@ class BaseGraphTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             if artifact == "graph_canvas":
                 self.api_client.upload_canvas_graph(self.uid, graph_path)
             else:
-                self.api_client.upload_validated_graph(self.uid, graph_path)
+                # ⛔ С ревизией (починка ревью п. 23): модель редактора хранит
+                # ВСЕ ключи графа, и вкладка, открытая до слияния OCR, иначе
+                # вернула бы в граф старые `text_blocks` поверх нового прогона.
+                upload_kw = ({} if self.OWNS_TEXT_LAYER
+                             else {"keep_text_layer": True})
+                reply = self.api_client.upload_validated_graph(
+                    self.uid, graph_path, base_revision=self._graph_revision,
+                    **upload_kw)
+                rev = reply.get("revision") if isinstance(reply, dict) else None
+                if rev is not None:
+                    self._graph_revision = int(rev)
 
             self._mark_saved()
             self.status_label.setText("Граф сохранён")
             return True
 
+        except APIError as exc:
+            if exc.status_code != 409:
+                return self._graph_save_failed(exc)
+            return self._graph_conflict(exc)
         except Exception as exc:
-            # Гейт пересборки — не «не удалось», а «больше некуда»: буфер
-            # мёртв, и говорить о нём надо иначе (блок 5).
-            banner = self.rebuild_banner(exc)
-            # По таймеру — строкой, а не модалкой посреди работы (1-38).
-            if self._save_interactive:
-                QMessageBox.warning(
-                    self, "Схема пересобрана" if banner else "Ошибка",
-                    banner or f"Не удалось сохранить граф:\n{exc}"
-                )
-            else:
-                self._refuse_save(
-                    banner or f"⚠️ Автосохранение не удалось: {exc}")
-            if banner:
-                self.status_label.setText(banner)
-            return False
+            return self._graph_save_failed(exc)
         finally:
             QApplication.restoreOverrideCursor()
             # Превью, снятое ради записи по таймеру, — обратно на холст
             # (в `finally`: отказ записи не должен стоить оператору работы).
             self._editor.restore_uncommitted_preview(lifted_preview)
+
+    def _graph_conflict(self, exc: APIError) -> bool:
+        """409: граф на сервере изменился под вкладкой — сказать, не глотать.
+
+        Перечитывания здесь нет: буфер графовой вкладки — часы ручной работы,
+        и сносить его решает оператор (закрыть и открыть вкладку заново).
+        По таймеру — строкой (правило 1-38).
+        """
+        logger.warning("%s: граф изменён на сервере, сохранение отклонено "
+                       "(ревизия вкладки %s): %s", type(self).__name__,
+                       self._graph_revision, exc.message)
+        text = ("Граф на сервере изменился, пока вкладка была открыта "
+                "(например, распознавание текста влило новый прогон). "
+                "Сохранение отклонено, чтобы не затереть эти изменения.")
+        if self._save_interactive:
+            QMessageBox.warning(
+                self, "Граф изменён на сервере",
+                text + "\n\nЗакройте вкладку и откройте её заново — она "
+                "загрузит актуальный граф; правки этой вкладки после "
+                "последнего сохранения придётся повторить.\n\n"
+                f"Ответ сервера: {exc.message}")
+            self.status_label.setText("⚠ Граф изменён на сервере — "
+                                      "откройте вкладку заново")
+        else:
+            self._refuse_save("⚠️ Граф изменён на сервере — автосохранение "
+                              "отклонено; откройте вкладку заново")
+        return False
+
+    def _graph_save_failed(self, exc: Exception) -> bool:
+        """Отказ записи графа (не конфликт ревизии)."""
+        # Гейт пересборки — не «не удалось», а «больше некуда»: буфер
+        # мёртв, и говорить о нём надо иначе (блок 5).
+        banner = self.rebuild_banner(exc)
+        # По таймеру — строкой, а не модалкой посреди работы (1-38).
+        if self._save_interactive:
+            QMessageBox.warning(
+                self, "Схема пересобрана" if banner else "Ошибка",
+                banner or f"Не удалось сохранить граф:\n{exc}"
+            )
+        else:
+            self._refuse_save(
+                banner or f"⚠️ Автосохранение не удалось: {exc}")
+        if banner:
+            self.status_label.setText(banner)
+        return False
 
     @Slot()
     def _on_confirm(self):

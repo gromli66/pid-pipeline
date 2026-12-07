@@ -47,6 +47,7 @@ from xml.sax.saxutils import escape
 # ими же сажает концы труб ядро (сервер и «Ручная правка»), а ядро не должно
 # тянуть экспортёр. Здесь — реэкспорт тех же объектов под прежними именами.
 # ---------------------------------------------------------------------------
+from modules.graph.core.text_binding import live_bindings  # noqa: E402
 from modules.graph.core.contact import (  # noqa: E402  (реэкспорт)
     CLASS_NAME_TO_SKIN,
     DIRECTION_ORIENT_CLASSES,
@@ -771,7 +772,9 @@ def build_node_kks_map(graph_data: dict) -> dict:
     Возвращает {node_id: text} (только непустой текст).
     """
     kks_map = {}
-    for b in (graph_data.get('bindings') or []):
+    # Привязки на блоках, помеченных удалёнными (привязка v3), не печатаются:
+    # они хранятся ради оператора, а не ради выгрузки.
+    for b in live_bindings(graph_data):
         if b.get('kind') == 'edge':
             continue
         nid = b.get('node_id')
@@ -1809,7 +1812,7 @@ def generate_fxml(graph_data: dict, stroke_width: float = LINE_STROKE_WIDTH,
     kks_by_node = build_node_kks_map(graph_data)
     # Блоки с привязкой (к узлу или ребру) как <Text> не печатаем.
     bound_block_ids = {
-        b.get('block_id') for b in (graph_data.get('bindings') or [])
+        b.get('block_id') for b in live_bindings(graph_data)
         if b.get('block_id')
     }
 

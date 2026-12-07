@@ -12,7 +12,7 @@ Endpoints:
 
 import asyncio
 import json
-import os
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Body
@@ -23,9 +23,101 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.build_gate import require_graph_ready
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
+from app.services import graph_store
 from app.services.storage import StorageService
+from modules.graph.core import text_binding
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+async def _rerun_blocked_reason(uid: UUID, db: AsyncSession, *,
+                                accept_differs: bool = False) -> str | None:
+    """Почему повторный OCR на листе запрещён (привязка v3, п. 23), или None.
+
+    Граф — тот же, куда воркер будет сливать текст (`pick_graph_artifact`):
+    правленый оператором вперёд сырого. Запрет — только у листа старого
+    формата (позиционные `block_N`) с правками оператора: новый прогон
+    переставил бы блоки, и привязки уехали бы на чужие подписи.
+    `accept_differs` — оператор подтвердил замену текста (`force`).
+    """
+    inputs = await _rerun_inputs(uid, db)
+    if inputs is None:
+        return None
+    graph, raw_blocks, tab_saved = inputs
+    return text_binding.legacy_rerun_blocked(
+        graph, raw_blocks=raw_blocks, tab_saved=tab_saved,
+        accept_differs=accept_differs)
+
+
+async def _rerun_forceable(uid: UUID, db: AsyncSession) -> bool:
+    """Запрет снимается подтверждением «текст будет заменён» (ревью R2-1)."""
+    inputs = await _rerun_inputs(uid, db)
+    if inputs is None:
+        return False
+    graph, raw_blocks, tab_saved = inputs
+    return text_binding.legacy_rerun_forceable(
+        graph, raw_blocks=raw_blocks, tab_saved=tab_saved)
+
+
+async def _rerun_inputs(uid: UUID, db: AsyncSession):
+    """(граф, сырой OCR, след вкладки) старого листа или None (не старый)."""
+    art = None
+    for kind in (ArtifactType.GRAPH_VALIDATED, ArtifactType.GRAPH_JSON):
+        res = await db.execute(
+            select(Artifact).where(
+                Artifact.diagram_uid == uid,
+                Artifact.artifact_type == kind,
+            )
+        )
+        art = res.scalar_one_or_none()
+        if art is not None:
+            break
+    if art is None:
+        return None
+    path = StorageService().base_path / art.file_path
+    if not path.exists():
+        return None
+    try:
+        graph = json.loads(await asyncio.to_thread(path.read_text, "utf-8"))
+    except (OSError, ValueError) as exc:
+        # Нечитаемый граф воркер всё равно не перепишет (слияние пропустит
+        # его с предупреждением) — запрет тут ничего не защищает.
+        logger.warning("[%s] формат привязки не определён: граф %s не "
+                       "прочитан: %s", uid, path, exc)
+        return None
+    if not isinstance(graph, dict):
+        return None
+    if text_binding.format_of(graph) != "legacy":
+        return None
+    # Старый лист: правка оператора видна и без привязок — по расхождению с
+    # сырым OCR, из которого лист собран (ревью Fable R1). Нет сырого OCR —
+    # в пользу оператора решает след сохранения вкладки (OCR_BINDING).
+    raw_blocks = None
+    res = await db.execute(select(Artifact).where(
+        Artifact.diagram_uid == uid,
+        Artifact.artifact_type == ArtifactType.OCR_RESULT,
+    ))
+    ocr_art = res.scalar_one_or_none()
+    if ocr_art is not None:
+        ocr_path = StorageService().base_path / ocr_art.file_path
+        try:
+            from app.services.ocr_graph_merge import ocr_target_blocks
+            ocr = json.loads(await asyncio.to_thread(ocr_path.read_text,
+                                                     "utf-8"))
+            if isinstance(ocr, dict):
+                raw_blocks = ocr_target_blocks(ocr)
+        except (OSError, ValueError) as exc:
+            logger.warning("[%s] сырой OCR %s не прочитан, сверка правок "
+                           "старого листа — по следу вкладки: %s",
+                           uid, ocr_path, exc)
+    res = await db.execute(select(Artifact).where(
+        Artifact.diagram_uid == uid,
+        Artifact.artifact_type == ArtifactType.OCR_BINDING,
+    ))
+    tab_saved = res.scalar_one_or_none() is not None
+    return graph, raw_blocks, tab_saved
 
 # Статусы, при которых у привязки подписей есть что сохранять: граф уже
 # проверен, `graph_validated.json` существует. Набор — весь «хвост» конвейера
@@ -87,11 +179,15 @@ _BINDING_SAVE_STATUSES = (
 async def start_ocr(
     uid: UUID,
     db: AsyncSession = Depends(get_async_db),
+    force: bool = False,
 ):
     """
     Запустить OCR pipeline (ручной запуск или retry).
 
     Допустимые статусы: VALIDATED_GRAPH, OCR_COMPLETED, ERROR.
+    `?force=true` — оператор подтвердил «текст листа будет заменён свежим
+    OCR»: снимает запрет старого листа, который лишь расходится с прежним
+    OCR (ревью Fable R2-1). Прочие запреты (привязки, правки вкладки) в силе.
     """
     result = await db.execute(select(Diagram).where(Diagram.uid == uid))
     diagram = result.scalar_one_or_none()
@@ -113,6 +209,15 @@ async def start_ocr(
             ),
         )
 
+    # Привязка v3 (п. 23): на листе старого формата с правками оператора
+    # повторный прогон запрещён. ДО сноса OCR_RESULT — отказ ничего не ломает.
+    blocked = await _rerun_blocked_reason(uid, db, accept_differs=force)
+    if blocked:
+        raise HTTPException(status_code=409, detail=blocked)
+    if force:
+        logger.info("[%s] повторный OCR с заменой текста старого листа "
+                    "(подтверждение оператора)", uid)
+
     # Удалить существующий OCR результат (retry case),
     # чтобы worker не пропустил из-за idempotency check
     old_result = await db.execute(
@@ -131,10 +236,12 @@ async def start_ocr(
     try:
         from worker.celery_app import celery_app
 
+        extra = {"kwargs": {"force_replace": True}} if force else {}
         result = celery_app.send_task(
             "worker.tasks.ocr.task_run_ocr",
             args=[str(uid)],
             queue="ocr",
+            **extra,
         )
         task_id = result.id
     except Exception as e:
@@ -184,6 +291,12 @@ async def get_ocr_status(
         "status": diagram.status.value,
         "has_ocr_result": has_result,
         "has_binding": has_binding,
+        # Причина запрета повторного OCR (None — можно). Клиент гасит по ней
+        # кнопку распознавания с пояснением; `POST /start` — страховка.
+        "rerun_blocked": await _rerun_blocked_reason(uid, db),
+        # Запрет снимается подтверждением «текст листа будет заменён свежим
+        # OCR» (`POST /start?force=true`, ревью Fable R2-1).
+        "rerun_forceable": await _rerun_forceable(uid, db),
         "error_message": diagram.error_message,
         "error_stage": diagram.error_stage,
     }
@@ -522,9 +635,6 @@ async def apply_ocr_binding(
         bindings = binding_raw
     else:
         bindings = []
-    graph_text = await asyncio.to_thread(graph_path.read_text, "utf-8")
-    graph = json.loads(graph_text)
-
     # Обновить node labels
     binding_map = {}
     for b in bindings:
@@ -533,29 +643,31 @@ async def apply_ocr_binding(
         if node_id and text:
             binding_map[str(node_id)] = text
 
-    updated = 0
-    for node in graph.get("nodes", []):
-        nid = str(node.get("id", ""))
-        if nid in binding_map:
-            node["kks_full"] = binding_map[nid]
-            updated += 1
+    # ⛔ Запись — через одну точку `graph_store` (ревизия + файловый замок,
+    # починка ревью п. 23): чтение, правка и запись — под одним замком, так
+    # что слияние OCR или сохранение вкладки между ними не теряется, а
+    # ревизия растёт. Атомарность (черновик с PID + `os.replace`, рабочий и
+    # на Windows) — там же.
+    counts = {"updated": 0, "base": 0}
 
-    # Сохранить обновлённый граф (atomic write)
-    #
-    # ⛔ `replace`, а не `rename`: у `Path.rename` на Windows нет перезаписи —
-    # `os.rename` на существующий файл поднимает `FileExistsError`, а граф на
-    # этом пути существует ВСЕГДА (без него выше 404). То есть на Windows
-    # эндпоинт не работал вовсе. `Path.replace` == `os.replace`: атомарен на
-    # POSIX и перезаписывает на Windows.
-    # ⚠ Суффикс PID обязателен (правило записано у третьего писателя,
-    # `worker/tasks/graph.py`): общий tmp просто перенёс бы гонку на шаг
-    # раньше — второй писатель обрезал бы черновик первого, и `replace`
-    # положил бы поверх цели уже испорченный файл. Обстановка для гонки есть:
-    # `acks_late` и `worker_concurrency=2` (`worker/celery_app.py`).
-    tmp_path = graph_path.with_suffix(f".{os.getpid()}.tmp")
-    graph_json = json.dumps(graph, ensure_ascii=False, indent=2)
-    await asyncio.to_thread(tmp_path.write_text, graph_json, "utf-8")
-    await asyncio.to_thread(tmp_path.replace, graph_path)
+    def _apply(graph: dict) -> bool:
+        counts["base"] = graph_store.revision_of(graph)
+        for node in graph.get("nodes", []):
+            nid = str(node.get("id", ""))
+            if nid in binding_map:
+                node["kks_full"] = binding_map[nid]
+                counts["updated"] += 1
+        # Ничего не вписано — не пишем и ревизию не тратим: иначе открытые
+        # графовые вкладки получили бы пустой 409 (red-team 07.12).
+        return counts["updated"] > 0
+
+    try:
+        revision = await asyncio.to_thread(
+            graph_store.update_graph, graph_path, _apply)
+    except graph_store.GraphLockTimeout as exc:
+        raise HTTPException(status_code=503, detail=(
+            f"Граф сейчас записывает другой процесс, повторите: {exc}"))
+    updated = counts["updated"]
 
     # Перевести статус → OCR_BOUND (диаграмма уже прочитана гейтом выше)
     if diagram.status in (
@@ -570,6 +682,11 @@ async def apply_ocr_binding(
         "status": "applied",
         "updated_nodes": updated,
         "total_bindings": len(binding_map),
+        # Ревизия графа после записи и та, поверх которой писали: вкладка,
+        # чья ревизия равна `base_revision`, может принять новую без
+        # перечитывания — между её сохранением и apply граф никто не трогал.
+        "revision": revision,
+        "base_revision": counts["base"],
         "uid": str(uid),
     }
 

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.editors.mode_handlers.base_handler import ModeHandler
+from modules.graph.core import text_binding
 
 
 # ── Цвета блоков — РОВНО как в «бусине» (_ocr_pen): цвет = состояние
@@ -688,6 +689,8 @@ class OcrLayerMixin:
         x1, y1, x2, y2 = blk["bbox"]
         w, h = x2 - x1, y2 - y1
         blk["bbox"] = [new_x1, new_y1, new_x1 + w, new_y1 + h]
+        # Рамку выбрал оператор: повторный OCR её не вернёт (ревью R2-2).
+        text_binding.mark_edited(blk)
 
     def get_pending_ocr_boxes(self):
         """(ids, boxes) для пустых (не распознанных) активных блоков.
@@ -765,10 +768,8 @@ class OcrLayerMixin:
 
         node_id = self.find_node_at(x, y)
         if node_id:
-            binding = {
-                "block_id": block_id, "node_id": node_id,
-                "kind": "node", "text": text,
-            }
+            binding = text_binding.make_binding(
+                block_id, node_id=node_id, text=text)
             if not self._attach_binding_position(binding, blk, origin) \
                     and origin is not None:
                 blk["bbox"] = list(origin)      # fallback: цель без геометрии
@@ -780,11 +781,8 @@ class OcrLayerMixin:
 
         edge_key, _pt = self.find_nearest_edge(x, y, threshold=20.0)
         if edge_key:
-            binding = {
-                "block_id": block_id,
-                "edge_key": f"{edge_key[0]}|{edge_key[1]}",
-                "kind": "edge", "text": text,
-            }
+            binding = text_binding.make_binding(
+                block_id, edge_key=f"{edge_key[0]}|{edge_key[1]}", text=text)
             if not self._attach_binding_position(binding, blk, origin) \
                     and origin is not None:
                 blk["bbox"] = list(origin)
@@ -856,6 +854,8 @@ class OcrLayerMixin:
             return
         cmd = self._ocr_push_snapshot("Правка текста блока")
         blk["text"] = new
+        # Правка оператора: повторный OCR её не перезапишет (ревью R2-2).
+        text_binding.mark_edited(blk)
         binding = self.model.find_binding(block_id)
         if binding is not None:
             binding["text"] = new
@@ -912,6 +912,8 @@ class OcrLayerMixin:
                 if self._ocr_resize_cmd is None:
                     self._ocr_resize_cmd = self._ocr_push_snapshot("Размер блока")
                 b["bbox"] = [float(v) for v in new_bbox]
+                # Рамку выбрал оператор: повторный OCR её не вернёт (R2-2).
+                text_binding.mark_edited(b)
                 self._redraw_single_ocr_block(_bid)
                 # Привязанный блок «приклеен» к стороне цели: производная
                 # позиция могла сдвинуть bbox — вернуть ручки на фактическое

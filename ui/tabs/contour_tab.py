@@ -90,6 +90,10 @@ class ContourTab(BaseGraphTab):
     Saves both graph (with segmentation) and contours_validated.json.
     """
 
+    #: Текст не правит — слой берётся с сервера (см. `BaseGraphTab`): слияние
+    #: OCR под открытой вкладкой не запирает сохранение контуров.
+    OWNS_TEXT_LAYER = False
+
     def __init__(
         self,
         diagram_uid: str,

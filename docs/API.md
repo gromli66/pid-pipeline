@@ -296,7 +296,7 @@ curl -X POST "http://localhost:8000/api/detection/{uid}/detect?model_id=yolov8m_
 | Метод | Путь | Описание |
 |-------|------|----------|
 | POST | `/{uid}/graph/start` | `built → validating_graph` |
-| POST | `/{uid}/graph/save` | Загрузить `graph_validated.json` |
+| POST | `/{uid}/graph/save` | Загрузить `graph_validated.json`. Заголовок `If-Match: "<graph_revision>"` — ревизия, от которой строилась правка: граф на сервере изменился → **409**, файл не тронут; без заголовка — безусловная запись. `?keep_text_layer=true` — вкладка текстовый слой не правит («Контуры», простой редактор): `If-Match` сверяется с `graph_struct_revision`, а `text_blocks`/`bindings`/`text_binding` сервер берёт с диска (привязки к удалённым узлам и рёбрам снимаются). Ответ: `revision`. Замок занят дольше 30 с → 503 |
 | POST | `/{uid}/graph/complete-simple` | Завершить simple-валидацию → `validated_graph`, auto-dispatch OCR |
 | POST | `/{uid}/graph/complete` | Завершить полную валидацию → auto-dispatch FXML |
 
@@ -402,7 +402,7 @@ curl -X POST "http://localhost:8000/api/graph/{uid}/generate-fxml?page_size=A3"
 | PUT | `/{uid}/result` | Обновить `ocr_result.json` |
 | POST | `/{uid}/binding/save` | Сохранить `ocr_binding.json` |
 | GET | `/{uid}/binding` | Скачать `ocr_binding.json` |
-| POST | `/{uid}/binding/apply` | Применить binding к графу (записать kks/diameter в graph_validated) |
+| POST | `/{uid}/binding/apply` | Применить binding к графу (записать kks/diameter в graph_validated; через ту же точку записи с замком). Ответ: `revision`, `base_revision` |
 | POST | `/{uid}/validation/save` | Сохранить `ocr_validation.json` |
 | GET | `/{uid}/validation` | Скачать `ocr_validation.json` |
 

@@ -139,7 +139,8 @@ class FakeAPI:
     def download_contours_auto(self, uid, dest_path):
         return self._get("contours_auto", dest_path)
 
-    def upload_validated_graph(self, uid, path):
+    def upload_validated_graph(self, uid, path, base_revision=None,
+                               keep_text_layer=False):
         return self._store("graph_validated", path)
 
     def upload_canvas_graph(self, uid, path):

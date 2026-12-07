@@ -66,6 +66,8 @@ _NODE_KEYS = ("id", "type", "class_name", "centroid", "bbox", "segmentation")
 _EDGE_KEYS = ("source", "target", "source_point", "target_point",
               "waypoints", "path")
 _TEXT_KEYS = ("id", "bbox", "text", "merged_into")
+# Служебные поля привязки, не влияющие на текст холста (привязка v3).
+_BINDING_META_KEYS = ("origin",)
 
 _TRANSFORM_DEFAULTS = {
     "layout_version": None,
@@ -149,9 +151,21 @@ def text_projection_sha(graph: dict) -> str:
     геометрической проекции исключены, а «показать расхождение» больше не на
     чем — §3.8 п. 3.
     """
-    bindings = graph.get("bindings") or []
+    # Привязка v3 (п. 23) хеш НЕ меняет, и это несущее: иначе текст
+    # переимпортировался бы на ВСЕХ холстах. Поэтому:
+    #   * `origin` привязки в канон не входит (старая запись без поля и новая
+    #     с ним — один хеш);
+    #   * блок, помеченный удалённым, и привязки на нём не входят вовсе —
+    #     надгробие хешируется так же, как прежнее удаление из списка;
+    #   * заголовок `text_binding` (номер прогона) не входит в проекцию.
+    dead = {t.get("id") for t in graph.get("text_blocks") or []
+            if t.get("deleted")}
+    blocks = [t for t in graph.get("text_blocks") or [] if not t.get("deleted")]
+    bindings = [{k: v for k, v in b.items() if k not in _BINDING_META_KEYS}
+                for b in graph.get("bindings") or []
+                if b.get("block_id") not in dead]
     payload = _dump({
-        "text_blocks": _records(graph.get("text_blocks"), _TEXT_KEYS),
+        "text_blocks": _records(blocks, _TEXT_KEYS),
         "bindings": sorted(_dump(_canon(b)) for b in bindings),
     })
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]

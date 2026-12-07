@@ -790,15 +790,33 @@ class APIClient:
         """Начать валидацию графа (BUILT → VALIDATING_GRAPH)."""
         return self._request("POST", f"/api/validation/{uid}/graph/start")
 
-    def upload_validated_graph(self, uid: str, file_path: Path) -> Dict[str, Any]:
+    def upload_validated_graph(self, uid: str, file_path: Path,
+                               base_revision: Optional[int] = None,
+                               keep_text_layer: bool = False,
+                               ) -> Dict[str, Any]:
         """
         Загрузить валидированный граф.
 
         Args:
             uid: UUID диаграммы
             file_path: путь к JSON файлу графа
+            base_revision: ревизия графа (`graph_revision`), от которой
+                строилась правка. Уходит заголовком `If-Match`: граф на
+                сервере успел измениться -> `APIError` с кодом 409, файл на
+                сервере не тронут. None — безусловная запись.
+            keep_text_layer: вкладка текстовый слой не правит — сервер берёт
+                его с диска, а `base_revision` сверяет с ревизией структуры
+                (`graph_struct_revision`).
+
+        Returns:
+            ответ сервера; `revision` — ревизия записанного графа.
         """
         file_path = Path(file_path)
+        kwargs: Dict[str, Any] = {}
+        if base_revision is not None:
+            kwargs["headers"] = {"If-Match": f'"{int(base_revision)}"'}
+        if keep_text_layer:
+            kwargs["params"] = {"keep_text_layer": "true"}
         with open(file_path, "rb") as f:
             files = {"file": (file_path.name, f, "application/json")}
             return self._request(
@@ -806,6 +824,7 @@ class APIClient:
                 f"/api/validation/{uid}/graph/save",
                 files=files,
                 timeout=120.0,
+                **kwargs,
             )
 
     def upload_canvas_graph(self, uid: str, file_path: Path) -> Dict[str, Any]:
@@ -915,8 +934,15 @@ class APIClient:
         """
         return self._request("POST", f"/api/validation/{uid}/graph/complete-simple")
 
-    def start_ocr(self, uid: str) -> Dict[str, Any]:
-        """Ручной запуск/retry OCR."""
+    def start_ocr(self, uid: str, force: bool = False) -> Dict[str, Any]:
+        """Ручной запуск/retry OCR.
+
+        `force` — оператор подтвердил «текст листа будет заменён свежим OCR»
+        (старый лист, расходящийся с прежним OCR; ревью Fable R2-1).
+        """
+        if force:
+            return self._request("POST", f"/api/ocr/{uid}/start",
+                                 params={"force": "true"})
         return self._request("POST", f"/api/ocr/{uid}/start")
 
     def get_ocr_status(self, uid: str) -> Dict[str, Any]:

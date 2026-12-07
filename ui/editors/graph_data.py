@@ -12,7 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Optional
 
-from modules.graph.core import contact
+from modules.graph.core import contact, text_binding
 
 _EDITOR_COMMIT: Optional[str] = None
 
@@ -555,14 +555,17 @@ class GraphDataModel:
     def create_text_block(self, bbox: list, text: str = "",
                           confidence: float = 0.0,
                           source: str = "manual") -> dict:
-        """Создать текст-блок. Инкрементирует manual_block_counter.
+        """Создать текст-блок с устойчивым id (привязка v3, п. 23).
+
+        id — место блока, а не счётчик: позиционный `block_N` совпадал с id
+        OCR-блоков старого формата, и ручной блок мог «стать» чужим.
 
         Returns:
             block dict (ещё не добавлен — вызвать add_text_block()).
         """
-        self.manual_block_counter += 1
         return {
-            "id": f"block_{self.manual_block_counter}",
+            "id": text_binding.manual_block_id(
+                bbox, {b.get("id") for b in self.text_blocks}),
             "bbox": [float(v) for v in bbox],
             "text": text or "",
             "confidence": float(confidence),
@@ -574,8 +577,9 @@ class GraphDataModel:
         """Добавить текст-блок в модель. Returns block id."""
         bid = block.get("id")
         if not bid:
-            self.manual_block_counter += 1
-            bid = f"block_{self.manual_block_counter}"
+            bid = text_binding.manual_block_id(
+                block.get("bbox") or [0, 0, 0, 0],
+                {b.get("id") for b in self.text_blocks})
             block["id"] = bid
         self.text_blocks.append(block)
         return bid
@@ -588,12 +592,21 @@ class GraphDataModel:
         return None
 
     def remove_text_block(self, block_id: str) -> Optional[dict]:
-        """Удалить блок и все его привязки. Returns удалённый блок или None."""
+        """Удалить блок и все его привязки. Returns удалённый блок или None.
+
+        Блок прогона OCR (id v3) не выбрасывается, а помечается удалённым
+        оператором (`text_binding.tombstone`): иначе следующий прогон OCR нашёл
+        бы его на том же месте и вернул дублем. Так же пишет и вкладка
+        «Привязка подписей» — двери обязаны писать одинаково.
+        """
         removed = None
         kept = []
         for blk in self.text_blocks:
-            if blk.get("id") == block_id:
+            if blk.get("id") == block_id and not text_binding.is_deleted(blk):
                 removed = blk
+                if text_binding.keeps_tombstone(blk):
+                    kept.append(text_binding.tombstone(
+                        blk, text_binding.DELETED_BY_OPERATOR))
             else:
                 kept.append(blk)
         if removed is None:
@@ -609,7 +622,12 @@ class GraphDataModel:
           side ∈ {top, right, left, bottom} — сторона bbox цели;
           gap (float) — отступ блока от границы цели, px.
         Без них блок лежит где лежал (обратная совместимость).
+
+        `origin` (привязка v3): запись без поля — жест оператора; так пишут все
+        вызывающие модели (привязка, вставка, ручной KKS).
         """
+        if binding.get("origin") not in text_binding.ORIGINS:
+            binding["origin"] = text_binding.ORIGIN_OPERATOR
         side = binding.get("side")
         if side is not None and side not in ("top", "right", "left", "bottom"):
             binding.pop("side", None)

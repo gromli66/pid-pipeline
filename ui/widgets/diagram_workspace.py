@@ -676,6 +676,11 @@ class DiagramWorkspace(QWidget):
         self._btn_back_injected = None  # Кнопка ← Назад внутри вкладки
         self._ocr_notified = False  # B6.4: OCR ready notification sent
         self._ocr_rerunning = False  # идёт подтверждённый перезапуск OCR
+        # Причина запрета повторного OCR (привязка v3, п. 23) и когда её
+        # спрашивали: сервер отвечает полем `rerun_blocked` в /ocr/status.
+        self._ocr_rerun_blocked: Optional[str] = None
+        self._ocr_rerun_forceable = False   # снимается подтверждением (R2-1)
+        self._ocr_rerun_checked_at: Optional[float] = None
         self._was_status_watching = False  # Paused status polling while tab is open
         # Отказы отправки, о которых сказал веер: ключ бусины → отпечаток строк
         # `/stages` этого этапа, известных НА МОМЕНТ отказа (None — не прочитались).
@@ -847,6 +852,9 @@ class DiagramWorkspace(QWidget):
         self._stop_ocr_poll()
         self._ocr_notified = False
         self._ocr_rerunning = False
+        self._ocr_rerun_blocked = None
+        self._ocr_rerun_forceable = False
+        self._ocr_rerun_checked_at = None
         self._fxml_save_prompted = True
         self._prtx_armed = False
         self._prtx_skip_next = False
@@ -1029,6 +1037,7 @@ class DiagramWorkspace(QWidget):
         ):
             try:
                 ocr_info = self.api_client.get_ocr_status(self._uid)
+                self._note_ocr_status(ocr_info)
                 if ocr_info.get("has_ocr_result"):
                     self._ocr_notified = True
                     self._ocr_rerunning = False     # новый результат пришёл
@@ -1080,12 +1089,65 @@ class DiagramWorkspace(QWidget):
         """
         if "ocr" not in self._action_buttons:
             return
+        btn = self._action_buttons["ocr"]
+        blocked = self._ocr_rerun_block_reason()
         if status is DiagramStatus.BUILDING_GRAPH:
-            self._action_buttons["ocr"].setEnabled(False)
-            self._action_buttons["ocr"].setStyleSheet(_BTN_STYLE_GRAY)
+            btn.setEnabled(False)
+            btn.setStyleSheet(_BTN_STYLE_GRAY)
+            btn.setToolTip("")
+        elif blocked and getattr(self, "_ocr_rerun_forceable", False):
+            # Лист лишь расходится с прежним OCR (ревью Fable R2-1): кнопка
+            # зелёная, клик спросит подтверждение замены текста.
+            btn.setEnabled(True)
+            btn.setStyleSheet(_BTN_STYLE_GREEN)
+            btn.setToolTip(blocked)
+        elif blocked:
+            # Привязка v3 (п. 23): лист старого формата с правками оператора —
+            # новый прогон переставил бы блоки под привязками. Кнопка серая
+            # С ПОЯСНЕНИЕМ; сервер отказывает тем же текстом (страховка).
+            btn.setEnabled(False)
+            btn.setStyleSheet(_BTN_STYLE_GRAY)
+            btn.setToolTip(blocked)
         else:
-            self._action_buttons["ocr"].setEnabled(True)
-            self._action_buttons["ocr"].setStyleSheet(_BTN_STYLE_GREEN)
+            btn.setEnabled(True)
+            btn.setStyleSheet(_BTN_STYLE_GREEN)
+            btn.setToolTip("")
+
+    # Как часто переспрашивать сервер о запрете повторного OCR: правило
+    # зажигания зовут все тики поллера, а запрет меняется только сохранением
+    # привязки или новым прогоном.
+    _OCR_RERUN_CHECK_TTL_S = 10.0
+
+    def _ocr_rerun_block_reason(self) -> Optional[str]:
+        """Причина запрета повторного OCR (кеш на `_OCR_RERUN_CHECK_TTL_S`)."""
+        import time
+
+        if not self._uid:
+            return None
+        now = time.monotonic()
+        last = getattr(self, "_ocr_rerun_checked_at", None)
+        if last is not None and now - last < self._OCR_RERUN_CHECK_TTL_S:
+            return getattr(self, "_ocr_rerun_blocked", None)
+        self._ocr_rerun_checked_at = now
+        try:
+            info = self.api_client.get_ocr_status(self._uid)
+        except Exception as exc:  # noqa: BLE001 — сеть/сервер: решает POST
+            # Кнопку не гасим по недоступности сервера: его `POST /ocr/start`
+            # всё равно откажет тем же текстом.
+            logger.warning("[%s] запрет повторного OCR не проверен: %s",
+                           self._uid, exc)
+            return getattr(self, "_ocr_rerun_blocked", None)
+        self._note_ocr_status(info)
+        return self._ocr_rerun_blocked
+
+    def _note_ocr_status(self, info) -> None:
+        """Запомнить из ответа /ocr/status причину запрета повторного OCR."""
+        import time
+
+        if isinstance(info, dict):
+            self._ocr_rerun_blocked = info.get("rerun_blocked") or None
+            self._ocr_rerun_forceable = bool(info.get("rerun_forceable"))
+            self._ocr_rerun_checked_at = time.monotonic()
 
     # =================================================================
     # OCR artifact polling (independent of DiagramStatus changes)
@@ -1138,6 +1200,7 @@ class DiagramWorkspace(QWidget):
             return
         try:
             ocr_info = self.api_client.get_ocr_status(self._uid)
+            self._note_ocr_status(ocr_info)
             if ocr_info.get("has_ocr_result"):
                 self._ocr_notified = True
                 self._ocr_rerunning = False         # новый результат пришёл
@@ -2291,10 +2354,33 @@ class DiagramWorkspace(QWidget):
         Перечень путей остаётся ДОКАЗАТЕЛЬСТВОМ, а не несущей конструкцией:
         новая кнопка, ведущая сюда, получит вопрос без правки её ветки.
         """
-        if self._ocr_already_ran() and not self._confirm_ocr_restart():
+        blocked = self._ocr_rerun_block_reason()
+        force = False
+        if blocked and getattr(self, "_ocr_rerun_forceable", False):
+            # Старый лист лишь расходится с прежним OCR (ревью Fable R2-1):
+            # выход — подтверждённая замена текста свежим OCR.
+            reply = QMessageBox.question(
+                self, "Распознавание текста",
+                blocked + "\n\nТекст листа будет заменён свежим OCR. "
+                "Распознать заново?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            force = True
+        elif blocked:
+            # Кнопку могла зажечь общая ветка этапов мимо `_light_ocr_button`;
+            # спрашивать «Перезапустить?» ради заведомого отказа незачем.
+            QMessageBox.information(self, "Распознавание текста", blocked)
+            self._light_ocr_button(self._last_status)
+            return
+        elif self._ocr_already_ran() and not self._confirm_ocr_restart():
             return
         try:
-            self.api_client.start_ocr(self._uid)
+            # Одна дверь к эндпоинту; `force` — только после подтверждения.
+            self.api_client.start_ocr(
+                self._uid, **({"force": True} if force else {}))
             # Immediately show OCR bead as in-progress (don't wait for poll)
             self.beads.set_state(BEAD_OCR, BeadState.IN_PROGRESS)
             if "ocr" in self._action_buttons:

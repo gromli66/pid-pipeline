@@ -781,10 +781,13 @@ def _tmp_writers():
 
     repo = Path(__file__).resolve().parents[1]
     out = []
+    # Починка ревью п. 23: два писателя графа (`/ocr/binding/apply` и слияние
+    # OCR) больше не строят черновик сами — оба пишут через одну точку
+    # `app/services/graph_store.py` (ревизия + замок), и черновик там один.
     for rel in ("app/api/ocr.py", "app/services/ocr_graph_merge.py",
-                "worker/tasks/graph.py"):
+                "app/services/graph_store.py", "worker/tasks/graph.py"):
         src = (repo / rel).read_text(encoding="utf-8")
-        for arg in re.findall(r"with_suffix\(\s*(.*?)\)\s*$",
+        for arg in re.findall(r"with_(?:suffix|name)\(\s*(.*?)\)\s*$",
                               src, re.S | re.M):
             arg = " ".join(arg.split())
             if ".tmp" in arg:
@@ -810,10 +813,16 @@ def test_every_tmp_writer_carries_the_pid():
 
 
 def test_the_grep_really_sees_the_writers():
-    """Сторож самого сторожа: перебор находит ВСЕ три места, а не ноль.
+    """Сторож самого сторожа: перебор находит ВСЕ места, а не ноль.
+
+    Мест два: точка записи графа `graph_store` и писатель FXML. Раньше их было
+    три — `binding/apply` и слияние OCR строили черновик каждый сам.
 
     Без этой клетки правило выше зеленело бы и на пустом списке — тот же класс,
     что «гейт судит по отсутствию наблюдения».
     """
-    assert len(_tmp_writers()) == 3, (
-        f"писателей черновиков найдено {len(_tmp_writers())}, а не 3")
+    writers = _tmp_writers()
+    assert len(writers) == 2, (
+        f"писателей черновиков найдено {len(writers)}, а не 2: {writers}")
+    assert {rel for rel, _ in writers} == {
+        "app/services/graph_store.py", "worker/tasks/graph.py"}
