@@ -109,7 +109,7 @@ def world(tmp_path, monkeypatch):
     task_db = factory()
     found, gen = generation_guard.read_generation(task_db, str(uid))
     assert found
-    generation_guard.bind(str(uid), gen)
+    generation_guard.bind(str(uid), gen, task_id="task-old")
     stage = ProcessingStage(diagram_uid=uid, stage_type=StageType.LAYOUT,
                             status=StageStatus.PENDING, attempt=1,
                             celery_task_id="task-old",
@@ -160,7 +160,7 @@ def test_rollback_during_layout_redispatches(world):
     # строку откат уже закрыл SKIPPED: FAILED поверх показал бы лист упавшим —
     # запись отклонена, строка остаётся SKIPPED с причиной отката.
     guard = world["guard"]
-    guard.bind(str(world["uid"]), world["gen"])
+    guard.bind(str(world["uid"]), world["gen"], task_id="task-old")
     task_db = world["task_db"]
     old = task_db.get(ProcessingStage, world["stage_id"])
     task_db.add(Artifact(diagram_uid=world["uid"], artifact_type="graph_canvas",
@@ -225,6 +225,11 @@ def test_broker_down_does_not_break_rollback(world, monkeypatch, caplog):
     assert out["status"] == "validated_graph"
     assert _stage(world, world["stage_id"]) is StageStatus.SKIPPED
     assert "task-old" in caplog.text
+    # ревью Fable R3: в записи — лист и причина (этап отката), не только task_id
+    rec = [r for r in caplog.records if "task-old" in r.getMessage()][0]
+    assert str(world["uid"]) in rec.getMessage()
+    assert "rollback to validated_graph" in rec.getMessage()
+    assert rec.uid == str(world["uid"])
 
 
 def test_queued_layout_task_does_not_resurrect_closed_stage(world, monkeypatch):

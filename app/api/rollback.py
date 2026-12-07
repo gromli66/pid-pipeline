@@ -19,7 +19,7 @@ from app.db.session import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.layout_dispatch import dispatch_layout
 from app.services.sheet_generation import (
-    bump_generation, close_stale_stages, revoke_stale_tasks,
+    bump_generation, close_stale_stages, lock_sheet, revoke_stale_tasks,
 )
 
 logger = logging.getLogger(__name__)
@@ -393,9 +393,10 @@ async def rollback_diagram(
             detail=f"Cannot rollback to '{target_status}' — not a stable stage",
         )
 
-    # Найти диаграмму
-    result = await db.execute(select(Diagram).where(Diagram.uid == uid))
-    diagram = result.scalar_one_or_none()
+    # Найти диаграмму и взять её строку FOR UPDATE — первым запросом транзакции,
+    # до purge: коммит бегущей задачи (сторож читает номер под блокировкой) ждёт
+    # нас, а мы — его (ревью Fable круга 3, R1).
+    diagram = await lock_sheet(db, uid)
     if not diagram:
         raise HTTPException(status_code=404, detail="Diagram not found")
 
@@ -429,8 +430,8 @@ async def rollback_diagram(
     # строка осталась бы RUNNING навсегда (диспетчер раскладки отвечал бы
     # ALREADY_RUNNING на каждый вызов — ревью road/sw-gen 07.12).
     bump_generation(diagram)
-    stale_tasks = await close_stale_stages(
-        db, uid, f"stopped: rollback to {target.value}")
+    stale_reason = f"stopped: rollback to {target.value}"
+    stale_tasks = await close_stale_stages(db, uid, stale_reason)
     await db.commit()
 
     # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
@@ -465,7 +466,7 @@ async def rollback_diagram(
                 raise
 
     # Отзыв задач старого поколения — после коммита И после диска (см. выше).
-    await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
+    await asyncio.to_thread(revoke_stale_tasks, stale_tasks, uid, stale_reason)
 
     # Откат проходит мимо точек запуска раскладки: вернуться можно на бусину
     # привязки, а она ПОСЛЕ контуров, и `complete_contour_validation` второй

@@ -41,7 +41,7 @@ from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.storage import StorageService
 from app.services.sheet_generation import (
-    bump_generation, close_stale_stages, revoke_stale_tasks,
+    bump_generation, close_stale_stages, lock_sheet, revoke_stale_tasks,
 )
 from app.core import obs
 from app.core.errors import PipelineError
@@ -68,9 +68,13 @@ _CANON = "image.png"        # активное изображение pipeline
 _RAW_BACKUP = "image_raw.png"  # сырой бэкап (создаётся при первой очистке)
 
 
-async def _get_diagram(uid: UUID, db: AsyncSession) -> Diagram:
-    result = await db.execute(select(Diagram).where(Diagram.uid == uid))
-    diagram = result.scalar_one_or_none()
+async def _get_diagram(uid: UUID, db: AsyncSession, lock: bool = False) -> Diagram:
+    if lock:
+        # транзакция bump: строка листа FOR UPDATE первым запросом (ревью Fable R1)
+        diagram = await lock_sheet(db, uid)
+    else:
+        result = await db.execute(select(Diagram).where(Diagram.uid == uid))
+        diagram = result.scalar_one_or_none()
     if not diagram:
         raise HTTPException(status_code=404, detail="Diagram not found")
     return diagram
@@ -151,7 +155,7 @@ async def save_cleaned_image(
     db: AsyncSession = Depends(get_async_db),
 ):
     """Сохранить очищенное: бэкап raw → image_raw.png, очищенное → image.png."""
-    diagram = await _get_diagram(uid, db)
+    diagram = await _get_diagram(uid, db, lock=True)
 
     if diagram.status not in _FRAME_EDITABLE:
         raise HTTPException(
@@ -201,9 +205,10 @@ async def save_cleaned_image(
             # Стадии задач прежнего поколения закрываем тут же: их `fail_stage`
             # сторож не пропустит, и строка осталась бы RUNNING навсегда.
             bump_generation(diagram)
-            stale_tasks = await close_stale_stages(db, uid, "stopped: frame cleaning saved")
+            stale_reason = "stopped: frame cleaning saved"
+            stale_tasks = await close_stale_stages(db, uid, stale_reason)
             await db.commit()
-        await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
+        await asyncio.to_thread(revoke_stale_tasks, stale_tasks, uid, stale_reason)
     except PipelineError as exc:
         # Стадия НЕ падает — /save повторяем, оператор ещё работает во вкладке
         # (в отличие от /skip, это не терминальная операция стадии).

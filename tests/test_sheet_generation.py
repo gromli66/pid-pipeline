@@ -188,7 +188,8 @@ def test_generation_bumps_on_frame_save(tmp_path, monkeypatch):
     monkeypatch.setattr(storage_mod.settings, "STORAGE_PATH", str(tmp_path))
     diagram = _diagram("cleaning_frame")
 
-    async def _get(uid, db):
+    async def _get(uid, db, lock=False):
+        assert lock, "/save — транзакция bump: лист берётся FOR UPDATE (ревью Fable R1)"
         return diagram
 
     async def _none(uid, db):
@@ -327,14 +328,14 @@ def _stage_world(guard):
     sheet.status = DiagramStatus.OCR_BOUND
     uid = sheet.uid
     st = ProcessingStage(diagram_uid=uid, stage_type=StageType.LAYOUT,
-                         status=StageStatus.PENDING, attempt=1)
+                         status=StageStatus.PENDING, attempt=1, celery_task_id="task-1")
     st.start()
     s.add(st)
     s.commit()
     stage_id = st.id
     s.close()
 
-    guard.bind(str(uid), None)           # задача стартовала при поколении NULL
+    guard.bind(str(uid), None, task_id="task-1")  # задача стартовала при поколении NULL
     guard.release()                      # оператор откатил лист (процесс API)
     api = factory()
     d = api.get(Diagram, uid)
@@ -342,7 +343,7 @@ def _stage_world(guard):
     bump_generation(d)
     api.commit()
     api.close()
-    guard.bind(str(uid), None)           # задача продолжает работу
+    guard.bind(str(uid), None, task_id="task-1")  # задача продолжает работу
     return factory, engine, uid, stage_id
 
 

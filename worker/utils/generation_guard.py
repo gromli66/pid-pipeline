@@ -12,7 +12,7 @@ OCR). Сторож:
 2. На каждый `commit` любой сессии процесса, пока идёт задача, сверяет номер с БД;
    не совпал — коммит не проходит (`StaleGenerationError`), строки и статус
    откатывает транзакция. Исключение — коммит, который только закрывает
-   стадию этого листа FAILED/SKIPPED (ветка отказа задачи): иначе стадия
+   стадию ЭТОЙ задачи (её celery id) на листе FAILED/SKIPPED (ветка отказа задачи): иначе стадия
    навсегда RUNNING и этап больше не ставится (ревью R1). Сессия, которая сама меняет строку листа, читает номер
    с `FOR UPDATE` — встаёт в очередь за транзакцией отката и видит её итог.
 3. Задачи, которые задача ставит сама (повтор, следующий этап), получают её номер
@@ -61,16 +61,27 @@ class StaleGenerationError(RuntimeError):
         self.actual = actual
 
 
+#: celery id задачи, которая сейчас идёт: «своя стадия» сторожа — только её
+#: строка (ревью Fable круга 3, R2 С4), а не любая стадия листа.
+_current_task: ContextVar[Optional[str]] = ContextVar("pid_task_id", default=None)
+
+
 def current() -> Optional[Tuple[str, Optional[int]]]:
     return _current.get()
 
 
-def bind(uid: str, generation: Optional[int]):
-    """Запомнить поколение задачи; вернуть токен для `release`."""
+def current_task_id() -> Optional[str]:
+    return _current_task.get()
+
+
+def bind(uid: str, generation: Optional[int], task_id: Optional[str] = None):
+    """Запомнить поколение (и celery id) задачи; вернуть токен для `release`."""
+    _current_task.set(str(task_id) if task_id is not None else None)
     return _current.set((str(uid), generation))
 
 
 def release(token=None) -> None:
+    _current_task.set(None)
     if token is not None:
         try:
             _current.reset(token)
@@ -105,14 +116,27 @@ def _header_from_request(request) -> object:
     return _UNSET
 
 
-def read_generation(session, uid: str, lock: bool = False) -> Tuple[bool, Optional[int]]:
-    """(лист найден, номер поколения) из БД в транзакции `session`."""
+#: режим `read_generation(lock=...)`: блокировка, совместимая с записью строки
+#: листа другой сессией ТОЙ ЖЕ задачи, но не с `FOR UPDATE` транзакции отката.
+KEY_SHARE = "key_share"
+
+
+def read_generation(session, uid: str, lock=False) -> Tuple[bool, Optional[int]]:
+    """(лист найден, номер поколения) из БД в транзакции `session`.
+
+    `lock=True` — `FOR UPDATE`; `lock=KEY_SHARE` — `FOR KEY SHARE`: ждёт
+    транзакцию с `FOR UPDATE` на листе (откат, `lock_sheet`) и читает номер,
+    который она закоммитила, но не конфликтует с UPDATE строки листа другой
+    сессией (свой репортер под-шага не встанет в очередь за своей же задачей).
+    """
     from sqlalchemy import select
 
     from app.models import Diagram
 
     stmt = select(Diagram.generation).where(Diagram.uid == _uuid.UUID(uid))
-    if lock:
+    if lock == KEY_SHARE:
+        stmt = stmt.with_for_update(read=True, key_share=True)
+    elif lock:
         stmt = stmt.with_for_update()
     row = session.execute(stmt).first()
     if row is None:
@@ -129,17 +153,26 @@ def _session_touches_diagram(session) -> bool:
 #: ключи `session.info` на одну внешнюю транзакцию сессии задачи:
 #: в ней уже ушла запись помимо закрытия стадии листа (flush, bulk, text) —
 _FOREIGN_WRITE = "pid_generation_foreign_write"
-#: в ней flush'ем ушло закрытие стадии листа FAILED/SKIPPED.
+#: в ней flush'ем ушло закрытие стадии задачи FAILED/SKIPPED — множество id строк.
 _STAGE_CLOSED = "pid_generation_stage_closed"
+#: перед таким flush хоть одна закрываемая строка в БД уже была закрыта
+#: (SKIPPED откатом) — закрытие задачи поверх неё не коммитится.
+_CLOSED_BY_OTHER = "pid_generation_stage_closed_by_other"
 
 
 def _closes_own_stage(obj, uid: str) -> bool:
-    """Строка — стадия этого листа, переведённая в FAILED/SKIPPED."""
+    """Строка — стадия ЭТОЙ задачи (её celery id) на этом листе, переведённая в
+    FAILED/SKIPPED. Стадия другой задачи листа — например, раскладки нового
+    поколения, поставленной откатом, — не своя: её закрытие устаревшей задачей
+    отклоняется (ревью Fable круга 3, R2 С4)."""
     from app.models.stage import ProcessingStage, StageStatus
 
+    task_id = _current_task.get()
     return (
         isinstance(obj, ProcessingStage)
         and str(obj.diagram_uid) == uid
+        and task_id is not None
+        and obj.celery_task_id == task_id
         and obj.status in (StageStatus.FAILED, StageStatus.SKIPPED)
     )
 
@@ -168,7 +201,28 @@ def track_flush(session, flush_context) -> None:
     if not _pending_only_closes_own_stage(session, bound[0]):
         session.info[_FOREIGN_WRITE] = True
     elif session.dirty:
-        session.info[_STAGE_CLOSED] = True
+        # в after_flush session.dirty ещё в состоянии до flush — это и есть
+        # строки, которые закрыла САМА транзакция задачи
+        session.info.setdefault(_STAGE_CLOSED, set()).update(
+            obj.id for obj in session.dirty if _closes_own_stage(obj, bound[0]))
+
+
+def track_before_flush(session, flush_context, instances) -> None:
+    """Слушатель `before_flush`: закрытие своей стадии уходит в БД раньше коммита
+    (autoflush, явный flush) — состояние строки в БД смотрим ДО него, пока там не
+    наша запись (ревью Fable круга 3, R2 С2)."""
+    bound = _current.get()
+    if bound is None or not session.dirty:
+        return
+    if not _pending_only_closes_own_stage(session, bound[0]):
+        return
+    # строку, чьё закрытие уже ушло прошлым flush этой транзакции, проверили тогда:
+    # сейчас в БД наша же запись
+    own_flushed = session.info.get(_STAGE_CLOSED) or set()
+    ids = [obj.id for obj in session.dirty
+           if _closes_own_stage(obj, bound[0]) and obj.id not in own_flushed]
+    if _already_closed(session, ids):
+        session.info[_CLOSED_BY_OTHER] = True
 
 
 def track_execute(orm_execute_state) -> None:
@@ -184,6 +238,7 @@ def reset_write_marks(session, transaction) -> None:
     if transaction.parent is None:
         session.info.pop(_FOREIGN_WRITE, None)
         session.info.pop(_STAGE_CLOSED, None)
+        session.info.pop(_CLOSED_BY_OTHER, None)
 
 
 def _already_closed(session, stage_ids) -> bool:
@@ -210,17 +265,34 @@ def check_before_commit(session) -> None:
     if bound is None:
         return
     uid, expected = bound
-    # FOR UPDATE — только сессии, которая сама пишет строку листа (она эту строку
-    # всё равно заблокирует на flush). Остальные (репортер под-шага — отдельная
-    # сессия той же задачи) читают без блокировки: иначе вторая сессия ждала бы
-    # замок, который держит первая сессия этой же задачи.
-    # до чтения номера: оно делает autoflush, и незаписанное уйдёт из session.dirty
+    # Номер читается ВСЕГДА под блокировкой строки листа (ревью Fable круга 3,
+    # R1): иначе коммит задачи (start_stage, результат) проскакивает между
+    # чтением стадий откатом и его коммитом — стадия RUNNING навсегда, строки
+    # задачи переживают purge. FOR UPDATE — сессии, которая сама пишет строку
+    # листа (она её всё равно заблокирует на flush). Остальные (start_stage,
+    # репортер под-шага — отдельная сессия той же задачи) — FOR KEY SHARE: ждёт
+    # FOR UPDATE отката, но не UPDATE строки листа первой сессией этой же задачи.
     closes_stage_only = _commit_only_closes_own_stage(session, uid)
-    closing_ids = [obj.id for obj in session.dirty if _closes_own_stage(obj, uid)]
-    found, actual = read_generation(session, uid, lock=_session_touches_diagram(session))
-    if not found:
-        return  # лист удалён — это решает check_deleted, не сторож поколения
-    if actual != expected and closes_stage_only and _already_closed(session, closing_ids):
+    # Строки, чьё закрытие уже ушло flush'ем этой же транзакции (autoflush при
+    # дочитывании истёкшей строки в `stage.fail` после rollback), в БД уже FAILED
+    # её собственной записью — «уже закрыто» о них сказать нельзя (R2 С2).
+    own_flushed = session.info.get(_STAGE_CLOSED) or set()
+    closing_ids = [obj.id for obj in session.dirty
+                   if _closes_own_stage(obj, uid) and obj.id not in own_flushed]
+    # Без autoflush (ревью Fable круга 3, R2 С2): на сессии autoflush=True чтение
+    # номера сбрасывало FAILED задачи в БД, и `_already_closed` принимал её же
+    # незаписанное закрытие за закрытие откатом — закрытие отклонялось всегда,
+    # стадия RUNNING навсегда. Заодно порядок замков как у отката: сначала строка
+    # листа, потом строки стадий (flush — уже на коммите).
+    with session.no_autoflush:
+        found, actual = read_generation(
+            session, uid, lock=True if _session_touches_diagram(session) else KEY_SHARE)
+        if not found:
+            return  # лист удалён — это решает check_deleted, не сторож поколения
+        already_closed = (actual != expected and closes_stage_only
+                          and (bool(session.info.get(_CLOSED_BY_OTHER))
+                               or _already_closed(session, closing_ids)))
+    if already_closed:
         # Строку уже закрыло событие нового поколения (`close_stale_stages`:
         # откат, сохранение рамки) — SKIPPED с причиной. Её FAILED поверх был бы
         # ложью: прогресс клиента берёт последнюю строку этапа и показал бы лист
@@ -260,6 +332,7 @@ def install() -> None:
     from sqlalchemy.orm import Session
 
     event.listen(Session, "before_commit", check_before_commit)
+    event.listen(Session, "before_flush", track_before_flush)
     event.listen(Session, "after_flush", track_flush)
     event.listen(Session, "do_orm_execute", track_execute)
     event.listen(Session, "after_transaction_end", reset_write_marks)
@@ -297,8 +370,9 @@ def capture_for_task(request, args, kwargs, session_factory) -> Optional[object]
         db.close()
     if not found:
         return None  # удалённый/несуществующий лист — решает check_deleted задачи
+    task_id = getattr(request, "id", None)
     if header is _UNSET:
-        return bind(uid, actual)
+        return bind(uid, actual, task_id)
     if header != actual:
         logger.warning(
             "stale task skipped before start: uid=%s task_generation=%s sheet_generation=%s",
@@ -307,7 +381,7 @@ def capture_for_task(request, args, kwargs, session_factory) -> Optional[object]
                    "task_generation": header, "sheet_generation": actual},
         )
         raise Ignore(f"stale generation {header} != {actual}")
-    return bind(uid, header)
+    return bind(uid, header, task_id)
 
 
 class GenerationGuardedTask(Task):

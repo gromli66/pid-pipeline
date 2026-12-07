@@ -106,7 +106,7 @@ def _start_task(world, stage_type=StageType.LAYOUT, task_id="task-old", sha=SHA)
     """Задача стартовала: поколение привязано, строка RUNNING. Возвращает (db, stage_id, gen)."""
     db = world["worker"]()
     found, gen = guard.read_generation(db, str(world["uid"]))
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id=task_id)
     stage = ProcessingStage(diagram_uid=world["uid"], stage_type=stage_type,
                             status=StageStatus.PENDING, attempt=1, celery_task_id=task_id,
                             metrics_json=json.dumps({"source_sha": sha}))
@@ -157,7 +157,6 @@ def _row(world, sid):
 
 # ───────────────────────── (d) закрытая откатом строка перезаписана ─────────────────────────
 
-@pytest.mark.xfail(strict=True, reason='🟡 _already_closed видит только session.dirty: после flush FAILED ложится поверх SKIPPED отката (боевой SessionLocal autoflush=False — сегодня недостижимо)')
 def test_d_flush_before_commit_writes_failed_over_skipped(world):
     """fail_stage → flush → commit: FAILED ложится поверх SKIPPED отката.
 
@@ -167,7 +166,7 @@ def test_d_flush_before_commit_writes_failed_over_skipped(world):
     _rollback(world, "validated_graph")
     assert _status(world, sid) is StageStatus.SKIPPED
 
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id="task-old")
     db.rollback()
     stage = db.get(ProcessingStage, sid)
     fail_stage(stage, "boom")
@@ -180,13 +179,12 @@ def test_d_flush_before_commit_writes_failed_over_skipped(world):
     assert _row(world, sid)[0] is StageStatus.SKIPPED, _row(world, sid)
 
 
-@pytest.mark.xfail(strict=True, reason='🟡 то же через autoflush запроса между fail_stage и commit')
 def test_d_autoflush_session_query_between_fail_and_commit(world):
     """То же без явного flush — на сессии с autoflush=True (так собраны стенды
     tests/test_rollback_running_stages.py; боевой SessionLocal — autoflush=False)."""
     db, sid, gen = _start_task(world)
     _rollback(world, "validated_graph")
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id="task-old")
     db.rollback()
     db.autoflush = True
     stage = db.get(ProcessingStage, sid)
@@ -202,7 +200,6 @@ def test_d_autoflush_session_query_between_fail_and_commit(world):
 
 # ───────────────────────── (e) строка НОВОГО поколения закрыта старой задачей ─────────────────────────
 
-@pytest.mark.xfail(strict=True, reason='🟡 R1: «своя стадия» = любая стадия листа, не своя по id')
 def test_e_stale_task_may_fail_new_generation_stage(world):
     """«Своя стадия» у R1 — любая стадия листа: старая задача закрывает FAILED
     бегущую строку НОВОЙ раскладки, поставленной откатом."""
@@ -211,7 +208,7 @@ def test_e_stale_task_may_fail_new_generation_stage(world):
     new_id = out["layout"]["stage_id"]
     assert _status(world, new_id) is StageStatus.PENDING
 
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id="task-old")
     db.rollback()
     new_stage = db.get(ProcessingStage, new_id)
     fail_stage(new_stage, "written by the stale task")
@@ -230,7 +227,7 @@ def test_c_bulk_mappings_ride_along_with_stage_close(world):
     """bulk_insert_mappings идёт мимо unit of work, flush и do_orm_execute."""
     db, sid, gen = _start_task(world)
     _bump_only(world)
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id="task-old")
     db.rollback()
     stage = db.get(ProcessingStage, sid)
     db.bulk_insert_mappings(Artifact, [dict(
@@ -254,7 +251,7 @@ def test_c_connection_execute_rides_along_with_stage_close(world):
     старая задача возвращает листу статус ERROR после отката."""
     db, sid, gen = _start_task(world)
     _bump_only(world)
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id="task-old")
     db.rollback()
     stage = db.get(ProcessingStage, sid)
     db.connection().execute(text("UPDATE diagrams SET error_message = 'late write'"))
@@ -281,7 +278,7 @@ def test_a_non_layout_final_fail_path_leaves_stage_running(world):
     листа, R1 не срабатывает, set_diagram_error глотает StaleGenerationError."""
     db, sid, gen = _start_task(world, stage_type=StageType.GRAPH_BUILDING)
     _bump_only(world)                 # гонка: откат строку не увидел
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id="task-old")
     stage = db.get(ProcessingStage, sid)
     # дословно worker/tasks/graph.py:446-448
     fail_stage(stage, "boom", "tb")
@@ -297,7 +294,7 @@ def test_a_text_select_disables_r1(world):
     помечает транзакцию «чужой записью», и закрытие своей стадии отклоняется."""
     db, sid, gen = _start_task(world)
     _bump_only(world)
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id="task-old")
     db.rollback()
     stage = db.get(ProcessingStage, sid)
     db.execute(text("SELECT 1"))
@@ -315,7 +312,7 @@ def test_a_savepoint_rolled_back_disables_r1(world):
     """Чужая запись в откатанном savepoint: в БД её нет, но метка остаётся."""
     db, sid, gen = _start_task(world)
     _bump_only(world)
-    guard.bind(str(world["uid"]), gen)
+    guard.bind(str(world["uid"]), gen, task_id="task-old")
     db.rollback()
     stage = db.get(ProcessingStage, sid)
     sp = db.begin_nested()
