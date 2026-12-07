@@ -333,7 +333,10 @@ def test_weights_sha256(tmp_path, caplog):
     p = tmp_path / "best.pt"
     p.write_bytes(b"weights-bytes")
     assert raw_mod.weights_sha256(p) == hashlib.sha256(b"weights-bytes").hexdigest()
+    st0 = p.stat()
     p.write_bytes(b"other-weights")  # перезапись — кэш не врёт
+    # win32: две записи в один тик часов (~16 мс) дают тот же mtime — в жизни веса так быстро не меняют
+    os.utime(p, ns=(st0.st_atime_ns, st0.st_mtime_ns + 1_000_000_000))
     assert raw_mod.weights_sha256(p) == hashlib.sha256(b"other-weights").hexdigest()
     with caplog.at_level("WARNING"):
         assert raw_mod.weights_sha256(tmp_path / "missing.pt") is None
