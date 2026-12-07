@@ -194,6 +194,13 @@ def task_run_layout(self, diagram_uid: str, stage_id: int = None,
             logger.info("[%s] раскладка: дефектов %s -> %s, узлов %d",
                         diagram_uid, stats["defects_before"],
                         stats["defects_after"], len(graph.get("nodes", [])))
+            if stats.get("fold_failed"):
+                logger.warning("[%s] свёртка %s отказала, холст — штатной "
+                               "раскладкой: %s", diagram_uid, stats.get("fold"),
+                               stats["fold_failed"])
+            elif stats.get("fold"):
+                logger.info("[%s] свёртка %s: %.3f с", diagram_uid,
+                            stats["fold"], stats.get("t_fold") or 0.0)
 
         # ─── защита 1: истина не изменилась, пока мы считали ───
         fresh = json.loads(validated_path.read_text(encoding="utf-8"))
@@ -248,14 +255,19 @@ def task_run_layout(self, diagram_uid: str, stage_id: int = None,
         db.commit()
 
 
-        complete_stage(stage, {
+        metrics = {
             "defects_before": stats["defects_before"],
             "defects_after": stats["defects_after"],
             "nodes": len(graph.get("nodes", [])),
             "source_sha": source_sha,
-            "fold": stats.get("fold"),
-            "fold_failed": stats.get("fold_failed"),
-        })
+        }
+        # свёртка vc4 (docs/AUTO_LAYOUT.md, «Свёртка vc4»): имя, отказ (откат на
+        # штатную раскладку) и время — только когда свёртка запрашивалась; при
+        # выключенной (fold="" / FOLD=none) набор ключей как до неё (06e1e74)
+        if "fold" in stats:
+            for k in ("fold", "fold_failed", "t_fold"):
+                metrics[k] = stats.get(k)
+        complete_stage(stage, metrics)
         db.commit()
         logger.info("[%s] холст записан (%d байт)", diagram_uid, size)
         return {"status": "ok", "diagram_uid": diagram_uid,

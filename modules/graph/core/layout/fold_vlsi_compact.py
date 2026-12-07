@@ -43,8 +43,11 @@
 Грани концов планируются заранее (Р5: клапан степени 1–2 — только осевые грани,
 по трубе на грань). Колено между жёсткими точками получает угол L; прочие
 косые после посадки ведёт свой детерминированный ортогональный роутер
-(`fold_vlsi_route`, A* по сетке Ханана) — FINISH="seat": хвост сажает концы по
-модели и страхует, libavoid не зовётся (он неповторим между прогонами).
+(`fold_vlsi_route`, A* по сетке Ханана); libavoid не зовётся (он неповторим
+между прогонами). FINISH="none" (с vc3_v2): хвост «посадка по модели +
+страховка» (`_tail`, тот же порядок, что у "seat" каркаса) и доводка концов
+(`_finalize_ends`) выполняются ВНУТРИ `fold`, каркас `layout._layout_fold`
+своего хвоста не добавляет — выход свёртки окончательный.
 
 Доработка по решениям Максима 05.10 (стенд fold2/vc2):
 * (а) цели — не равномерно растянутый оригинал, а он же, перенесённый картограммой
@@ -3368,7 +3371,7 @@ def _fold_branch(graph, params):
     g2 = copy.deepcopy(g0)
     fold_vlsi_branch.apply_moves(g2, moves, kx, ky)
     out2, st2 = _fold_once(g2, params)
-    out2["graph"] = copy.deepcopy(g0.get("graph"))   # graph.* — как во входе (контракт SPEC §2.2)
+    out2["graph"] = copy.deepcopy(g0.get("graph"))   # graph.* — как во входе (контракт: docs/AUTO_LAYOUT.md, «Свёртка vc4»)
     e1, e2 = fold_vlsi_branch.empty_area(out1, W, H, M), fold_vlsi_branch.empty_area(out2, W, H, M)
     o1, o2 = _overlap_count(out1), _overlap_count(out2)
     d1, d2 = _diag_count(out1), _diag_count(out2)

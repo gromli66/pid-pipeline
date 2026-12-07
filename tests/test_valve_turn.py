@@ -20,6 +20,14 @@ from modules.graph.core.layout.valve_turn import turn_single_valves  # noqa: E40
 from modules.graph.core.seating import reseat_all_endpoints  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _standard_path(monkeypatch):
+    """Р5 и поворот клапана — штатный путь (`valve_turn` после раздвигания):
+    свёртка vc4 (LayoutParams.fold, FOLD) здесь закреплена выключенной —
+    FOLD из окружения прогона не просачивается, стенд зовётся с fold=""."""
+    monkeypatch.delenv("FOLD", raising=False)
+
+
 def _valve(cn, w, h, cx=200.0, cy=100.0, axis="H"):
     n = {"id": "v", "type": "equipment", "class_name": cn, "_axis": axis,
          "centroid": [cy, cx]}
@@ -235,7 +243,7 @@ def test_bench_check_flags_nonaxial_and_names_blocked(tmp_path, monkeypatch):
     import json
     lb = _bench()
     (tmp_path / "tiny.json").write_text(json.dumps(_g()), encoding="utf-8")
-    r = lb.check("tiny", str(tmp_path), with_text=False)
+    r = lb.check("tiny", str(tmp_path), with_text=False, fold="")
     assert (r["turned"], r["valve_ends"], r["valve_in_waist"]) == (1, 1, 1)
     assert r["nonaxial_12"] == [] and r["regressions"] == []
 
@@ -246,7 +254,7 @@ def test_bench_check_flags_nonaxial_and_names_blocked(tmp_path, monkeypatch):
         return dict(real_ve(graph, exempt), **{key: ["v/e"]})
 
     monkeypatch.setattr(lb, "valve_ends", fake_ve)
-    r = lb.check("tiny", str(tmp_path), with_text=False)
+    r = lb.check("tiny", str(tmp_path), with_text=False, fold="")
     assert r["regressions"] == ["неосевой вход клапана степени 1–2"]
 
     def blocked_layout(g, p, stages=None):
@@ -255,5 +263,5 @@ def test_bench_check_flags_nonaxial_and_names_blocked(tmp_path, monkeypatch):
         return out, st
 
     monkeypatch.setattr(lb, "layout", blocked_layout)
-    r = lb.check("tiny", str(tmp_path), with_text=False)
+    r = lb.check("tiny", str(tmp_path), with_text=False, fold="")
     assert r["nonaxial_blocked"] == ["v/e"] and r["regressions"] == []

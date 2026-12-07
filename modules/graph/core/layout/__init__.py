@@ -21,6 +21,7 @@ SOLUTION.md`; порядок интеграции — `docs/planning/AUTO_LAYOUT
 from __future__ import annotations
 
 import logging
+import math
 from copy import deepcopy
 
 from . import _shapes, axial, spread, valve_turn
@@ -32,11 +33,16 @@ from ..seating import reseat_all_endpoints, straighten_unrouted
 __all__ = ["layout", "LayoutParams"]
 
 _log = logging.getLogger(__name__)
-# Отказы свёртки, при которых задача не падает, а уходит на штатный путь (холст всё равно будет).
-# Узкий список: ошибки данных и решателя; таймаут Celery (SoftTimeLimitExceeded) и прерывания
-# сюда не входят — их обрабатывает воркер.
-_FOLD_ERRORS = (RuntimeError, ValueError, KeyError, IndexError, TypeError, AttributeError,
-                ArithmeticError, MemoryError, ImportError)
+# Отказы свёртки, при которых задача не падает, а уходит на штатный путь по
+# нетронутому входу (холст всё равно будет), причина — в stats["fold_failed"]
+# и в лог. Узкий список: ошибки данных и решателя, неверное имя (ValueError),
+# отсутствующий модуль (ImportError), нехватка памяти под растр/LP свёртки
+# (MemoryError: numpy отказывает в выделении массива; штатному пути этот
+# растр не нужен). Таймаут Celery (SoftTimeLimitExceeded), прерывания и
+# прочее сюда НЕ входят — их обрабатывает воркер (docs/AUTO_LAYOUT.md,
+# «Свёртка vc4»).
+_FOLD_ERRORS = (RuntimeError, ValueError, KeyError, IndexError, TypeError,
+                AttributeError, ArithmeticError, MemoryError, ImportError)
 
 _AUTO = object()   # сентинел: построить ShapeIndex самому (None — валидное
                    # значение «считать по габаритам», поэтому не годится)
@@ -133,20 +139,32 @@ def place(graph, params=None, shapes=_AUTO):
     return stats
 
 
-def _fold_module(p):
-    """Модуль свёртки (docs/AUTO_LAYOUT.md, «Свёртка vc4») или None — штатный путь.
-
-    Имя: `params.fold` (по умолчанию — свёртка, см. LayoutParams.fold);
-    переменная окружения FOLD, если задана, его переопределяет ("none" —
-    выключатель на случай отката, как в бою). "" / "none" — штатный путь.
-    Модуль — только `layout/fold_<имя>.py` из дерева: произвольный файл по пути
-    из окружения не грузится.
-    """
-    import importlib
+def _fold_name(p):
+    """Имя свёртки: непустая FOLD из окружения, иначе `params.fold`. "" — не задана."""
     import os
 
     name = (os.environ.get("FOLD") or "").strip()   # пустой FOLD = «не задан»
-    name = name or (p.fold or "").strip()
+    return name or (p.fold or "").strip()
+
+
+def _fold_requested(p):
+    """Свёртка запрошена (имя не "" и не "none") — путь через `_fold_module`."""
+    return _fold_name(p) not in ("", "none")
+
+
+def _fold_module(p):
+    """Модуль свёртки (docs/AUTO_LAYOUT.md, «Свёртка vc4»); None — штатный путь.
+
+    Имя: `params.fold` (`LayoutParams.fold`); переменная окружения FOLD,
+    если задана и не пуста, его переопределяет ("none" — выключатель на случай
+    отката). "" / "none" — штатный путь. Модуль — только `layout/fold_<имя>.py`
+    из дерева: произвольный файл по пути из окружения не грузится. Неверное
+    имя — ValueError, нет модуля — ImportError (оба в _FOLD_ERRORS: зовётся
+    под `try` в `layout`).
+    """
+    import importlib
+
+    name = _fold_name(p)
     if name in ("", "none"):
         return None
     if not name.isidentifier():
@@ -161,6 +179,61 @@ def _strip_fold_keys(graph):
         for it in coll:
             for k in [k for k in it if str(k).startswith("_fold")]:
                 del it[k]
+
+
+_GEOM_NODE = ("centroid", "bbox", "segmentation")
+_GEOM_EDGE = ("source_point", "target_point")
+
+
+def _finite_numbers(v):
+    """Плоский или вложенный список — только конечные числа (bool — не число)."""
+    if isinstance(v, (list, tuple)):
+        return all(_finite_numbers(x) for x in v)
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v))
+
+
+def _check_fold_contract(orig, graph):
+    """Контракт выхода свёртки (docs/AUTO_LAYOUT.md, «Свёртка vc4»): id,
+    порядок, классы и типы узлов, id, порядок и концы рёбер, `graph.*` — как
+    во входе; геометрия — конечные числа. Нарушение — RuntimeError (в
+    `_FOLD_ERRORS`: откат на штатный путь), а не молча в холст (red-team
+    п. 32: потерянный узел или NaN доезжали до файла холста)."""
+    def nodes_key(g):
+        return [(n.get("id"), n.get("class_name"), n.get("type"))
+                for n in g.get("nodes") or []]
+
+    def edges_key(g):
+        return [(e.get("id"), e.get("source"), e.get("target"))
+                for e in edges(g)]
+
+    bad = []
+    if nodes_key(graph) != nodes_key(orig):
+        bad.append("узлы (id, порядок, класс, тип)")
+    if edges_key(graph) != edges_key(orig):
+        bad.append("рёбра (id, порядок, концы)")
+    if graph.get("graph") != orig.get("graph"):
+        bad.append("graph.*")
+    if bad:   # без совпадения состава поэлементная сверка геометрии бессмысленна
+        raise RuntimeError("fold: нарушен контракт выхода — " + "; ".join(bad))
+
+    def spoiled(after, before, keys):
+        # геометрия, испорченная свёрткой: во входе была числами (или её не
+        # было), на выходе — не числа. Вход, битый сам по себе (поле не
+        # числами, иной формат), — не вина свёртки и не повод для отката.
+        return [k for k in keys
+                if after.get(k) is not None and not _finite_numbers(after[k])
+                and (before.get(k) is None or _finite_numbers(before[k]))]
+
+    for n, n0 in zip(graph.get("nodes") or [], orig.get("nodes") or []):
+        for k in spoiled(n, n0, _GEOM_NODE):
+            bad.append(f"узел {n.get('id')}: {k} — не конечные числа")
+    for e, e0 in zip(edges(graph), edges(orig)):
+        for k in spoiled(e, e0, _GEOM_EDGE + ("waypoints",)):
+            bad.append(f"ребро {e.get('id')}: {k} — не конечные числа")
+    if bad:
+        raise RuntimeError("fold: нарушен контракт выхода — "
+                           + "; ".join(bad[:5]))
 
 
 def _layout_fold(graph, p, mod, stages):
@@ -183,6 +256,7 @@ def _layout_fold(graph, p, mod, stages):
     graph = out if out is not None else graph
     t_fold = time.perf_counter() - t0
     _strip_fold_keys(graph)
+    _check_fold_contract(orig, graph)
     base = deepcopy(graph)
     if stages is not None:
         stages["orig"] = deepcopy(orig)
@@ -211,7 +285,8 @@ def _layout_fold(graph, p, mod, stages):
                 break
     after = len(spread.defects(graph, nodes_by_id(graph), p.floor))
     return graph, {"defects_before": before, "defects_after": after,
-                   "fold": getattr(mod, "__name__", "?"), "finish": finish,
+                   "fold": _fold_name(p), "fold_failed": None,
+                   "finish": finish,
                    "fold_stats": fold_stats, "t_fold": round(t_fold, 3),
                    "routing": routing_stats, "straightened": straightened,
                    "ports_yielded": yielded}
@@ -226,40 +301,38 @@ def layout(graph, params=None, stages=None):
     `orig` (вход, до раскладки) и `placed` (после расстановки, до
     раздвигания). Нужны приёмке `tools/layout_bench.py`: все запреты
     сравниваются с базой входа, а не с нулём, поэтому база должна быть под
-    рукой. На результат не влияет.
+    рукой. На результат не влияет. При свёртке `placed` — выход свёртки до
+    общего хвоста.
 
-    Свёртка: `params.fold` (по умолчанию "" — выключено; FOLD=<имя>|none в
-    окружении переопределяет) — свёртка растра в лист вместо расстановки и
+    Свёртка: `params.fold` (FOLD=<имя>|none в окружении, если не пуста,
+    переопределяет) — свёртка растра в лист вместо расстановки и
     раздвигания (`_layout_fold`, docs/AUTO_LAYOUT.md, «Свёртка vc4»). Отказ свёртки
     (_FOLD_ERRORS) — откат на штатный путь, причина — в stats["fold_failed"].
     """
     p = params or LayoutParams()
     _apply(p)
-    mod = _fold_module(p)
-    fold_failed = None
-    if mod is not None:
-        keep = deepcopy(graph)
-        try:
-            g2, st = _layout_fold(graph, p, mod, stages)
-        except _FOLD_ERRORS as exc:
-            # отказ свёртки — не отказ задачи: штатный путь по нетронутому входу, причина — в лог
-            # и в stats (воркер кладёт её в метрики стадии)
-            _log.error("свёртка %s упала, откат на штатную раскладку: %s: %s",
-                       getattr(mod, "__name__", "?"), type(exc).__name__, exc, exc_info=True)
-            fold_failed = f"{type(exc).__name__}: {exc}"[:300]
-            graph.clear()
-            graph.update(keep)
-            if stages is not None:
-                stages.clear()
-        else:
-            if g2 is not graph:          # контракт «тот же объект» для вызывающих
-                graph.clear()
-                graph.update(g2)
-            return graph, st
-    graph, st = _layout_standard(graph, p, stages)
-    if fold_failed is not None:
-        st["fold"] = getattr(mod, "__name__", "?")
-        st["fold_failed"] = fold_failed
+    if not _fold_requested(p):
+        return _layout_standard(graph, p, stages)
+    keep = deepcopy(graph)
+    try:
+        g2, st = _layout_fold(graph, p, _fold_module(p), stages)
+    except _FOLD_ERRORS as exc:
+        # отказ свёртки — не отказ задачи: штатный путь по нетронутому входу,
+        # причина — в лог и в stats (воркер кладёт её в метрики стадии)
+        name = _fold_name(p)
+        _log.error("свёртка %r упала, откат на штатную раскладку: %s: %s",
+                   name, type(exc).__name__, exc, exc_info=True)
+        graph.clear()
+        graph.update(keep)
+        if stages is not None:
+            stages.clear()
+        graph, st = _layout_standard(graph, p, stages)
+        st["fold"] = name
+        st["fold_failed"] = f"{type(exc).__name__}: {exc}"[:300]
+        return graph, st
+    if g2 is not graph:                  # контракт «тот же объект» для вызывающих
+        graph.clear()
+        graph.update(g2)
     return graph, st
 
 
