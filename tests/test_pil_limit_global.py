@@ -100,7 +100,9 @@ def test_limit_lifted_for_upload_storage_graph(pkg):
     env = dict(os.environ, DATABASE_URL="postgresql+asyncpg://u:p@127.0.0.1:1/x")
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                          timeout=180, cwd=str(REPO), env=env)
-    if res.returncode != 0 and "ModuleNotFoundError" in res.stderr and pkg.startswith("worker"):
+    # пакеты воркера и сборщик графа (matplotlib) — не в окружении набора (api+ui+dev)
+    if res.returncode != 0 and "ModuleNotFoundError" in res.stderr and (
+            pkg.startswith("worker") or "matplotlib" in res.stderr):
         pytest.skip(f"{pkg}: нет зависимостей воркера в окружении: {res.stderr[-300:]}")
     assert res.returncode == 0, res.stderr[-2000:]
     assert res.stdout.strip().splitlines()[-1] == str(16000 * 16000)

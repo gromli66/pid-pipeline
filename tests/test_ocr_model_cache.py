@@ -273,6 +273,7 @@ def test_merge_overlap_ordered_equal(seed, kind):
     assert [type(v) for b in new for v in b] == [type(v) for b in old for v in b]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="на win32 подмену «тот же размер + mtime» не видно: st_ctime на NTFS — время создания, inode при записи на месте прежний; сервер и воркер — Linux (сводка роя 07.12)")
 def test_red_team_cp_p_same_size_same_mtime_reloads(pc, tmp_path):
     """Red-team П45: веса подменены `cp -p`-ом/rsync — размер и mtime прежние → всё равно перечитать."""
     img, model = _files(tmp_path)

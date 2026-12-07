@@ -166,7 +166,8 @@ def test_jpeg_reupload_becomes_image_png(sheet):
     assert (orig / "image.png").read_bytes() == expected
     assert not (orig / "image.jpg").exists()
     art = db.artifacts[ArtifactType.ORIGINAL_IMAGE]
-    assert (art.file_path, art.file_size, art.mime_type) == (
+    # save_file отдаёт str(Path) — на win32 разделитель «\» (так с первого коммита)
+    assert (art.file_path.replace("\\", "/"), art.file_size, art.mime_type) == (
         f"{UID}/original/image.png", len(expected), "image/png")
     assert (db.diagram.image_width, db.diagram.image_height) == dims
     assert db.diagram.status == DiagramStatus.UPLOADED
@@ -177,7 +178,7 @@ def test_reupload_creates_missing_artifact_row(sheet):
     del db.artifacts[ArtifactType.ORIGINAL_IMAGE]
     _reupload(db, _png((9, 9, 9)), "x.png")
     art = db.artifacts[ArtifactType.ORIGINAL_IMAGE]
-    assert art.file_path == f"{UID}/original/image.png"
+    assert art.file_path.replace("\\", "/") == f"{UID}/original/image.png"
     assert art.file_size == (orig / "image.png").stat().st_size
 
 

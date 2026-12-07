@@ -124,6 +124,7 @@ _CHILD = textwrap.dedent(r'''
 ''')
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="на win32 подмену «тот же размер + mtime» не видно: st_ctime на NTFS — время создания, inode при записи на месте прежний; сервер и воркер — Linux (сводка роя 07.12)")
 def test_rt_two_processes_see_replaced_weights(tmp_path):
     """Два воркера держат модель; веса подменили поверх (os.replace и cp -p) —
     каждый на следующем листе перечитывает их, sha в метриках = реально загруженный."""

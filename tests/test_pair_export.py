@@ -714,7 +714,8 @@ def test_broken_reason_has_no_machine_paths(storage, tmp_path):
 # Ревью Fable, круг 2 (R2-1): причину собирает код, а не str(exc)
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("name", ["st\\or", "st'or\"x"])
+@pytest.mark.parametrize("name", ["st\\or", pytest.param("st'or\"x", marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="кавычка в имени папки недопустима на win32"))])
 def test_broken_reason_survives_paths_that_repr_escapes(tmp_path, name):
     """R2-1: PIL кладёт путь через %r — с экранированием он не вырезался бы.
 

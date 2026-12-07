@@ -294,7 +294,8 @@ def _binary_mask(path: Path):
     from PIL import Image  # локальный импорт: numpy/Pillow нужны только здесь
     import numpy as np
 
-    Image.MAX_IMAGE_PIXELS = None
+    from modules.pil_limits import apply_pil_pixel_limit
+    apply_pil_pixel_limit()   # потолок 16000² (п. 51), не снятие: процесс общий с тестами
     with Image.open(path) as img:
         # `1` (бит на пиксель) даёт булев массив, `P` — индексы палитры:
         # сравнение «> 127» на них молча вернуло бы пустую маску (red-team
@@ -843,7 +844,8 @@ def image_fingerprint(path: Path) -> tuple[str, int, int]:
     from PIL import Image
     import numpy as np
 
-    Image.MAX_IMAGE_PIXELS = None
+    from modules.pil_limits import apply_pil_pixel_limit
+    apply_pil_pixel_limit()   # потолок 16000² (п. 51), не снятие: процесс общий с тестами
     with Image.open(path) as img:
         arr = np.ascontiguousarray(np.array(img.convert("L")))
     digest = hashlib.sha256()

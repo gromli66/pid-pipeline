@@ -40,7 +40,7 @@ def test_frame_save_after_rollback_commit_survives(store, monkeypatch):
     monkeypatch.setattr(rollback_api, "dispatch_layout", _no_layout)
     # Отзыв задач у брокера занимает время (в жизни — сеть до Redis).
     monkeypatch.setattr(rollback_api, "revoke_stale_tasks",
-                        lambda ids: time.sleep(0.3))
+                        lambda ids, *a, **k: time.sleep(0.3))  # подпись sw-gen R3: (ids, uid, reason)
 
     async def saver():
         # До коммита отката статус detected — /frame/save ответил бы 400.

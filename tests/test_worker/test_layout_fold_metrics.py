@@ -50,6 +50,15 @@ class FakeDB:
     def query(self, model):
         return FakeQuery(self.diagram if model is Diagram else None)
 
+    def execute(self, stmt):
+        # Сторож поколения (sw-gen, `generation_guard.capture_for_task` и
+        # `check_before_commit`) читает номер листа: лист есть, поколение NULL.
+        from unittest.mock import MagicMock
+        result = MagicMock()
+        result.first.return_value = (None,)
+        result.scalars.return_value.all.return_value = []
+        return result
+
     def add(self, obj):
         self.added.append(obj)
 

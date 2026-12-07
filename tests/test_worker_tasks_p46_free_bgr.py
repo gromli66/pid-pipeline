@@ -65,7 +65,7 @@ def storage(tmp_path, monkeypatch):
 
     def imread(path, *a, **k):
         arr = real_imread(path, *a, **k)
-        if arr is not None and str(path).endswith("original/image.png") and not a:
+        if arr is not None and str(path).replace("\\", "/").endswith("original/image.png") and not a:
             arr = arr.view(_W)
             seen["bgr"] = weakref.ref(arr)
         return arr
