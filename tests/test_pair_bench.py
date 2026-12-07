@@ -59,6 +59,37 @@ def _points(items):
     return {"junctions": [{"x": x, "y": y} for x, y in items], "bridges": []}
 
 
+def _square_mask(path: Path, points, shape=(600, 600), size=9, rgba=False):
+    """Маска перекрёстков так, как её растеризуют воркер и редактор:
+    закрашенный квадрат `size` вокруг каждой точки `(x, y)`."""
+    import numpy as np
+    from PIL import Image
+
+    arr = np.zeros(shape, dtype=np.uint8)
+    half = size // 2
+    for x, y in points:
+        arr[y - half:y + half + 1, x - half:x + half + 1] = 255
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if rgba:                     # редактор клиента возвращает RGBA
+        rgba_arr = np.zeros(shape + (4,), dtype=np.uint8)
+        rgba_arr[..., 3] = 255
+        rgba_arr[..., :3] = arr[..., None]
+        Image.fromarray(rgba_arr, mode="RGBA").save(path)
+    else:
+        Image.fromarray(arr).save(path)
+
+
+def _junction_masks(diagram: Path, before, after, br_before=(), br_after=(),
+                    shape_after=(600, 600)):
+    j = diagram / "junction"
+    _square_mask(j / "junction_mask.png", before)
+    _square_mask(j / "bridge_mask.png", br_before)
+    _square_mask(j / "junction_mask_validated.png", after, shape=shape_after,
+                 rgba=True)
+    _square_mask(j / "bridge_mask_validated.png", br_after, shape=shape_after,
+                 rgba=True)
+
+
 @pytest.fixture()
 def storage(tmp_path):
     """Одна диаграмма со всеми парами, кроме масок (те собираются отдельно)."""
@@ -73,10 +104,9 @@ def storage(tmp_path):
                   (2, 0.305000, 0.300000, 0.020000, 0.020000),
                   (5, 0.700000, 0.700000, 0.020000, 0.020000),
                   (9, 0.900000, 0.900000, 0.020000, 0.020000)]))   # дорисован
-    _write(diagram / "junction" / "points.json",
-           _points([(100, 100), (200, 200), (300, 300)]))
-    _write(diagram / "junction" / "points_validated.json",
-           _points([(100, 100), (203, 200), (400, 400)]))
+    _junction_masks(diagram, [(100, 100), (200, 200), (300, 300)],
+                    [(100, 100), (203, 200), (400, 400)],
+                    br_before=[(500, 500)], br_after=[(500, 500), (50, 550)])
     _write(diagram / "graph" / "graph.json",
            _graph([_node("n1", 100.0, 100.0)], []))
     _write(diagram / "graph" / "graph_validated.json",
@@ -135,17 +165,59 @@ def test_detection_counts_edits_and_ignores_rounding_noise(storage):
 def test_junction_move_add_and_remove(storage):
     row = _row(storage, "junction")
 
+    assert (row["before"], row["after"]) == (3, 3)
     assert (row["added"], row["removed"], row["moved"]) == (1, 1, 1)
+    assert (row["br_added"], row["br_removed"], row["br_moved"]) == (1, 0, 0)
     assert row["origin_shift"] == 0
+    assert row["shape_mismatch"] == 0
+
+
+def test_junction_pair_reads_masks_not_points(tmp_path):
+    """Ф1-Д.5: точки оператора равны выдаче автомата, а маску он правил.
+
+    Граф строится из `*_mask_validated.png` (`worker/tasks/graph.py`), а
+    `points_validated.json` почти всегда равен `points.json` — пара по
+    точкам показывала «0 правок». Правка маски обязана быть видна.
+    """
+    diagram = tmp_path / "jmask001-0000-0000-0000-000000000000"
+    same = [(100, 100), (200, 200)]
+    _write(diagram / "junction" / "points.json", _points(same))
+    _write(diagram / "junction" / "points_validated.json", _points(same))
+    _junction_masks(diagram, same, same + [(300, 300)])   # дорисован кистью
+
+    row = pair_bench.collect(tmp_path)["rows"]["jmask001"]["junction"]
+
+    assert row["added"] == 1
+    assert (row["removed"], row["moved"]) == (0, 0)
+    assert row["px_added"] == 81                           # квадрат 9×9
+
+
+def test_junction_pair_needs_all_four_masks(tmp_path):
+    """Нет маски мостов оператора — пары нет (граф без неё не строится)."""
+    diagram = tmp_path / "jmask002-0000-0000-0000-000000000000"
+    _junction_masks(diagram, [(100, 100)], [(100, 100)])
+    (diagram / "junction" / "bridge_mask_validated.png").unlink()
+
+    assert "jmask002" not in pair_bench.collect(tmp_path)["rows"]
+
+
+def test_junction_masks_of_different_size_are_flagged_not_crashed(tmp_path):
+    diagram = tmp_path / "jmask003-0000-0000-0000-000000000000"
+    _junction_masks(diagram, [(100, 100)], [(100, 100)],
+                    shape_after=(700, 650))
+
+    row = pair_bench.collect(tmp_path)["rows"]["jmask003"]["junction"]
+
+    assert row["shape_mismatch"] == 1
+    assert (row["added"], row["removed"], row["moved"]) == (0, 0, 0)
+    assert (row["px_added"], row["px_removed"]) == (0, 0)  # пиксели несравнимы
 
 
 def test_whole_sheet_shift_is_reported_instead_of_fake_edits(tmp_path):
     """Перенос листа целиком — не правки оператора, а разные обрезки."""
     diagram = tmp_path / "shift0001-0000-0000-0000-000000000000"
     before = [(100, 100), (200, 200), (300, 300), (400, 400)]
-    _write(diagram / "junction" / "points.json", _points(before))
-    _write(diagram / "junction" / "points_validated.json",
-           _points([(x + 26, y - 21) for x, y in before]))
+    _junction_masks(diagram, before, [(x + 26, y - 21) for x, y in before])
 
     row = pair_bench.collect(tmp_path)["rows"]["shift000"]["junction"]
 
