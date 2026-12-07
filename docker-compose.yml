@@ -279,6 +279,11 @@ services:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - OCR_WHITEN=${OCR_WHITEN:-0}
       - YOLO_CONFIG_DIR=/tmp/Ultralytics
+      # Потоки torch/OpenMP: по умолчанию — все ядра, а ручной запрос обычно идёт
+      # ПАРАЛЛЕЛЬНО авто-OCR листа; два полных набора потоков на CPU-сервере
+      # тормозят оба. Число не замерено (п. 35) — подбирать на сервере.
+      - OMP_NUM_THREADS=${OCR_MANUAL_THREADS:-4}
+      - MKL_NUM_THREADS=${OCR_MANUAL_THREADS:-4}
     volumes:
       - ./worker:/app/worker
       - ./modules:/app/modules
@@ -289,6 +294,8 @@ services:
       - ./models/ocr/hf_cache:/models/ocr/hf_cache
     # Живость — ответ своего узла на ping через брокер. Главный процесс отвечает,
     # даже пока дочерний считает, так что занятый воркер здоровым и остаётся.
+    # Статус информационный: docker unhealthy-контейнер сам не перезапускает,
+    # его читает tools/deploy_check.sh.
     healthcheck:
       test: ["CMD-SHELL", "celery -A worker.celery_app inspect ping -d ocr_manual@$$HOSTNAME --timeout 10 >/dev/null"]
       interval: 60s

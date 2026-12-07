@@ -412,7 +412,7 @@ celery -A worker.celery_app inspect registered
 API уже есть (`STATUS_MACHINE.md §6`). Правок оператора при этом ноль — прогон
 измеряет машину.
 
-Нужен полный P&ID-стек (это **6 сервисов** P&ID в `docker-compose.yml`,
+Нужен полный P&ID-стек (сервисы P&ID из `docker-compose.yml`,
 остальные — CVAT; CVAT нужен: этап приёмки bbox идёт через него):
 
 ```bash

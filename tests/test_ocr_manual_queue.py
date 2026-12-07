@@ -17,6 +17,7 @@
 import ast
 import asyncio
 import uuid
+import warnings
 from pathlib import Path
 
 import pytest
@@ -79,8 +80,18 @@ def test_manual_task_options():
     assert task.track_started is True
 
 
+def test_broker_window_scanner_sees_the_real_limit():
+    """Статический сканер окна брокера читает лимит ручной задачи верно."""
+    import worker.tasks.ocr  # noqa: F401
+    from tools.redelivery_bench import task_time_limits
+
+    assert task_time_limits()[OCR_MANUAL_TASK] == celery_app.tasks[OCR_MANUAL_TASK].time_limit
+
+
 def _string_constants(path: Path):
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    with warnings.catch_warnings():  # чужие `\p` в строках репозитория — не наш шум
+        warnings.simplefilter("ignore")
+        tree = ast.parse(path.read_text(encoding="utf-8"))
     return [n for n in ast.walk(tree)
             if isinstance(n, ast.Constant) and isinstance(n.value, str)]
 
@@ -155,6 +166,25 @@ def test_manual_service_has_healthcheck(manual):
     assert f"-d {node}@$$HOSTNAME" in test, "healthcheck пингует не тот узел"
     for key in ("interval", "timeout", "retries"):
         assert key in hc
+
+
+#: Переменные авто-OCR, которые ручному пути не нужны (детекции в нём нет).
+AUTO_ONLY_ENV = {"SKIP_SURYA_CROPS", "TEXT_YOLO_WEIGHTS"}
+AUTO_ONLY_VOLUMES = {"./models/text_detect:/models/text_detect:ro"}
+
+
+def test_manual_and_auto_ocr_share_configuration(manual, services):
+    """Окружение и тома скопированы с worker_ocr — расхождение даст разный текст
+    в ручном и авто-режиме (OCR_WHITEN, батчи, устройство, кэши моделей)."""
+    auto = services[AUTO_SERVICE]
+    manual_env = set(manual["environment"])
+    for e in auto["environment"]:
+        if e.split("=", 1)[0] not in AUTO_ONLY_ENV:
+            assert e in manual_env, f"worker_ocr_manual разошёлся с worker_ocr: {e}"
+    manual_vols = set(manual["volumes"])
+    for v in auto["volumes"]:
+        if v not in AUTO_ONLY_VOLUMES:
+            assert v in manual_vols, f"том worker_ocr не смонтирован в ручном: {v}"
 
 
 def test_manual_service_sees_surya_weights_and_sheets(manual, services):
@@ -283,8 +313,8 @@ def test_timeout_revokes_task_and_explains(broker, state, phrase):
     assert exc.value.status_code == 504
     assert phrase in exc.value.detail
     assert str(TIMEOUT_S) in exc.value.detail
-    # Отзыв без terminate: убийство дочернего процесса стоило бы перезагрузки Surya.
-    assert broker["result"].revoked == [{}]
+    # Начатую — сигналом мягкого лимита: SIGTERM убил бы процесс и Surya в нём.
+    assert broker["result"].revoked == [{"terminate": True, "signal": "SIGUSR1"}]
 
 
 def test_expired_by_worker_is_the_same_refusal(broker):
@@ -293,7 +323,7 @@ def test_expired_by_worker_is_the_same_refusal(broker):
         _call()
     assert exc.value.status_code == 504
     assert "не начато" in exc.value.detail
-    assert broker["result"].revoked == [{}]
+    assert broker["result"].revoked == [{"terminate": True, "signal": "SIGUSR1"}]
 
 
 def test_timeout_with_dead_broker_still_answers(broker):
@@ -312,6 +342,7 @@ def test_dead_broker_on_dispatch_is_503(broker):
         _call()
     assert exc.value.status_code == 503
     assert "брокер" in exc.value.detail
+    assert "broker down" not in exc.value.detail, "сырая ошибка брокера ушла оператору"
 
 
 def test_task_failure_is_500(broker):

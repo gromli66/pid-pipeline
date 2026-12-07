@@ -210,13 +210,19 @@ def task_time_limits() -> dict[str, int]:
         for dec in re.finditer(r"@celery_app\.task\(", src):
             head = src[dec.start():src.index("\ndef ", dec.start())]
             name = re.search(r'\bname=(?:"([^"]+)"|([A-Z][A-Z0-9_]*))', head)
-            limit = re.search(r"[^_]\btime_limit=(\w+)(?:\s*\+\s*([0-9]+))?", head)
+            limit = re.search(r"[^_]\btime_limit=([^,)\n]+)", head)
             if not (name and limit):
                 continue
             task = name.group(1) or consts[name.group(2)]
-            raw = limit.group(1)
+            expr = limit.group(1).split("#", 1)[0].strip()
+            m = re.fullmatch(r"(\w+)(?:\s*\+\s*([0-9]+))?", expr)
+            if m is None:
+                # Молча взять первое слово (`60 * 60` → 60) — значит пропустить
+                # нарушение окна брокера; лучше упасть и научить сканер.
+                raise ValueError(f"{path.name}: {task}: time_limit={expr!r} не разобран")
+            raw = m.group(1)
             value = int(raw) if raw.isdigit() else int(consts[raw])
-            out[task] = value + int(limit.group(2) or 0)
+            out[task] = value + int(m.group(2) or 0)
     return out
 
 

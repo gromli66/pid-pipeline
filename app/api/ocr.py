@@ -733,7 +733,8 @@ async def recognize_ocr_boxes(
     except Exception as e:
         logger.error("[%s] manual OCR dispatch failed: %s", uid, e, exc_info=True)
         raise HTTPException(status_code=503, detail=(
-            f"Не удалось поставить ручное распознавание в очередь (брокер недоступен): {e}"))
+            "Не удалось поставить ручное распознавание в очередь: брокер задач "
+            "недоступен. Повторите позже или сообщите администратору."))
 
     try:
         items = await asyncio.to_thread(
@@ -753,15 +754,18 @@ async def recognize_ocr_boxes(
 def _revoke_manual_ocr(async_result, uid) -> str:
     """Отозвать просроченную ручную задачу (п. 21) и сказать оператору, почему.
 
-    Без `terminate`: начатая задача без побочных эффектов досчитает в пределах
-    своего `time_limit`, а убийство дочернего процесса стоило бы перезагрузки
-    Surya (п. 45) следующему запросу. Не начатую воркер снимет при выдаче —
+    Начатую — останавливаем сигналом мягкого лимита (SIGUSR1): billiard
+    поднимает в ней `SoftTimeLimitExceeded`, дочерний процесс и Surya в его
+    памяти (п. 45) живы. SIGTERM (дефолт `terminate`) убил бы процесс и кэш.
+    Иначе досчитывающая впустую задача держит единственный слот сервиса, и
+    следующие запросы получают отказ каскадом (ревью п. 21). Повторной доставки
+    нет: у задачи `acks_late=False`. Не начатую воркер снимет при выдаче —
     по отзыву или по сроку `expires`, что наступит раньше.
     """
     from worker.celery_app import OCR_MANUAL_TIMEOUT_S
 
     try:
-        async_result.revoke()
+        async_result.revoke(terminate=True, signal="SIGUSR1")
     except Exception:  # брокер умер — сообщение всё равно истечёт по expires
         logger.warning("[%s] manual OCR revoke failed, task %s", uid,
                        async_result.id, exc_info=True)
@@ -777,7 +781,8 @@ def _revoke_manual_ocr(async_result, uid) -> str:
                 f"сервис ручного OCR (worker_ocr_manual) не запущен или занят. "
                 f"Повторите позже или сообщите администратору.")
     if state == "STARTED":
-        return (f"Ручное распознавание не уложилось в {OCR_MANUAL_TIMEOUT_S} с, результат отброшен. "
+        return (f"Ручное распознавание не уложилось в {OCR_MANUAL_TIMEOUT_S} с (очередь и распознавание) "
+                f"и остановлено. "
                 f"Выделите меньше областей и повторите.")
     return (f"Ответ ручного распознавания не получен за {OCR_MANUAL_TIMEOUT_S} с, "
             f"задача отменена. Повторите позже или сообщите администратору.")
