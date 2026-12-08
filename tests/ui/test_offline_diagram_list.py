@@ -501,6 +501,38 @@ def test_which_failures_mean_lost_connection(window, qapp, code, rechecks):
     assert window.connection_label.text() == UP
 
 
+def test_success_while_red_rechecks_at_once(window, qapp):
+    """Значок красный, а обычный запрос удался — внеочередной `/health`
+    сразу, не ждать планового тика."""
+    window.api.down = True
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == DOWN)
+    assert window.connection_label.text() == DOWN
+    window._connection_timer.stop()          # плановых тиков нет
+    _spin(qapp, 0.2)
+    window.api.down = False
+    window._on_refresh()
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == UP)
+    assert window.connection_label.text() == UP
+
+
+def test_recheck_is_debounced(window, qapp):
+    """Серия отказов связи — внеочередной `/health` не чаще раза в
+    `CONNECTION_RECHECK_S`."""
+    window.CONNECTION_IDLE_S = 3600.0
+    window.CONNECTION_RECHECK_S = 0.6
+    window.api.list_down = True
+    window.api.hang_s = 0.0
+    calls = window.api.health_calls
+    _spin(qapp, 0.7)                         # прошлая проверка — за порогом
+    calls.clear()
+    deadline = time.perf_counter() + 1.0
+    while time.perf_counter() < deadline:
+        window._on_refresh()
+        _spin(qapp, 0.05)
+    _spin(qapp, 0.1)
+    assert 1 <= len(calls) <= 2, f"/health за 1 с при дебаунсе 0.6 с: {len(calls)}"
+
+
 def test_health_period_is_the_timer_period(window, qapp):
     """Плановый `/health` идёт с периодом таймера, а не период + длительность
     проверки (red-team, круг 2: отсчёт от ответа давал «раз в 60 с»)."""
@@ -537,7 +569,7 @@ def test_startup_checks_at_once_and_fallback_projects_do_not_paint_green(
     его не зеленит (red-team, круг 2)."""
     api = FakeAPI()
     api.down = True
-    api.hang_s = 0.2
+    api.hang_s = 1.5                         # отказ списка — позже проверки
     monkeypatch.setattr(mw, "APIClient", lambda *a, **k: api)
     monkeypatch.setattr(mw, "StatusProvider", FakeStatusProvider)
     monkeypatch.setattr(dl, "QMessageBox", FakeMsgBox)
@@ -552,7 +584,10 @@ def test_startup_checks_at_once_and_fallback_projects_do_not_paint_green(
         _spin(qapp, 2.0, until=lambda: win.connection_label.text() == DOWN)
         assert win.connection_label.text() == DOWN
         assert time.perf_counter() - t0 < 1.0
-        _spin(qapp, 1.0)                     # проекты и список ответили
+        assert api.list_calls == 0 or win.diagram_list.is_loading(), (
+            "значок покраснел не по стартовой проверке, а после отказа списка")
+        _spin(qapp, 3.0, until=lambda: not win.diagram_list.is_loading())
+        _spin(qapp, 0.3)                     # проекты и список ответили
         assert win._projects, "проекты не загрузились"
         assert seq == [False], f"значок мигал: {seq}"
     finally:
@@ -638,11 +673,13 @@ def test_close_window_with_load_in_flight_drops_the_answer(window, qapp):
     loaded = []
     window.diagram_list.list_loaded.connect(lambda e: loaded.append(e))
 
+    window._recheck_timer.start(60_000)      # внеочередная проверка ждёт
     assert window.close(), "окно не закрылось"
     window.api.release.set()
     thread.join(5.0)
     assert not thread.is_alive()
     _spin(qapp, 0.3)
+    assert not window._recheck_timer.isActive(), "внеочередная проверка жива"
     assert emitted == [], "нить испустила ответ после закрытия окна"
     assert loaded == [], f"ответ дошёл до закрытого окна: {loaded}"
     # Остальной фон окна тоже погашен: таймер связи стоит, запросы не уходят.
