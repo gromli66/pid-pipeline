@@ -2,6 +2,7 @@
 P&ID Pipeline API - FastAPI Application.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Depends
 from fastapi.concurrency import run_in_threadpool
@@ -56,6 +57,15 @@ async def global_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
+#: Потолок Celery ping внутри `/health`, с. Сам ping ждёт воркеров 2 с, но
+#: при лежащем брокере kombu добавляет свои попытки соединения (замер
+#: red-team: ответ `/health` за 6,3 с). Клиент ждёт `/health` 5 с
+#: (`APIClient.HEALTH_TIMEOUT_S`) и считал бы живой API мёртвым — поэтому
+#: сервер отвечает не дольше потолка: брокер не ответил — `redis: unhealthy`,
+#: статус `degraded` (API жив). Нить ping дорабатывает в пуле сама.
+HEALTH_PING_BUDGET_S = 3.0
+
+
 # Health
 @app.get("/health", tags=["Health"])
 async def health_check(db: AsyncSession = Depends(get_async_db)):
@@ -75,8 +85,13 @@ async def health_check(db: AsyncSession = Depends(get_async_db)):
     # `/health`. Поэтому — в пуле нитей.
     try:
         from worker.celery_app import celery_app
-        result = await run_in_threadpool(celery_app.control.ping, timeout=2)
+        result = await asyncio.wait_for(
+            run_in_threadpool(celery_app.control.ping, timeout=2),
+            timeout=HEALTH_PING_BUDGET_S)
         checks["redis"] = "healthy" if result else "no workers"
+    except asyncio.TimeoutError:
+        logger.warning(f"/health: Celery ping не уложился в {HEALTH_PING_BUDGET_S} с")
+        checks["redis"] = "unhealthy"
     except (KombuError, RedisError, OSError) as exc:
         # Брокер недоступен (kombu/redis оборачивают отказ связи по-разному).
         # Прочее — дефект, уходит в общий обработчик с трассой.

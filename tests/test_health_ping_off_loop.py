@@ -8,8 +8,11 @@
 Что заперто (тем же способом, что `test_api_offload.py`, п. 41):
 - ping исполняется НЕ в потоке цикла событий, и цикл, пока ping ждёт,
   отвечает другим корутинам;
-- брокер недоступен (`OperationalError` kombu) — `redis: unhealthy`,
-  статус `degraded`, след в логе; неожиданное исключение не глотается.
+- брокер недоступен (`OperationalError` kombu, ошибка redis, `OSError`) —
+  `redis: unhealthy`, статус `degraded`, след в логе; неожиданное исключение
+  не глотается;
+- ping дольше потолка `HEALTH_PING_BUDGET_S` — ответ к потолку, `degraded`
+  (потолок меньше клиентского таймаута `/health`).
 """
 import asyncio
 import threading
@@ -17,6 +20,7 @@ import time
 
 import pytest
 from kombu.exceptions import OperationalError
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 import app.main as main_mod
 from worker.celery_app import celery_app
@@ -70,9 +74,14 @@ def test_celery_ping_runs_off_the_event_loop(monkeypatch):
     assert len(ticks) >= 5, f"цикл событий стоял на ping: тиков {len(ticks)}"
 
 
-def test_broker_down_is_degraded_and_logged(monkeypatch, caplog):
+@pytest.mark.parametrize("exc", [
+    OperationalError("Error 10061 connecting to redis:6379"),
+    RedisConnectionError("Error 10061 connecting to redis:6379"),
+    ConnectionRefusedError(10061, "refused"),
+], ids=["kombu", "redis", "oserror"])
+def test_broker_down_is_degraded_and_logged(monkeypatch, exc):
     def dead_ping(*_a, **_kw):
-        raise OperationalError("Error 10061 connecting to redis:6379")
+        raise exc
 
     monkeypatch.setattr(celery_app.control, "ping", dead_ping)
     warned = []
@@ -81,7 +90,39 @@ def test_broker_down_is_degraded_and_logged(monkeypatch, caplog):
     result, _, _ = _run_with_ticker(main_mod.health_check(db=_FakeDB()))
     assert result["status"] == "degraded"
     assert result["checks"]["redis"] == "unhealthy"
-    assert any("OperationalError" in m for m in warned), warned
+    assert any(type(exc).__name__ in m for m in warned), warned
+
+
+def test_slow_ping_is_cut_by_the_budget(monkeypatch):
+    """Брокер не отвечает дольше потолка — `/health` отвечает к потолку
+    (`degraded`), а не после всех попыток kombu: клиент ждёт `/health`
+    `HEALTH_TIMEOUT_S` и иначе счёл бы живой API мёртвым (red-team, круг 2)."""
+    from ui.services.api_client import APIClient
+
+    gate = threading.Event()
+
+    def hung_ping(*_a, **_kw):
+        gate.wait(5.0)
+        return []
+
+    monkeypatch.setattr(main_mod, "HEALTH_PING_BUDGET_S", 0.3)
+    monkeypatch.setattr(celery_app.control, "ping", hung_ping)
+    warned = []
+    monkeypatch.setattr(main_mod.logger, "warning",
+                        lambda msg, *a, **k: warned.append(msg))
+    t0 = time.perf_counter()
+    try:
+        result, _, _ = _run_with_ticker(main_mod.health_check(db=_FakeDB()))
+    finally:
+        gate.set()
+    took = time.perf_counter() - t0
+    assert took < 1.5, f"/health ждал ping {took:.2f} с при потолке 0.3 с"
+    assert result["status"] == "degraded"
+    assert result["checks"]["redis"] == "unhealthy"
+    assert warned, "срыв потолка без следа в логе"
+    # Боевой потолок с запасом меньше клиентского таймаута `/health`.
+    monkeypatch.undo()
+    assert main_mod.HEALTH_PING_BUDGET_S + 1.0 <= APIClient.HEALTH_TIMEOUT_S
 
 
 def test_unexpected_error_in_ping_is_not_swallowed(monkeypatch):

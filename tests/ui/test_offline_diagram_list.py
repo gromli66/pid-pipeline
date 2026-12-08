@@ -17,10 +17,11 @@
 не отвечает (повторы клиента), затем `APIError` без кода ответа;
 `health_check` отвечает `False`.
 
-Red-team ветки (08.12): значок — по исходам обычных запросов, `/health` —
-только при молчании и не чаще периода; отложенная перезагрузка переживает
-отказ; защита закрытия `OffGuiFetch` (выход клиента, закрытие окна, ответ в
-очереди) — тесты падают, если её снять.
+Red-team ветки (08.12, два круга): значок решает только `/health`; исходы
+обычных запросов лишь зовут внеочередную проверку (с дебаунсом) или
+откладывают плановую; период — от начала проверки; отложенная перезагрузка
+переживает отказ; защита закрытия `OffGuiFetch` (выход клиента, закрытие
+окна, ответ в очереди) — тесты падают, если её снять.
 """
 import os
 import threading
@@ -55,6 +56,8 @@ MAX_LAG_S = float(os.environ.get("A1_MAX_LAG_S", "0.5"))
 CHECK_MS = 50
 #: Молчание обычных запросов, после которого уходит `/health` (в наборе).
 IDLE_S = 0.05
+#: Дебаунс внеочередной проверки (в наборе).
+RECHECK_S = 0.05
 
 UP, DOWN = "🟢 API", "🔴 API недоступен"
 
@@ -71,6 +74,9 @@ class FakeAPI:
     def __init__(self, *args, **kwargs):
         self.base_url = "http://fake"
         self.down = False
+        #: Только список лежит (`None` — как `down`): `/health` жив.
+        self.list_down = None
+        self.health_delay = 0.0
         self.items = [_diagram(1, "старый.png")]
         self.hang_s = HANG_S
         self.release = threading.Event()     # досрочно «разбудить» сервер
@@ -82,11 +88,13 @@ class FakeAPI:
 
     def health_check(self):
         self.health_calls.append(time.perf_counter())
+        if self.health_delay:
+            time.sleep(self.health_delay)
         return not self.down
 
     def list_projects(self):
-        if self.down:
-            raise APIError("Connection failed after 4 attempts: refused")
+        # Как настоящий `APIClient.list_projects`: `APIError` глотается,
+        # отдаётся запасной список — «успех» и при мёртвом API.
         return [{"code": "thermohydraulics", "name": "Термогидравлика"}]
 
     def list_diagrams(self, *a, **kw):
@@ -95,7 +103,8 @@ class FakeAPI:
             self.in_flight += 1
             self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
-            if self.down:
+            down = self.down if self.list_down is None else self.list_down
+            if down:
                 self.release.wait(self.hang_s)
                 raise APIError("Connection failed after 4 attempts: refused")
             return list(self.items)
@@ -206,6 +215,8 @@ def window(qapp, monkeypatch):
     monkeypatch.setattr(mw.MainWindow, "CONNECTION_CHECK_MS", CHECK_MS,
                         raising=False)
     monkeypatch.setattr(mw.MainWindow, "CONNECTION_IDLE_S", IDLE_S,
+                        raising=False)
+    monkeypatch.setattr(mw.MainWindow, "CONNECTION_RECHECK_S", RECHECK_S,
                         raising=False)
 
     win = mw.MainWindow()
@@ -423,59 +434,153 @@ def test_answer_waiting_in_the_queue_is_still_in_flight(qapp):
 
 # ── 4. Значок — по исходам запросов, `/health` — только при молчании ───────
 
-def test_badge_follows_request_outcomes_without_health(window, qapp):
-    """Отказ связи обычного запроса — красный, успех — зелёный; `/health`
-    для этого не нужен (ревью ветки 08.12)."""
-    window.CONNECTION_IDLE_S = 3600.0        # периодической проверки нет
-    window.api.health_calls.clear()
-    window.api.down = True
-    window.api.hang_s = 0.2
-    window._on_refresh()
-    _spin(qapp, 3.0, until=lambda: window.connection_label.text() == DOWN)
-    assert window.connection_label.text() == DOWN, (
-        "отказ связи загрузки списка не перекрасил значок")
+def _track_badge(win):
+    """Переходы значка (True/False) с этого момента."""
+    seq = []
+    orig = win._set_connection
 
-    window.api.down = False
-    window._on_refresh()
-    _spin(qapp, 3.0, until=lambda: window.connection_label.text() == UP)
-    assert window.connection_label.text() == UP
-    assert window.api.health_calls == [], (
-        f"значок шёл через /health: {len(window.api.health_calls)} вызовов")
+    def spy(ok):
+        if ok != win._api_up:
+            seq.append(ok)
+        orig(ok)
+
+    win._set_connection = spy
+    return seq
 
 
-def test_http_error_answer_does_not_turn_badge_red(window, qapp):
-    """Ответ API с ошибкой (5xx) — связь есть, значок не краснеет."""
-    window.CONNECTION_IDLE_S = 3600.0
+def test_request_failure_rechecks_but_only_health_paints_the_badge(window, qapp):
+    """Отказ связи запроса — внеочередной `/health`; значок по его ответу.
 
-    def broken(*a, **kw):
-        raise APIError("Internal server error", 500)
-
-    window.api.list_diagrams = broken
-    window._on_refresh()
-    _spin(qapp, 2.0, until=lambda: _messages(window.status_log))
-    assert _messages(window.status_log)
-    assert window.connection_label.text() == UP
-
-
-def test_periodic_health_only_when_idle_and_not_more_often(window, qapp):
-    """`/health` — не чаще `CONNECTION_IDLE_S` и только без обычных запросов."""
-    idle = 0.3
-    window.CONNECTION_IDLE_S = idle
+    Red-team, круг 2 (б): список таймаутит, а `/health` жив — раньше значок
+    краснел по списку, зеленел по `/health`, «возврат» звал перезагрузку,
+    та падала… — цикл. Теперь значок зелёный, запрос списка один.
+    """
+    window.CONNECTION_IDLE_S = 3600.0        # плановая проверка молчит
+    seq = _track_badge(window)
     calls = window.api.health_calls
     calls.clear()
-    _spin(qapp, 1.6)
-    assert 1 <= len(calls) <= int(1.6 / idle) + 1, (
-        f"/health за 1.6 с при пороге {idle} с: {len(calls)}")
-    gaps = [b - a for a, b in zip(calls, calls[1:])]
-    assert all(g >= idle * 0.9 for g in gaps), f"интервалы /health: {gaps}"
+    before = window.api.list_calls
+    window.api.list_down = True
+    window.api.hang_s = 0.1
+    window._on_refresh()
+    _spin(qapp, 2.0, until=lambda: _messages(window.status_log) and calls)
+    _spin(qapp, 1.0)
+    assert calls, "отказ связи запроса не позвал /health"
+    assert window.connection_label.text() == UP and seq == [], (
+        f"значок шёл по исходу запроса: {seq}")
+    assert window.api.list_calls - before == 1, (
+        f"цикл перезагрузок: {window.api.list_calls - before} запросов")
 
-    # Запросы идут (список перезагружается чаще порога) — /health нет.
+    # API лёг весь — отказ запроса зовёт проверку, она красит.
+    window.api.list_down = None
+    window.api.down = True
+    window._on_refresh()
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == DOWN)
+    assert window.connection_label.text() == DOWN
+
+
+@pytest.mark.parametrize("code,rechecks", [
+    (0, True), (502, True), (504, True), (503, False), (500, False),
+])
+def test_which_failures_mean_lost_connection(window, qapp, code, rechecks):
+    """Нет ответа / 502 / 504 — отказ связи (внеочередной `/health`);
+    503 и 500 отдаёт сам API — он жив, проверки нет, значок зелёный."""
+    window.CONNECTION_IDLE_S = 3600.0
+    calls = window.api.health_calls
+    calls.clear()
+
+    def failing(*a, **kw):
+        raise APIError("отказ", code)
+
+    window.api.list_diagrams = failing
+    window._on_refresh()
+    _spin(qapp, 1.0, until=lambda: _messages(window.status_log) and
+          (calls or not rechecks))
+    _spin(qapp, 0.3)
+    assert bool(calls) is rechecks, f"код {code}: /health {len(calls)} раз"
+    assert window.connection_label.text() == UP
+
+
+def test_health_period_is_the_timer_period(window, qapp):
+    """Плановый `/health` идёт с периодом таймера, а не период + длительность
+    проверки (red-team, круг 2: отсчёт от ответа давал «раз в 60 с»)."""
+    period = 0.3
+    window.CONNECTION_IDLE_S = period
+    window._connection_timer.setInterval(int(period * 1000))
+    window.api.health_delay = 0.1            # проверка идёт заметное время
+    calls = window.api.health_calls
+    _spin(qapp, 0.4)
+    calls.clear()
+    _spin(qapp, 2.0)
+    gaps = [b - a for a, b in zip(calls, calls[1:])]
+    assert len(calls) >= 5, f"/health за 2 с при периоде {period}: {len(calls)}"
+    assert all(period * 0.8 <= g <= period * 1.5 for g in gaps), (
+        f"интервалы /health: {[round(g, 2) for g in gaps]}")
+
+
+def test_no_periodic_health_while_requests_succeed(window, qapp):
+    """Обычные запросы удаются чаще порога — плановый `/health` не нужен."""
+    window.CONNECTION_IDLE_S = 0.3
+    calls = window.api.health_calls
     calls.clear()
     deadline = time.perf_counter() + 1.2
     while time.perf_counter() < deadline:
         window._on_refresh()
         _spin(qapp, 0.1)
     assert calls == [], f"/health при живых запросах: {len(calls)}"
+
+
+def test_startup_checks_at_once_and_fallback_projects_do_not_paint_green(
+        qapp, monkeypatch):
+    """Старт при мёртвом API: значок краснеет сразу (проверка на старте, а не
+    через период), и запасной список проектов — «успех» `list_projects` —
+    его не зеленит (red-team, круг 2)."""
+    api = FakeAPI()
+    api.down = True
+    api.hang_s = 0.2
+    monkeypatch.setattr(mw, "APIClient", lambda *a, **k: api)
+    monkeypatch.setattr(mw, "StatusProvider", FakeStatusProvider)
+    monkeypatch.setattr(dl, "QMessageBox", FakeMsgBox)
+    monkeypatch.setattr(mw.MainWindow, "CONNECTION_CHECK_MS", 600_000,
+                        raising=False)
+    monkeypatch.setattr(mw.MainWindow, "CONNECTION_RECHECK_S", RECHECK_S,
+                        raising=False)
+    win = mw.MainWindow()
+    seq = _track_badge(win)
+    try:
+        t0 = time.perf_counter()
+        _spin(qapp, 2.0, until=lambda: win.connection_label.text() == DOWN)
+        assert win.connection_label.text() == DOWN
+        assert time.perf_counter() - t0 < 1.0
+        _spin(qapp, 1.0)                     # проекты и список ответили
+        assert win._projects, "проекты не загрузились"
+        assert seq == [False], f"значок мигал: {seq}"
+    finally:
+        api.release.set()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_stale_failure_after_return_does_not_flicker_or_reload_twice(window, qapp):
+    """Red-team, круг 2 (в): API лежал, запрос висел; API вернулся — одна
+    перезагрузка; старый запрос упал следом — значок не мигает G→R→G."""
+    seq = _track_badge(window)
+    window.api.down = True
+    window.api.hang_s = 10.0
+    window._on_refresh()
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == DOWN)
+    assert window.connection_label.text() == DOWN
+    window.api.items = [_diagram(9, "вернулся.png")]
+    window.api.down = False
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == UP)
+    calls = window.api.list_calls
+    window.api.release.set()                 # старый запрос падает
+    _spin(qapp, 2.0, until=lambda: _rows(window) == ["вернулся.png"])
+    _spin(qapp, 0.5)
+    assert _rows(window) == ["вернулся.png"]
+    assert seq == [False, True], f"переходы значка: {seq}"
+    assert window.api.list_calls - calls == 1, (
+        f"перезагрузок после возврата: {window.api.list_calls - calls}")
 
 
 # ── 5. Отложенная перезагрузка переживает отказ ───────────────────────────
@@ -540,6 +645,10 @@ def test_close_window_with_load_in_flight_drops_the_answer(window, qapp):
     _spin(qapp, 0.3)
     assert emitted == [], "нить испустила ответ после закрытия окна"
     assert loaded == [], f"ответ дошёл до закрытого окна: {loaded}"
+    # Остальной фон окна тоже погашен: таймер связи стоит, запросы не уходят.
+    assert not window._connection_timer.isActive(), "таймер связи тикает"
+    assert not window._health_fetch.start(), "/health ушёл после закрытия"
+    assert not window._projects_fetch.start(), "проекты ушли после закрытия"
 
 
 class _FakeApp(QObject):
