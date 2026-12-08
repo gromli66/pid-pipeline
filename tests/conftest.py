@@ -119,5 +119,12 @@ def pytest_runtest_teardown(item, nextitem):
     finally:
         path = getattr(item, "path", None)
         if (path is not None and _needs_qt(str(path))
-                and not str(Path(path).resolve()).startswith(_UI_DIR)):
+                and not (str(Path(path).resolve()) + os.sep).startswith(_UI_DIR + os.sep)):
+            # Упавший тест держит свой кадр (а с ним Qt-объекты) в sys.last_*
+            # до call-фазы СЛЕДУЮЩЕГО теста — уборка его не увидела бы, и мусор
+            # достался бы нити чужого набора. Отладчик (--pdb) уже отработал
+            # в call-фазе, так что ссылки здесь больше не нужны.
+            for _name in ("last_type", "last_value", "last_traceback", "last_exc"):
+                if hasattr(sys, _name):
+                    setattr(sys, _name, None)
             _sweep_qt_garbage()
