@@ -85,7 +85,8 @@ def test_timeout_and_expiry_numbers():
     assert OCR_MANUAL_SOFT_LIMIT_S < OCR_MANUAL_TIME_LIMIT_S
     # Задача, начатая к сроку жизни сообщения, кончается (даже жёстким лимитом)
     # не позже, чем API перестаёт ждать — API её прерывать незачем.
-    assert OCR_MANUAL_EXPIRES_S + OCR_MANUAL_TIME_LIMIT_S <= OCR_MANUAL_TIMEOUT_S
+    # Запас ≥3 с — на запись результата после жёсткого лимита на границе.
+    assert OCR_MANUAL_EXPIRES_S + OCR_MANUAL_TIME_LIMIT_S + 3 <= OCR_MANUAL_TIMEOUT_S
 
 
 def _client_timeout_s() -> float:
@@ -406,20 +407,25 @@ def test_recognize_sends_to_manual_queue_with_expiry(broker):
 
 # ── 🟡1: не начато к сроку жизни сообщения — отказ сразу ─────────────────────
 
-def test_not_started_by_expiry_is_refused_fast(broker, monkeypatch):
-    """Воркер занят чужой задачей: сообщение в PENDING дольше срока жизни. API
-    не ждёт 180 с (воркер снимет просроченное лишь после чужой задачи), а
-    отзывает его и сразу отвечает «занят»."""
+@pytest.mark.parametrize("state", ["PENDING", "REVOKED"])
+def test_not_started_by_expiry_is_refused_fast(broker, monkeypatch, state, caplog):
+    """Воркер занят чужой задачей (PENDING) или уже снял сообщение (REVOKED) к сроку
+    жизни. API не ждёт 180 с (воркер снимет просроченное лишь после чужой
+    задачи), а отзывает его, пишет warning и сразу отвечает «занят»."""
     monkeypatch.setattr(celery_mod, "OCR_MANUAL_EXPIRES_S", 0.2)
-    broker["result"] = ar = _AsyncResult(CeleryTimeout("t"), state="PENDING",
+    broker["result"] = ar = _AsyncResult(CeleryTimeout("t"), state=state,
                                          sleep_on_timeout=True)
-    exc, elapsed = _call_timed()
+    with caplog.at_level("WARNING"):
+        exc, elapsed = _call_timed()
     assert exc.status_code == 504
     assert "не начато" in exc.detail and "занят" in exc.detail
     assert str(TIMEOUT_S) not in exc.detail, "ложное «180 с»: ждали ~срок жизни"
     assert elapsed < 0.2 + 2 + 1, elapsed
     assert ar.revoked == [{}]
     assert len(ar.get_timeouts) == 1
+    warn = [r.getMessage() for r in caplog.records
+            if r.levelname == "WARNING" and "not started" in r.getMessage()]
+    assert warn and str(UID) in warn[0] and ar.id in warn[0] and state in warn[0]
 
 
 def test_started_task_is_waited_for_until_deadline(broker):

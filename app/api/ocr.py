@@ -747,6 +747,8 @@ async def recognize_ocr_boxes(
     # берёт его — то есть после конца чужой задачи, — поэтому «не начато к
     # сроку» API решает сам: не STARTED к EXPIRES + 2 с — отказ сразу, а не
     # через 180 с. Начатую — ждём до общего срока: её остановит мягкий лимит.
+    # Известный остаток: задача, стартовавшая сразу после чтения PENDING, получит
+    # отзыв без terminate, отработает до своего лимита, а оператор увидит «занят».
     items = await _collect_manual_ocr(
         async_result, uid, min(OCR_MANUAL_EXPIRES_S + 2, max(1.0, deadline - loop.time())))
     if items is _TIMED_OUT:
