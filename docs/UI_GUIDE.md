@@ -555,6 +555,15 @@ Workflow: Ctrl+Click на equipment centroid → toggle SAM2 polygon. «Apply al
 
 Signal: `confirmed()` — без аргументов.
 
+### 5.9 Галочка «Проверен полностью» (Ф1-Д.3)
+
+`ui/widgets/verified_check.py::VerifiedCheck` — в тулбаре у «Подтвердить»: `CvatTab` (слой
+`detection`), `BaseGraphTab` — обе вкладки графа (`graph`), `OcrBindingTab` (`binding`). При
+открытии вкладки `_open_tab` читает флаг с сервера (`GET /api/diagrams/{uid}/verified`). Галочка —
+намерение: на сервер (`PUT .../verified/{layer}`) она уходит только после прошедшей двери
+«Подтвердить» и только если отличается от серверной (`DiagramWorkspace._commit_verified`, у
+привязки — `OcrBindingTab._on_confirm`). Отказ сервера — строка в статусбаре, не диалог.
+
 ---
 
 ## 6. Редакторы (Editors)

@@ -242,6 +242,12 @@ def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
                 len(result.get("secondary", [])),
             )
 
+            # Ф1-Д.1: снимок «до» привязки — сырой выход OCR (его потом правит
+            # «Слияние блоков» `PUT /ocr/{uid}/result`) + версия кода и sha весов.
+            from app.services import sheet_pairs
+            sheet_pairs.snapshot_before(diagram_uid, "binding", base_path=storage_path,
+                                        extra={"models": loaded_model_info()})
+
             # === Слияние OCR -> общий граф (чистая схема) ===
             # ДО завершения стадии и до коммита артефакта: готовность OCR
             # клиент читает СТРОКОЙ В БД (`has_ocr_result`, `app/api/ocr.py`),

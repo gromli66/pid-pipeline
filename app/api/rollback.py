@@ -17,6 +17,7 @@ import logging
 
 from app.db.session import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
+from app.services import sheet_pairs as _sheet_pairs
 from app.services.layout_dispatch import dispatch_layout
 from app.services.sheet_generation import (
     bump_generation, close_stale_stages, lock_sheet, revoke_stale_tasks,
@@ -213,6 +214,21 @@ _FILES_KEPT_ON_ROLLBACK = {
                                             "последняя копия контуров оператора",
     ("ocr", "ocr_result.json"): "распознавание — ~17 мин CPU на лист",
     ("ocr_validation", "ocr_validation.json"): "правки текста оператором",
+}
+
+# Ф1-Д.1: снимки «до/после» текущего поколения (`snapshots/<этап>/…`) уходят и
+# выживают вместе с файлами своего этапа — владелец назван в
+# `app/services/sheet_pairs.py::ROLLBACK_OWNER`. Снимок «до» привязки — копия
+# `ocr_result.json` и живёт, как он (до п. 27а).
+for _owner, _paths in _sheet_pairs.rollback_files().items():
+    _ARTIFACT_FILES[ArtifactType(_owner)] += _paths
+_FILES_KEPT_ON_ROLLBACK.update(_sheet_pairs.rollback_kept_files())
+
+#: Папки листа, которые откат не трогает НИКОГДА, — с причиной. Сторож —
+#: `tests/test_sheet_pairs.py::test_rollback_keeps_verified_pairs`.
+_DIRS_KEPT_ON_ROLLBACK = {
+    _sheet_pairs.PAIRS_DIR: "пары «до/после» поколений, отмеченных «проверен полностью» "
+                            "(Ф1-Д.1/Ф1-Д.3, Q3 20.10): архива версий нет, это единственная копия",
 }
 
 #: Типы, файлы которых откат НЕ сносит, — с причиной.
@@ -430,6 +446,11 @@ async def rollback_diagram(
     # строка осталась бы RUNNING навсегда (диспетчер раскладки отвечал бы
     # ALREADY_RUNNING на каждый вызов — ревью road/sw-gen 07.12).
     bump_generation(diagram)
+    # Флаги «проверен полностью» слоёв ПОСЛЕ цели — снять (RT16-С16, Q3 20.10);
+    # их пары в `pairs/` откат не трогает (`_DIRS_KEPT_ON_ROLLBACK`).
+    cleared = _sheet_pairs.clear_verified_after(diagram, target)
+    if cleared:
+        logger.info("rollback %s -> %s: сняты флаги проверки %s", uid, target.value, cleared)
     stale_reason = f"stopped: rollback to {target.value}"
     stale_tasks = await close_stale_stages(db, uid, stale_reason)
     await db.commit()

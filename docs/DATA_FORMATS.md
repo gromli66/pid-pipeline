@@ -553,6 +553,61 @@ CLI: `python -m modules.canvas_to_fxml graph_canvas.json -o out.fxml [--order do
 
 ---
 
+## Пары «до/после» и «проверен полностью» (Ф1-Д.1, Ф1-Д.3)
+
+Код — `app/services/sheet_pairs.py`; флаги — колонки 0014 `diagrams.verified_detection|graph|binding`
+(NULL — не отмечен в текущем поколении, `true` — отмечен оператором, `false` — снят оператором).
+Только файлы, без строк `Artifact` и новых значений перечислений (В9).
+
+```
+{uid}/snapshots/<этап>/before/<файлы> + snapshot.json   — выход автомата (пишет воркер)
+{uid}/snapshots/<этап>/after/<файлы>  + snapshot.json   — при «Подтвердить» (record_after)
+{uid}/snapshots/<этап>/edits.json                        — счётчики правок этапа (6.6)
+{uid}/pairs/<поколение>/<этап>/...                       — копия snapshots/<этап>/ при отметке слоя
+{uid}/pairs/<поколение>/verified.json                    — какие слои отмечены/сняты и когда
+```
+
+`<поколение>` — `diagrams.generation` (NULL → `0`).
+
+| этап | before (файлы, кто пишет) | after (файлы, дверь) |
+|---|---|---|
+| `detection` | `yolo_predicted.txt`, `yolo_raw.json`? — `task_detect_yolo` | `coco_validated.json`, `yolo_validated.txt` — `POST /cvat/{uid}/fetch-annotations`, ДО задачи направлений (6.4) |
+| `masks` | `pipe_mask.png` — `task_segment_pipes` | `pipe_mask_validated.png` — `/validation/{uid}/masks/complete` |
+| `junction` | `junction_mask.png`, `bridge_mask.png`, `points.json`? — `task_detect_junctions` | `junction_mask_validated.png`, `bridge_mask_validated.png`, `points_validated.json`? — `/junctions/complete` |
+| `graph` | `graph.json` — `task_build_graph` | `graph_validated.json` — `/graph/complete-simple` (до страховочного слияния OCR), `/graph/complete` |
+| `contours` | `contours_auto.json` — `task_extract_contours` | `contours_validated.json` — `/contours/{uid}/auto-accept`, `/complete` |
+| `binding` | `ocr_result.json` (сырой, до «слияния блоков») — `task_run_ocr` | `ocr_binding.json`, `graph_validated.json`, `ocr_validation.json`? — `/ocr/{uid}/binding/apply` |
+| `fxml` | — | `graph_fxml.json` — граф из памяти `task_generate_fxml` (вход конвертера, 6.2) |
+
+`?` — необязательный файл: нет его — имя в `missing`. Слои флагов: `detection` → этап `detection`;
+`graph` → `masks`, `junction`, `graph`, `contours`, `fxml`; `binding` → `binding`.
+
+**`snapshot.json`** (общие поля): `format` (1), `uid`, `stage`, `side` (`before|after`), `generation`,
+`created_at` (UTC ISO), `code_version` (`PID_CODE_VERSION` образа → `git:<sha>` рабочей копии →
+`app:<версия>`), `files` — `{имя: {source: "<подкаталог>/<имя>", sha256, size}}`, `missing`, `extra`.
+Только у `before`: `weights` — `{имя: {path, sha256}}` (у `binding` версии моделей в `extra.models`,
+у `detection` — `extra.model`). Только у `after`: `door` (модуль.функция двери; `verified.backfill` —
+снят при отметке листа, подтверждённого до появления снимков), `status_at_confirm`, `edits` (копия
+`edits.json`), `confirmed_without_edits` (6.1: `detection` — рамки YOLO «до» и «после» совпали с
+точностью 0.001; прочие — `saves == 0`; `null` — «до» нет), `before_generation`, `before_present`.
+
+**`edits.json`** (6.6): `saves` — число сохранений этапа (`masks/upload`, `nodes/update`, `graph/save`,
+`graph/canvas/save` → этап `fxml`, `contours PUT validated`, `ocr binding/save`, `validation/save`,
+`PUT result`), `first_save_at`, `last_save_at`, `opened_at`/`last_opened_at` (`masks/start`,
+`junctions/start`, `graph/start`, `cvat open-validation`). Обнуляется новым «до». Гонка двух
+сохранений может потерять единицу — статистика, не учёт.
+
+**`verified.json`**: `format`, `uid`, `generation`, `layers` — `{слой: {verified, at, stages}}`.
+
+**Жизнь при откате.** `snapshots/` — в таблице отката рядом с файлами своего этапа (владелец —
+`ROLLBACK_OWNER`): откат, переоткрытие CVAT и `preserve_*` обращаются с ними как с файлами этапа;
+`snapshots/binding/before/` живёт, как `ocr_result.json` (до п. 27а). `pairs/` откат не трогает
+никогда (`_DIRS_KEPT_ON_ROLLBACK`); откат снимает флаги слоёв, чья точка подтверждения позже цели.
+Оператор, сняв отметку, удаляет копии этапов слоя из `pairs/<поколение>/` (в `verified.json` —
+`verified: false`). Выгрузка берёт пару слоя, только если в `verified.json` он `verified: true`.
+
+---
+
 ## Новые термины для GLOSSARY.md
 
 | Термин | Описание |

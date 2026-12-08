@@ -1096,6 +1096,17 @@ class APIClient:
         """Завершить валидацию контуров."""
         return self._request("POST", f"/api/contours/{uid}/complete")
 
+    # === «Проверен полностью» (Ф1-Д.3) ===
+
+    def get_verified(self, uid: str) -> Dict[str, Any]:
+        """Флаги слоёв detection/graph/binding и можно ли их ставить."""
+        return self._request("GET", f"/api/diagrams/{uid}/verified")
+
+    def set_verified(self, uid: str, layer: str, value: bool) -> Dict[str, Any]:
+        """Поставить/снять «проверен полностью» у подтверждённого слоя."""
+        return self._request("PUT", f"/api/diagrams/{uid}/verified/{layer}",
+                             params={"value": "true" if value else "false"})
+
     # === Projects ===
 
     def list_projects(self) -> List[Dict[str, Any]]:

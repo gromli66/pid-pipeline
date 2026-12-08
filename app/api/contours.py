@@ -28,6 +28,7 @@ from app.api.build_gate import require_graph_ready
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.layout_dispatch import dispatch_layout
+from app.services import sheet_pairs
 from app.services.storage import StorageService
 
 router = APIRouter()
@@ -284,6 +285,7 @@ async def upload_contours_validated(
         db.add(artifact)
 
     await db.commit()
+    await sheet_pairs.acount_edit(uid, "contours")  # Ф1-Д.6.6
 
     return {"status": "ok", "file_size": output_path.stat().st_size}
 
@@ -374,6 +376,9 @@ async def auto_accept_contours(
     _accept_contours(diagram)
     await db.commit()
 
+    # Ф1-Д.1: снимок «после» — одна точка для всех дверей «Подтвердить».
+    await sheet_pairs.arecord_after(uid, "contours", "contours.auto_accept_contours", diagram)
+
     # Контуры закрыты — геометрия финальная, можно раскладывать. Диспетчер
     # идемпотентен: повторное подтверждение на ту же истину задачу не плодит.
     layout = await dispatch_layout(uid, db)
@@ -413,6 +418,10 @@ async def complete_contour_validation(
     # остаётся как есть, если фаза B уже пройдена дальше.
     _accept_contours(diagram)
     await db.commit()
+
+    # Ф1-Д.1: снимок «после» — одна точка для всех дверей «Подтвердить».
+    await sheet_pairs.arecord_after(uid, "contours", "contours.complete_contour_validation",
+                                    diagram)
 
     layout = await dispatch_layout(uid, db)
 

@@ -404,6 +404,14 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
             if raw_metrics is not None:
                 stage_metrics.update(raw_metrics)
 
+            # Ф1-Д.1: снимок «до» — выход автомата как есть + версия кода и sha весов.
+            from app.services import sheet_pairs
+            sheet_pairs.snapshot_before(
+                diagram_uid, "detection", base_path=storage_path,
+                weights={f"ensemble_{i}": m.weights
+                         for i, m in enumerate(model_cfg.ensemble_models)},
+                extra={"model": effective_model_id})
+
         # ===== 8. Создаём CVAT task (Волна 1: не фатально, но видимо) =====
         cvat_task_id = None
         cvat_job_id = None

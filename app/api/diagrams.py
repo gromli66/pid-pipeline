@@ -771,6 +771,9 @@ async def reupload_original(
         # начатая на прежнем image.png, свои записи уже не закоммитит.
         # Под замком строки и в той же транзакции, что и сброс статуса.
         bump_generation(diagram)
+        # Новый лист — флаги «проверен полностью» прежнего сняты (RT16-С16).
+        from app.services.sheet_pairs import clear_verified_after
+        clear_verified_after(diagram, DiagramStatus.UPLOADED)
         # Стадии задач прежнего листа — закрыть тут же, как при откате и
         # сохранении рамки (sw-gen): их `fail_stage` сторож не пропустит,
         # и строка осталась бы RUNNING навсегда.

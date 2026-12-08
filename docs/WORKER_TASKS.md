@@ -248,6 +248,7 @@ def task_Y(self, diagram_uid: str, project_code: str = "thermohydraulics"):
 - **Status guard** — task работает только если статус = ожидаемый (`DOING_X`) или `ERROR` (retry)
 - **ProcessingStage** — создаётся в начале, заполняется метриками в конце; при ошибке — `fail_stage()`
 - **Retry** — при исключении: если retries < max_retries → `self.retry()` (без ERROR в БД); при исчерпании попыток → `set_diagram_error()`
+- **Снимок «до» (Ф1-Д.1)** — задачи `detect_yolo`, `segment_pipes`, `detect_junctions`, `build_graph`, `extract_contours`, `run_ocr` сразу после записи выхода зовут `sheet_pairs.snapshot_before(uid, этап, weights=...)`: копия выхода в `snapshots/<этап>/before/` + версия кода и sha весов; `generate_fxml` пишет граф, ушедший в конвертер (`snapshot_fxml`, 6.2). Выход этапа не меняется; сбой снимка — warning, не ошибка задачи. Формат — `DATA_FORMATS.md`, «Пары «до/после»»
 
 ---
 

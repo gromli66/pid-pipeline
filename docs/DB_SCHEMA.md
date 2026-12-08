@@ -149,6 +149,7 @@ erDiagram
 | `bridge_count` | `INTEGER` | nullable | Количество мостов |
 | `node_count` | `INTEGER` | nullable | Количество узлов в графе |
 | `edge_count` | `INTEGER` | nullable | Количество рёбер в графе |
+| `verified_detection` / `verified_graph` / `verified_binding` | `BOOLEAN` | nullable (0014) | «Лист проверен полностью» по слою (Ф1-Д.3): ставит/снимает только оператор (`PUT /api/diagrams/{uid}/verified/{layer}`), откат снимает слои после цели (NULL). Пара слоя — `pairs/<generation>/` (DATA_FORMATS.md) |
 | `is_deleted` | `BOOLEAN` | NOT NULL, default `false` | Soft delete |
 | `created_at` | `TIMESTAMP` | NOT NULL, default `now()` | Время создания |
 | `updated_at` | `TIMESTAMP` | NOT NULL, default `now()`, onupdate | Время последнего обновления |

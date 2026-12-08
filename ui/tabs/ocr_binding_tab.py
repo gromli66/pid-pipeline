@@ -387,6 +387,11 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
         self.btn_undo.clicked.connect(self._undo)
         toolbar.addWidget(self.btn_undo)
 
+        # «Проверен полностью» (Ф1-Д.3): уходит на сервер после «Подтвердить»
+        from ui.widgets.verified_check import VerifiedCheck
+        self.verified_check = VerifiedCheck("binding")
+        toolbar.addWidget(self.verified_check)
+
         self.btn_save = make_save_button(self._save_binding, "Сохранить привязки на сервер")
         toolbar.addWidget(self.btn_save)
 
@@ -1939,6 +1944,11 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 f"Не удалось применить привязки:\n{exc.message}"
             )
             return
+
+        # Ф1-Д.3: отметка «проверен полностью» — после прошедшего apply
+        note = self.verified_check.commit(self.api_client, self.uid)
+        if note:
+            self.status_message.emit(note)
 
         self.confirmed.emit()
 
