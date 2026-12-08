@@ -26,7 +26,7 @@ from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services import graph_store
 from app.services.storage import StorageService
 from app.services.sheet_generation import dispatch_headers
-from app.services.stage_busy import ensure_stage_free
+from app.services.stage_busy import ensure_stage_free, note_dispatched
 from modules.graph.core import text_binding
 
 logger = logging.getLogger(__name__)
@@ -259,6 +259,7 @@ async def start_ocr(
             detail=f"Failed to dispatch OCR task: {e}",
         )
 
+    await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", task_id)
     return {
         "status": "dispatched",
         "task_id": task_id,

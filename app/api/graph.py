@@ -27,7 +27,7 @@ from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.models.stage import ProcessingStage, StageStatus, StageType
 from app.services.storage import StorageService
 from app.services.sheet_generation import dispatch_headers
-from app.services.stage_busy import ensure_stage_free
+from app.services.stage_busy import ensure_stage_free, note_dispatched
 
 router = APIRouter()
 
@@ -119,7 +119,7 @@ async def start_graph_building(
         try:
             from worker.celery_app import celery_app
 
-            celery_app.send_task(
+            skel = celery_app.send_task(
                 "worker.tasks.skeleton.task_skeletonize_simple",
                 args=[str(uid)],
                 headers=dispatch_headers(diagram, uid),
@@ -135,6 +135,8 @@ async def start_graph_building(
                 status_code=503,
                 detail=f"Worker unavailable: скелетизация не поставлена ({exc})",
             )
+        await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize_simple",
+                              getattr(skel, "id", None))
 
         return {
             "status": "skeletonizing",
@@ -191,6 +193,7 @@ async def start_graph_building(
             detail=f"Worker unavailable: {exc}",
         )
 
+    await note_dispatched(db, uid, "worker.tasks.graph.task_build_graph", task_id)
     return {
         "status": "building_graph",
         "message": "Graph building started",

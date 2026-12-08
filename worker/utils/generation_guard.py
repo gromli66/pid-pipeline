@@ -430,7 +430,12 @@ class GenerationGuardedTask(Task):
                 attempt + 1, uid, self.name, exc,
                 extra={"uid": uid, "event": "generation_db_unavailable",
                        "task_id": task_id})
-            raise GenerationUnavailable(uid, self.name, exc) from exc
+            refusal = GenerationUnavailable(uid, self.name, exc)
+            # Строка стадии этой задачи (заявка API/воркера) не должна висеть
+            # «в работе» до срока: закрыть FAILED с причиной (red-team 08.12).
+            from worker.utils import stage_claim
+            stage_claim.fail_task_stage(SessionLocal, uid, task_id, str(refusal))
+            raise refusal from exc
 
 
 #: Повторы задачи, когда сторож не смог прочесть номер листа из-за БД.

@@ -72,7 +72,7 @@ def _save_mask_visualization(
     vis = cv2.addWeighted(overlay, alpha, vis, 1.0 - alpha, 0)
 
     from worker.utils import task_files
-    task_files.imwrite(output_path, vis)
+    task_files.imwrite_optional(output_path, vis)
 
 
 # =============================================================================

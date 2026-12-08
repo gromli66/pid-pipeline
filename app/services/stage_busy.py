@@ -142,3 +142,74 @@ async def skip_if_busy(db, uid: UUID, *task_names: str) -> Optional[dict]:
         extra={"event": "stage_busy", "uid": str(uid), "stage": busy.stage,
                "busy_task_id": busy.celery_task_id})
     return busy.as_dict()
+
+
+async def note_dispatched(db, uid: UUID, task_name: str, task_id: Optional[str]) -> None:
+    """Задача поставлена — строка стадии PENDING с её celery id (окно очереди).
+
+    Образец — `layout_dispatch`: пока задача ждёт в очереди (на CPU — десятки
+    минут), строки стадии иначе нет, и вторая постановка того же этапа
+    (`/ocr/start` поверх авто-OCR подтверждения) проходила бы обе линии.
+    Воркер свою строку подхватывает (`stage_claim.claim_stage`, тот же id), а
+    не заводит вторую. Порядок с воркером — под строкой листа (`lock_sheet`):
+    если воркер успел первым, его заявка уже есть, и вторая не кладётся.
+    Откат закрывает такие строки вместе с прочими (`close_stale_stages`).
+    """
+    value = TASK_STAGES.get(task_name)
+    if value is None or task_id is None:
+        return
+    from app.services.sheet_generation import lock_sheet
+
+    stage_type = StageType(value)
+    await lock_sheet(db, uid)
+    existing = await db.execute(
+        select(ProcessingStage).where(
+            ProcessingStage.diagram_uid == uid,
+            ProcessingStage.stage_type == stage_type,
+            ProcessingStage.celery_task_id == task_id,
+        ).limit(1))
+    row = existing.scalar_one_or_none()
+    if isinstance(row, ProcessingStage) and row.celery_task_id == task_id:
+        await db.commit()
+        return
+    # Номер попытки проставит воркер, подхватив строку (`claim_stage`).
+    db.add(ProcessingStage(diagram_uid=uid, stage_type=stage_type,
+                           status=StageStatus.PENDING, attempt=1,
+                           celery_task_id=task_id))
+    await db.commit()
+    logger.info("Стадия %s поставлена в очередь: uid=%s задача %s", value, uid,
+                task_id, extra={"event": "stage_queued", "uid": str(uid),
+                                "stage": value, "task_id": task_id})
+
+
+async def auto_ocr_blocked(db, uid: UUID) -> Optional[dict]:
+    """Автоцепочка: повторный OCR на старом листе с правками оператора запрещён.
+
+    Тот же запрет, что у `POST /ocr/start` (`app/api/ocr._rerun_blocked_reason`),
+    — ДО постановки. Без него подтверждение ставило OCR, тот считал ~17 мин,
+    слияние отказывало (`OcrRerunBlockedError`), лист уходил в ERROR, а
+    «повтор» возвращал его в `validated_graph` и снова ставил тот же OCR
+    (red-team Fable 08.12). Здесь задача не ставится, текст листа остаётся
+    как есть; выход — тот же, что у кнопки: привязка подписей по имеющемуся
+    тексту, а свежий OCR — подтверждённой заменой (`force`), где запрет её
+    допускает, иначе откатом.
+    -> `None` (ставить) или запись для поля ответа `stage_busy`.
+    """
+    from app.api.ocr import _rerun_blocked_reason, _rerun_forceable
+
+    reason = await _rerun_blocked_reason(uid, db)
+    if not reason:
+        return None
+    forceable = await _rerun_forceable(uid, db)
+    tail = ("Распознать заново с заменой текста — кнопкой «Распознавание текста»."
+            if forceable else
+            "Подписи правятся в «Привязке подписей»; свежий OCR на этом листе — "
+            "только после отката этапа.")
+    message = (f"{reason} Автоматическое распознавание не запущено, текст "
+               f"листа оставлен как есть. {tail}")
+    logger.warning(
+        "Авто-OCR не поставлен: uid=%s — повторный прогон на старом листе "
+        "запрещён (%s)", uid, reason,
+        extra={"event": "ocr_rerun_blocked", "uid": str(uid), "stage": "ocr"})
+    return {"stage": "ocr", "reason": "rerun_blocked", "message": message,
+            "forceable": forceable}

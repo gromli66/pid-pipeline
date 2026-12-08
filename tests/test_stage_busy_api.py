@@ -48,6 +48,10 @@ class FakeDB:
             return _Result(Artifact())
         raise AssertionError(f"неожиданный запрос: {entity!r}")
 
+    def add(self, obj):
+        # Строка стадии на постановке (`stage_busy.note_dispatched`).
+        self.added = getattr(self, "added", []) + [obj]
+
     async def commit(self):
         self.commits += 1
 

@@ -73,6 +73,7 @@ class RemoveEdgeCommand(Command):
         self._key = model.edge_key(node_a, node_b)
         self._removed_data = None
         self._removed_bindings: list[dict] = []
+        self._removed_hidden: list[dict] = []
 
     def execute(self):
         # remove_edge чистит привязки текст-блоков к ребру — сохранить для undo
@@ -80,6 +81,7 @@ class RemoveEdgeCommand(Command):
             b for b in self._model.bindings
             if self._model.binding_edge_key(b) == self._key
         ]
+        self._removed_hidden = self._model.hidden_bindings_touching(edge_keys=[self._key])
         self._removed_data = self._model.remove_edge(self._key)
         self._editor.remove_edge_item(self._key)
         self._editor.update_node_color(self._node_a)
@@ -95,6 +97,7 @@ class RemoveEdgeCommand(Command):
             _refresh_end_skins(self._editor, self._node_a, self._node_b)
             for b in self._removed_bindings:
                 self._model.set_binding(b)
+            self._model.restore_hidden_bindings(self._removed_hidden)
 
     @property
     def description(self):
@@ -126,6 +129,7 @@ class AddConnectorOnEdgeCommand(Command):
         self._edge1_key: tuple | None = None
         self._edge2_key: tuple | None = None
         self._removed_bindings: list[dict] = []
+        self._removed_hidden: list[dict] = []
 
     def execute(self):
         actual_source = self._old_edge_data['source']
@@ -137,6 +141,8 @@ class AddConnectorOnEdgeCommand(Command):
             b for b in self._model.bindings
             if self._model.binding_edge_key(b) == self._edge_key
         ]
+        self._removed_hidden = self._model.hidden_bindings_touching(
+            edge_keys=[self._edge_key])
 
         # Удаляем старое ребро из модели
         self._model.remove_edge(self._edge_key)
@@ -201,6 +207,7 @@ class AddConnectorOnEdgeCommand(Command):
         self._editor.create_edge_item(self._edge_key, self._old_edge_data)
         for b in self._removed_bindings:
             self._model.set_binding(b)
+        self._model.restore_hidden_bindings(self._removed_hidden)
 
     def redo(self):
         # Переиспользуем сохранённые ID и данные
@@ -245,6 +252,7 @@ class DeleteNodeCommand(Command):
         self._edge_keys: list[tuple] = []
         self._neighbors: list[str] = []
         self._removed_bindings: list[dict] = []
+        self._removed_hidden: list[dict] = []
 
     def execute(self):
         # Запомнить соседей для обновления цветов
@@ -257,6 +265,8 @@ class DeleteNodeCommand(Command):
             if b.get('node_id') == self._node_id
             or self._model.binding_edge_key(b) in edge_keys
         ]
+        self._removed_hidden = self._model.hidden_bindings_touching(
+            node_id=self._node_id, edge_keys=edge_keys)
         self._neighbors = []
         for key in self._edge_keys:
             other = key[0] if key[1] == self._node_id else key[1]
@@ -290,9 +300,10 @@ class DeleteNodeCommand(Command):
             key = self._model.add_edge(edge_data['source'], edge_data['target'], edge_data)
             self._editor.create_edge_item(key, edge_data)
 
-        # Восстановить привязки текст-блоков
+        # Восстановить привязки текст-блоков (и надгробные — red-team 08.12)
         for b in self._removed_bindings:
             self._model.set_binding(b)
+        self._model.restore_hidden_bindings(self._removed_hidden)
 
         # Обновить цвета
         self._editor.update_node_color(self._node_id)

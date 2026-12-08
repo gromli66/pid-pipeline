@@ -89,7 +89,7 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
     stage_type = _stage_type(task_name)
     if stage_type is None or uid is None or task_id is None:
         return None
-    from sqlalchemy import func, or_, select
+    from sqlalchemy import func, or_, select, update
 
     from app.models import Diagram
     from app.models.stage import ProcessingStage, StageStatus
@@ -106,6 +106,32 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
         ).first()
         if found is None:
             return None     # лист удалён — решает check_deleted задачи
+        # Своя строка (тот же celery id): заявка API на постановке
+        # (`stage_busy.note_dispatched`, окно очереди) — подхватить; повторная
+        # доставка уже идущей или завершённой задачи (acks_late,
+        # visibility_timeout) — снять. FAILED/SKIPPED и строка старше срока —
+        # повтор `self.retry` или доставка после убитого процесса: в работу.
+        own = db.execute(
+            select(ProcessingStage.id, ProcessingStage.status,
+                   ProcessingStage.started_at, ProcessingStage.created_at).where(
+                ProcessingStage.diagram_uid == sheet,
+                ProcessingStage.stage_type == stage_type,
+                ProcessingStage.celery_task_id == task_id,
+            ).order_by(ProcessingStage.id.desc()).limit(1)
+        ).first()
+        own_live = own is not None and any(
+            t is not None and t >= cutoff for t in (own[2], own[3]))
+        if own is not None and (own[1] == StageStatus.COMPLETED
+                                or (own[1] == StageStatus.RUNNING and own_live)):
+            db.rollback()
+            logger.warning(
+                "stage redelivery: uid=%s stage=%s задача %s уже %s (стадия %s) — "
+                "повторная доставка снята", uid, stage_type.value, task_id,
+                own[1].value, own[0],
+                extra={"uid": str(uid), "event": "stage_redelivery",
+                       "stage": stage_type.value, "task_id": task_id})
+            raise Ignore(f"stage {stage_type.value} of {uid}: {task_id} redelivered")
+        reserved = own[0] if own is not None and own[1] == StageStatus.PENDING else None
         busy = db.execute(
             select(ProcessingStage.id, ProcessingStage.celery_task_id).where(
                 ProcessingStage.diagram_uid == sheet,
@@ -118,7 +144,16 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
             ).limit(1)
         ).first()
         if busy is not None:
-            db.rollback()
+            if reserved is not None:
+                # Своя заявка API осталась бы PENDING до срока и запирала
+                # этап — закрыть её в той же транзакции.
+                db.execute(update(ProcessingStage).where(
+                    ProcessingStage.id == reserved).values(
+                    status=StageStatus.SKIPPED,
+                    error_message=f"stage busy: {busy[1]}"))
+                db.commit()
+            else:
+                db.rollback()
             logger.warning(
                 "stage busy: uid=%s stage=%s уже ведёт задача %s (стадия %s) — "
                 "задача %s снята", uid, stage_type.value, busy[1], busy[0], task_id,
@@ -131,6 +166,13 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
                 ProcessingStage.diagram_uid == sheet,
                 ProcessingStage.stage_type == stage_type)
         ).scalar() or 0
+        if reserved is not None:
+            # Заявка API — номер попытки ставится здесь (сама строка в счёте).
+            db.execute(update(ProcessingStage).where(
+                ProcessingStage.id == reserved).values(attempt=attempt))
+            db.commit()
+            _claim.set(reserved)
+            return reserved
         row = ProcessingStage(diagram_uid=sheet, stage_type=stage_type,
                               status=StageStatus.PENDING, attempt=attempt + 1,
                               celery_task_id=task_id)
@@ -138,6 +180,45 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
         db.commit()
         _claim.set(row.id)
         return row.id
+    finally:
+        db.close()
+
+
+def fail_task_stage(session_factory, uid, task_id, reason: str) -> int:
+    """Задача не начнётся (сторож отказал) — её незавершённую стадию в FAILED.
+
+    Иначе заявка API (`note_dispatched`) или заявка воркера висела бы PENDING
+    до срока жизни: лист «в работе», кнопка — 409. БД может быть всё ещё
+    недоступна — тогда warning, строку закроет срок или откат.
+    -> число закрытых строк.
+    """
+    if uid is None or task_id is None:
+        return 0
+    from sqlalchemy import update
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.models.stage import ProcessingStage, StageStatus
+
+    db = session_factory()
+    try:
+        res = db.execute(update(ProcessingStage).where(
+            ProcessingStage.diagram_uid == _uuid.UUID(str(uid)),
+            ProcessingStage.celery_task_id == task_id,
+            ProcessingStage.status.in_([StageStatus.PENDING, StageStatus.RUNNING]),
+        ).values(status=StageStatus.FAILED, error_message=reason[:500],
+                 completed_at=datetime.utcnow()))
+        db.commit()
+        n = res.rowcount or 0
+        logger.error("stage of task %s (uid=%s) закрыта FAILED: %s", task_id, uid,
+                     reason, extra={"uid": str(uid), "event": "stage_failed_before_start",
+                                    "task_id": task_id})
+        return n
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("stage of task %s (uid=%s) не закрыта (%s): %s", task_id, uid,
+                       exc, reason, extra={"uid": str(uid), "task_id": task_id,
+                                           "event": "stage_fail_unsaved"})
+        return 0
     finally:
         db.close()
 

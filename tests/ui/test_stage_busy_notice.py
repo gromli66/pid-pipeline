@@ -40,6 +40,11 @@ class BusyAPI(FakeAPI):
     def get_ocr_status(self, uid):
         return {"has_ocr_result": self.has_ocr_result, "rerun_blocked": None}
 
+    def fetch_cvat_annotations(self, uid):
+        return {"status": "validated_bbox", "annotation_count": 3,
+                "segmentation_task_id": None,
+                "stage_busy": [{"stage": "segmentation", "message": BUSY}]}
+
 
 @pytest.fixture(scope="module")
 def qapp():
@@ -84,3 +89,9 @@ def test_no_busy_no_window(ws):
     assert ws._show_stage_busy({"status": "x", "stage_busy": []}) is False
     assert ws._show_stage_busy(None) is False
     assert not FakeMsgBox.calls
+
+
+def test_cvat_confirm_busy_shows_server_text(ws):
+    """Подтверждение разметки CVAT: сегментация уже шла — текст показан."""
+    ws._on_cvat_confirmed()
+    assert ("information", "Этап уже идёт", BUSY) in FakeMsgBox.calls

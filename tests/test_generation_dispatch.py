@@ -100,6 +100,9 @@ def test_ocr_start_sends_sheet_generation(monkeypatch):
         async def delete(self, obj):
             pass
 
+        def add(self, obj):
+            pass
+
     async def _no_block(*a, **kw):
         return None
 

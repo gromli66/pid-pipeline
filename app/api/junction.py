@@ -15,7 +15,7 @@ from app.core.logging import get_logger
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus
 from app.services.sheet_generation import dispatch_headers
-from app.services.stage_busy import ensure_stage_free
+from app.services.stage_busy import ensure_stage_free, note_dispatched
 
 router = APIRouter()
 
@@ -97,6 +97,8 @@ async def start_junction_detection(
             detail=f"Worker unavailable: {exc}",
         )
 
+    await note_dispatched(db, uid, "worker.tasks.junction.task_detect_junctions",
+                          async_result.id)
     return {
         "status": "detecting_junctions",
         "task_id": async_result.id,

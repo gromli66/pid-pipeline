@@ -15,7 +15,7 @@ from app.core.logging import get_logger
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus
 from app.services.sheet_generation import dispatch_headers
-from app.services.stage_busy import ensure_stage_free
+from app.services.stage_busy import ensure_stage_free, note_dispatched
 
 router = APIRouter()
 
@@ -99,6 +99,8 @@ async def start_skeletonization(
             detail=f"Worker unavailable: {exc}",
         )
 
+    await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize",
+                          async_result.id)
     return {
         "status": "skeletonizing",
         "task_id": async_result.id,

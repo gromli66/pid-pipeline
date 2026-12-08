@@ -615,6 +615,24 @@ class GraphDataModel:
         """Все привязки для записи в граф: живые + на надгробиях."""
         return list(self.bindings) + list(self._hidden_bindings)
 
+    def hidden_bindings_touching(self, node_id=None, edge_keys=()) -> list[dict]:
+        """Надгробные привязки к узлу/рёбрам — их снимут `remove_node`/`remove_edge`.
+
+        Команды удаления запоминают их для undo вместе с живыми: иначе отмена
+        удаления узла возвращала только живые, а надгробия (след удаления
+        привязки оператором, `deleted={by}`) пропадали из графа насовсем.
+        """
+        keys = set(edge_keys)
+        return [b for b in self._hidden_bindings
+                if (node_id is not None and b.get('node_id') == node_id)
+                or self.binding_edge_key(b) in keys]
+
+    def restore_hidden_bindings(self, items) -> None:
+        """Undo удаления: вернуть надгробные привязки (без дублей)."""
+        for b in items:
+            if not any(b is h or b == h for h in self._hidden_bindings):
+                self._hidden_bindings.append(b)
+
     def find_text_block(self, block_id: str) -> Optional[dict]:
         """O(n) поиск блока по id."""
         for blk in self.text_blocks:

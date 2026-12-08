@@ -32,7 +32,7 @@ from app.services.layout_dispatch import dispatch_layout
 from app.services.storage import StorageService
 from app.services.sheet_locks import sheet_lock
 from app.services.sheet_generation import dispatch_headers
-from app.services.stage_busy import skip_if_busy
+from app.services.stage_busy import auto_ocr_blocked, note_dispatched, skip_if_busy
 from modules.graph.core import canvas_state
 
 logger = logging.getLogger(__name__)
@@ -705,6 +705,7 @@ async def complete_mask_validation(
                 args=[str(uid)],
                 headers=dispatch_headers(diagram, uid),
             )
+            await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize_simple", task_id)
         if task_id is None and not stage_busy:
             # Молчаливый `None` здесь дороже всего: `validated_masks` не лежит
             # в `_MANUAL_INPROGRESS`, а бусина перекрёстков при нём «в процессе»,
@@ -903,6 +904,7 @@ async def complete_junction_validation(
             )
             if task_id is None:
                 await _restore_and_fail(db, diagram, previous_state, "сборки графа")
+            await note_dispatched(db, uid, "worker.tasks.graph.task_build_graph", task_id)
             graph_note = ", graph build started"
 
         # SAM2 contours are NOT auto-run anymore -- they are triggered on
@@ -916,10 +918,11 @@ async def complete_junction_validation(
         _pc_ocr = _gpl().load(diagram.project_code)
         ocr_busy = None
         if _pc_ocr and getattr(_pc_ocr.ocr, "enabled", True):
-            ocr_busy = await skip_if_busy(db, uid, "worker.tasks.ocr.task_run_ocr")
+            ocr_busy = (await skip_if_busy(db, uid, "worker.tasks.ocr.task_run_ocr")
+                        or await auto_ocr_blocked(db, uid))
         if ocr_busy is not None:
             stage_busy.append(ocr_busy)
-            ocr_note = ", OCR already running"
+            ocr_note = ", OCR skipped"
         elif _pc_ocr and getattr(_pc_ocr.ocr, "enabled", True):
             ocr_task_id = await async_safe_dispatch(
                 "worker.tasks.ocr.task_run_ocr",
@@ -942,6 +945,7 @@ async def complete_junction_validation(
                 dispatch_failed.append(StageType.OCR.value)
             else:
                 ocr_note = ", OCR started"
+                await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", ocr_task_id)
         else:
             ocr_note = ", OCR disabled"
 
@@ -1077,7 +1081,11 @@ async def complete_simple_graph_validation(
         diagram.error_stage = None
         await db.commit()
 
-        busy = (await skip_if_busy(db, uid, "worker.tasks.ocr.task_run_ocr")
+        # Занятый OCR или запрет повторного прогона на старом листе с правками
+        # оператора (red-team 08.12: иначе 17 мин CPU -> OcrRerunBlockedError ->
+        # ERROR -> «повтор» в validated_graph -> снова) — не ставить, сказать.
+        busy = ((await skip_if_busy(db, uid, "worker.tasks.ocr.task_run_ocr")
+                 or await auto_ocr_blocked(db, uid))
                 if _ocr_on else None)
         if busy is not None:
             # OCR уже идёт — второй не ставим, след полем `stage_busy`.
@@ -1090,6 +1098,7 @@ async def complete_simple_graph_validation(
                 queue="ocr",
                 headers=dispatch_headers(diagram, uid),
             )
+            await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", task_id)
             if task_id is None:
                 # Здесь OCR — единственная задача шага, и возвращать есть куда:
                 # точка входа `validating_graph` лежит в `_MANUAL_INPROGRESS`,

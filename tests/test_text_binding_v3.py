@@ -274,6 +274,10 @@ class _DB:
     async def delete(self, obj):
         self.deleted.append(obj)
 
+    def add(self, obj):
+        # Строка стадии на постановке (`stage_busy.note_dispatched`).
+        self.added = getattr(self, "added", []) + [obj]
+
     async def commit(self):
         self.commits += 1
 

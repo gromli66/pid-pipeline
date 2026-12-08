@@ -3063,6 +3063,8 @@ class DiagramWorkspace(QWidget):
             self.status_message.emit(
                 f"✅ Получено {count} валидированных аннотаций", 5000,
             )
+            # Сегментация уже шла — сервер её не поставил и сказал, почему.
+            self._show_stage_busy(result)
         except APIError as exc:
             QMessageBox.warning(
                 self, "Ошибка",

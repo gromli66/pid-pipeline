@@ -257,7 +257,7 @@ def task_detect_junctions(
         if project_config.save_visualizations:
             vis = create_visualization(img_rgb, skeleton, junctions, bridges, jcfg.square_size)
             from worker.utils import task_files
-            task_files.imwrite(
+            task_files.imwrite_optional(
                 junction_dir / "visualization.png",
                 cv2.cvtColor(vis, cv2.COLOR_RGB2BGR),
             )
