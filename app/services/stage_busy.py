@@ -144,24 +144,46 @@ async def skip_if_busy(db, uid: UUID, *task_names: str) -> Optional[dict]:
     return busy.as_dict()
 
 
-async def note_dispatched(db, uid: UUID, task_name: str, task_id: Optional[str]) -> None:
+async def note_dispatched(db, uid: UUID, task_name: str, task_id: Optional[str],
+                          *, generation: Optional[int] = None) -> None:
     """Задача поставлена — строка стадии PENDING с её celery id (окно очереди).
 
     Образец — `layout_dispatch`: пока задача ждёт в очереди (на CPU — десятки
     минут), строки стадии иначе нет, и вторая постановка того же этапа
     (`/ocr/start` поверх авто-OCR подтверждения) проходила бы обе линии.
     Воркер свою строку подхватывает (`stage_claim.claim_stage`, тот же id), а
-    не заводит вторую. Порядок с воркером — под строкой листа (`lock_sheet`):
+    не заводит вторую. Порядок с воркером — под строкой листа (`FOR UPDATE`):
     если воркер успел первым, его заявка уже есть, и вторая не кладётся.
     Откат закрывает такие строки вместе с прочими (`close_stale_stages`).
+
+    `generation` — номер листа, с которым задача поставлена (`dispatch_headers`).
+    Пока `send_task` висел, мог пройти откат: строка, положенная уже в новом
+    поколении, заперла бы этап до срока, а сама задача будет снята сторожем.
+    Поэтому номер сверяется под замком; разошёлся — строки нет (red-team 08.12).
+    Номер читается СТОЛБЦОМ, а не `lock_sheet`: тот перечитал бы объект листа
+    вызывающего (`populate_existing`), и следующая постановка того же запроса
+    ушла бы уже с новым номером.
     """
     value = TASK_STAGES.get(task_name)
     if value is None or task_id is None:
         return
-    from app.services.sheet_generation import lock_sheet
+    from app.models import Diagram
 
     stage_type = StageType(value)
-    await lock_sheet(db, uid)
+    locked = await db.execute(
+        select(Diagram.generation).where(Diagram.uid == uid).with_for_update())
+    actual = locked.scalar_one_or_none()
+    actual = getattr(actual, "generation", actual)   # подделки отдают объект листа
+    if generation is not None and actual != generation:
+        await db.commit()       # снять замок
+        logger.warning(
+            "Строка стадии %s не положена: uid=%s задача %s поставлена в "
+            "поколении %s, лист уже в %s (откат во время постановки)",
+            value, uid, task_id, generation, actual,
+            extra={"event": "stage_queued_stale", "uid": str(uid), "stage": value,
+                   "task_id": task_id, "task_generation": generation,
+                   "sheet_generation": actual})
+        return
     existing = await db.execute(
         select(ProcessingStage).where(
             ProcessingStage.diagram_uid == uid,

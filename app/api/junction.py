@@ -98,7 +98,7 @@ async def start_junction_detection(
         )
 
     await note_dispatched(db, uid, "worker.tasks.junction.task_detect_junctions",
-                          async_result.id)
+                          async_result.id, generation=getattr(diagram, "generation", None))
     return {
         "status": "detecting_junctions",
         "task_id": async_result.id,

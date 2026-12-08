@@ -271,6 +271,13 @@ def _stage_stuck(stage, limit_s: float = None, now=None) -> bool:
         limit_s or WAIT_LIMIT_S)
 
 
+#: Заголовок окна о непоставленном этапе по причине из `stage_busy[].reason`
+#: (`app/services/stage_busy.py`); без причины — этап уже идёт.
+_STAGE_SKIP_TITLES = {
+    "rerun_blocked": "Распознавание текста не запущено",
+}
+
+
 def _buttons_for_status(status: DiagramStatus):
     """Вычислить available/completed/processing кнопки по текущему статусу."""
     available = set()
@@ -1386,13 +1393,22 @@ class DiagramWorkspace(QWidget):
         (какой этап, с какого времени, когда повторить или «откатите этап»),
         клиент показывает его как есть. -> True, если было что показать.
         """
-        busy = (result.get("stage_busy") or []) if isinstance(result, dict) else []
-        texts = [b.get("message") or b.get("stage", "") for b in busy if isinstance(b, dict)]
-        if not texts:
+        busy = [b for b in ((result.get("stage_busy") or [])
+                            if isinstance(result, dict) else [])
+                if isinstance(b, dict)]
+        if not busy:
             return False
-        logger.warning("Сервер не поставил занятые этапы: %s",
-                       ", ".join(b.get("stage", "?") for b in busy))
-        QMessageBox.information(self, "Этап уже идёт", "\n\n".join(texts))
+        logger.warning("Сервер не поставил этапы: %s",
+                       ", ".join(f"{b.get('stage', '?')}/{b.get('reason', 'busy')}"
+                                 for b in busy))
+        # Заголовок — по причине: запрет повторного OCR на старом листе — не
+        # «этап уже идёт» (red-team 08.12, круг 2).
+        groups: dict = {}
+        for b in busy:
+            title = _STAGE_SKIP_TITLES.get(b.get("reason"), "Этап уже идёт")
+            groups.setdefault(title, []).append(b.get("message") or b.get("stage", ""))
+        for title, texts in groups.items():
+            QMessageBox.information(self, title, "\n\n".join(texts))
         return True
 
     def _note_dispatch_refusals(self, result: dict) -> list:

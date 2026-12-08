@@ -705,7 +705,7 @@ async def complete_mask_validation(
                 args=[str(uid)],
                 headers=dispatch_headers(diagram, uid),
             )
-            await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize_simple", task_id)
+            await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize_simple", task_id, generation=getattr(diagram, "generation", None))
         if task_id is None and not stage_busy:
             # Молчаливый `None` здесь дороже всего: `validated_masks` не лежит
             # в `_MANUAL_INPROGRESS`, а бусина перекрёстков при нём «в процессе»,
@@ -904,7 +904,7 @@ async def complete_junction_validation(
             )
             if task_id is None:
                 await _restore_and_fail(db, diagram, previous_state, "сборки графа")
-            await note_dispatched(db, uid, "worker.tasks.graph.task_build_graph", task_id)
+            await note_dispatched(db, uid, "worker.tasks.graph.task_build_graph", task_id, generation=getattr(diagram, "generation", None))
             graph_note = ", graph build started"
 
         # SAM2 contours are NOT auto-run anymore -- they are triggered on
@@ -945,7 +945,7 @@ async def complete_junction_validation(
                 dispatch_failed.append(StageType.OCR.value)
             else:
                 ocr_note = ", OCR started"
-                await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", ocr_task_id)
+                await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", ocr_task_id, generation=getattr(diagram, "generation", None))
         else:
             ocr_note = ", OCR disabled"
 
@@ -1098,7 +1098,7 @@ async def complete_simple_graph_validation(
                 queue="ocr",
                 headers=dispatch_headers(diagram, uid),
             )
-            await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", task_id)
+            await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", task_id, generation=getattr(diagram, "generation", None))
             if task_id is None:
                 # Здесь OCR — единственная задача шага, и возвращать есть куда:
                 # точка входа `validating_graph` лежит в `_MANUAL_INPROGRESS`,

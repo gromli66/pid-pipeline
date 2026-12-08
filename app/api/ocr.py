@@ -259,7 +259,7 @@ async def start_ocr(
             detail=f"Failed to dispatch OCR task: {e}",
         )
 
-    await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", task_id)
+    await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", task_id, generation=getattr(diagram, "generation", None))
     return {
         "status": "dispatched",
         "task_id": task_id,

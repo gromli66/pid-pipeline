@@ -136,7 +136,7 @@ async def start_graph_building(
                 detail=f"Worker unavailable: скелетизация не поставлена ({exc})",
             )
         await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize_simple",
-                              getattr(skel, "id", None))
+                              getattr(skel, "id", None), generation=getattr(diagram, "generation", None))
 
         return {
             "status": "skeletonizing",
@@ -193,7 +193,7 @@ async def start_graph_building(
             detail=f"Worker unavailable: {exc}",
         )
 
-    await note_dispatched(db, uid, "worker.tasks.graph.task_build_graph", task_id)
+    await note_dispatched(db, uid, "worker.tasks.graph.task_build_graph", task_id, generation=getattr(diagram, "generation", None))
     return {
         "status": "building_graph",
         "message": "Graph building started",

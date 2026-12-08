@@ -145,13 +145,19 @@ async def dispatch_segmentation(db: AsyncSession, diagram: Diagram) -> dict:
         return {"task_id": None, "error": exc, "busy": None,
                 "restart_from": restart_from, "target_status": target_status}
 
-    # Строки стадий на постановке (окно очереди): у цепочки ответ — последняя
-    # задача (сегментация), первая (направление) — её `parent`.
-    parent = getattr(async_result, "parent", None)
-    if restart_from in ("segmenting", "direction_classification") and parent is not None:
-        await note_dispatched(db, diagram.uid, _DIRECTION_TASK, getattr(parent, "id", None))
-    await note_dispatched(db, diagram.uid, task_name if restart_from not in (
-        "segmenting", "direction_classification") else _SEGMENT_TASK, async_result.id)
+    # Строка стадии на постановке (окно очереди) — только ПЕРВОМУ звену: у
+    # цепочки это направление (`parent` ответа, ответ — последняя задача).
+    # Звено после него свою строку заводит само на старте (`claim_stage`):
+    # заранее положенная PENDING осиротела бы, если направление упадёт или
+    # будет снято, и запирала бы сегментацию 409 до срока (red-team 08.12).
+    gen = getattr(diagram, "generation", None)
+    if restart_from in ("segmenting", "direction_classification"):
+        parent = getattr(async_result, "parent", None)
+        await note_dispatched(db, diagram.uid, _DIRECTION_TASK,
+                              getattr(parent, "id", None), generation=gen)
+    else:
+        await note_dispatched(db, diagram.uid, task_name, async_result.id,
+                              generation=gen)
     return {"task_id": async_result.id, "error": None, "busy": None,
             "restart_from": restart_from, "target_status": target_status}
 

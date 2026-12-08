@@ -100,7 +100,7 @@ async def start_skeletonization(
         )
 
     await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize",
-                          async_result.id)
+                          async_result.id, generation=getattr(diagram, "generation", None))
     return {
         "status": "skeletonizing",
         "task_id": async_result.id,

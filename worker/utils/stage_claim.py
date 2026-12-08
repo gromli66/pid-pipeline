@@ -106,31 +106,50 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
         ).first()
         if found is None:
             return None     # лист удалён — решает check_deleted задачи
-        # Своя строка (тот же celery id): заявка API на постановке
-        # (`stage_busy.note_dispatched`, окно очереди) — подхватить; повторная
-        # доставка уже идущей или завершённой задачи (acks_late,
-        # visibility_timeout) — снять. FAILED/SKIPPED и строка старше срока —
-        # повтор `self.retry` или доставка после убитого процесса: в работу.
+        # Своя строка (тот же celery id):
+        # * PENDING — заявка API на постановке (`stage_busy.note_dispatched`,
+        #   окно очереди): подхватить;
+        # * COMPLETED — задача досчитала и закоммитила, но процесс умер до ack
+        #   (acks_late): повторная доставка снимается;
+        # * RUNNING — исполнитель этой доставки потерян: живого дубля с тем же
+        #   id быть не может, потому что брокер переоткрывает неподтверждённое
+        #   сообщение только (а) по смерти процесса (`task_reject_on_worker_lost`)
+        #   или (б) по `visibility_timeout`=7200 с, а он больше срока жизни любой
+        #   охраняемой задачи (`time_limit`+600 <= 4200 с; инвариант —
+        #   `tests/test_redteam_step3_r2.py`), то есть к нему исполнитель уже
+        #   убит жёстким лимитом. Тот же случай — `self.retry` после попытки,
+        #   чей FAILED не записался (`persist_failed_attempt` глотает сбой).
+        #   Строка закрывается FAILED «исполнитель потерян», задача — в работу;
+        # * FAILED/SKIPPED — повтор `self.retry`: в работу.
         own = db.execute(
-            select(ProcessingStage.id, ProcessingStage.status,
-                   ProcessingStage.started_at, ProcessingStage.created_at).where(
+            select(ProcessingStage.id, ProcessingStage.status).where(
                 ProcessingStage.diagram_uid == sheet,
                 ProcessingStage.stage_type == stage_type,
                 ProcessingStage.celery_task_id == task_id,
             ).order_by(ProcessingStage.id.desc()).limit(1)
         ).first()
-        own_live = own is not None and any(
-            t is not None and t >= cutoff for t in (own[2], own[3]))
-        if own is not None and (own[1] == StageStatus.COMPLETED
-                                or (own[1] == StageStatus.RUNNING and own_live)):
+        if own is not None and own[1] == StageStatus.COMPLETED:
             db.rollback()
             logger.warning(
-                "stage redelivery: uid=%s stage=%s задача %s уже %s (стадия %s) — "
-                "повторная доставка снята", uid, stage_type.value, task_id,
-                own[1].value, own[0],
+                "stage redelivery: uid=%s stage=%s задача %s уже завершена "
+                "(стадия %s) — повторная доставка снята", uid, stage_type.value,
+                task_id, own[0],
                 extra={"uid": str(uid), "event": "stage_redelivery",
                        "stage": stage_type.value, "task_id": task_id})
             raise Ignore(f"stage {stage_type.value} of {uid}: {task_id} redelivered")
+        lost = own is not None and own[1] == StageStatus.RUNNING
+        if lost:
+            db.execute(update(ProcessingStage).where(
+                ProcessingStage.id == own[0]).values(
+                status=StageStatus.FAILED, completed_at=datetime.utcnow(),
+                error_message="исполнитель потерян (процесс убит) — повторная "
+                              "доставка той же задачи"))
+            logger.warning(
+                "stage executor lost: uid=%s stage=%s задача %s (стадия %s) — "
+                "повторная доставка идёт в работу", uid, stage_type.value,
+                task_id, own[0],
+                extra={"uid": str(uid), "event": "stage_executor_lost",
+                       "stage": stage_type.value, "task_id": task_id})
         reserved = own[0] if own is not None and own[1] == StageStatus.PENDING else None
         busy = db.execute(
             select(ProcessingStage.id, ProcessingStage.celery_task_id).where(
@@ -151,6 +170,7 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
                     ProcessingStage.id == reserved).values(
                     status=StageStatus.SKIPPED,
                     error_message=f"stage busy: {busy[1]}"))
+            if reserved is not None or lost:
                 db.commit()
             else:
                 db.rollback()

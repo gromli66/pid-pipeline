@@ -95,3 +95,12 @@ def test_cvat_confirm_busy_shows_server_text(ws):
     """Подтверждение разметки CVAT: сегментация уже шла — текст показан."""
     ws._on_cvat_confirmed()
     assert ("information", "Этап уже идёт", BUSY) in FakeMsgBox.calls
+
+
+def test_rerun_blocked_has_its_own_title(ws):
+    """Запрет повторного OCR — не «этап уже идёт» (red-team, круг 2)."""
+    text = "Повторное распознавание недоступно: правки оператора."
+    ws._show_stage_busy({"stage_busy": [
+        {"stage": "ocr", "reason": "rerun_blocked", "message": text}]})
+    assert ("information", "Распознавание текста не запущено", text) in FakeMsgBox.calls
+    assert not any(c[1] == "Этап уже идёт" for c in FakeMsgBox.calls)

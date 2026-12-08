@@ -186,7 +186,9 @@ def test_queued_reservation_blocks_another_task_and_is_adopted_by_its_own(world)
     assert _rows(factory, uid) == [(StageType.OCR, StageStatus.PENDING, "A")]
 
 
-@pytest.mark.parametrize("status", [StageStatus.RUNNING, StageStatus.COMPLETED])
+# RUNNING с тем же id — не «живой дубль», а потерянный исполнитель (круг 2,
+# `tests/test_redteam_step3_r2.py`): снимается только доставка завершённой.
+@pytest.mark.parametrize("status", [StageStatus.COMPLETED])
 def test_redelivery_of_running_or_done_task_is_ignored(world, status):
     from worker.utils import stage_claim
 
