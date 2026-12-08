@@ -4,8 +4,11 @@ P&ID Pipeline API - FastAPI Application.
 
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Depends
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from kombu.exceptions import KombuError
+from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,12 +69,18 @@ async def health_check(db: AsyncSession = Depends(get_async_db)):
     except Exception as e:
         checks["database"] = f"unhealthy: {e}"
 
-    # Проверка Redis (через Celery ping)
+    # Проверка Redis (через Celery ping). `control.ping` синхронный и ждёт
+    # ответа воркеров до `timeout`: прямо в корутине он держал цикл событий
+    # uvicorn (воркер один) — все запросы сервера стояли по 2 с на каждый
+    # `/health`. Поэтому — в пуле нитей.
     try:
         from worker.celery_app import celery_app
-        result = celery_app.control.ping(timeout=2)
+        result = await run_in_threadpool(celery_app.control.ping, timeout=2)
         checks["redis"] = "healthy" if result else "no workers"
-    except Exception:
+    except (KombuError, RedisError, OSError) as exc:
+        # Брокер недоступен (kombu/redis оборачивают отказ связи по-разному).
+        # Прочее — дефект, уходит в общий обработчик с трассой.
+        logger.warning(f"/health: Celery ping не прошёл: {type(exc).__name__}: {exc}")
         checks["redis"] = "unhealthy"
 
     status = "healthy" if all(v == "healthy" for v in checks.values()) else "degraded"
