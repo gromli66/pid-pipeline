@@ -1540,12 +1540,13 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
     def _profile_candidates(self, dp_path):
         """Где искать профиль из project YAML (по порядку, без повторов).
 
-        Абсолютный — только он. Иначе от корня, где лежит `configs/`: предок
-        каталога `configs` в пути project YAML, каталог exe (собранный клиент,
-        configs рядом с exe), cwd, корень репо; затем от каталога project YAML.
-        Пути — через abspath, а не resolve(): `configs` рядом с exe может быть
-        junction/symlink на каталог с другим именем, и resolve() стёр бы предка
-        `configs` из пути.
+        Абсолютный — только он. Иначе: от корня, где лежит `configs/` (ближний
+        предок `configs` в пути project YAML); от каталога project YAML (как до
+        п. 39 — путь, привязанный к самому проекту, важнее мест, зависящих от
+        запуска); от каталога exe (собранный клиент, configs рядом с exe); от
+        cwd; от корня репо. Пути — через abspath, а не resolve(): `configs`
+        рядом с exe может быть junction/symlink на каталог с другим именем, и
+        resolve() стёр бы предка `configs` из пути.
         """
         import os
         import sys
@@ -1555,12 +1556,13 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
             return [p]
         proj = _Path(os.path.abspath(self._project_config_path))
         roots = [a.parent for a in proj.parents if a.name == "configs"][:1]
+        roots.append(proj.parent)
         if getattr(sys, "frozen", False):
             roots.append(_Path(os.path.abspath(sys.executable)).parent)
         roots.append(_Path(os.path.abspath(os.getcwd())))
         roots.append(_Path(os.path.abspath(__file__)).parents[2])
         out = []
-        for c in [r / p for r in roots] + [proj.parent / p]:
+        for c in [r / p for r in roots]:
             if c not in out:
                 out.append(c)
         return out

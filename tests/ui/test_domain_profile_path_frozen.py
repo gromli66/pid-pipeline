@@ -10,6 +10,7 @@
 """
 import os
 import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -131,13 +132,54 @@ def test_profile_found_from_exe_dir_when_frozen(linked_layout, monkeypatch, tmp_
     assert p == linked_layout / "configs" / "projects" / "thermohydraulics" / "domain_profile_kks.yaml"
 
 
-def test_missing_profile_warns_with_candidates(tmp_path, monkeypatch, caplog):
-    d = tmp_path / "configs" / "projects" / "p"
+REL = Path("configs/projects/p/nope.yaml")
+_MOD_ROOT = Path(os.path.abspath(sys.modules[OcrBindingTab.__module__].__file__)).parents[2]
+
+
+@pytest.fixture
+def nested_layout(tmp_path, monkeypatch):
+    """YAML под двумя предками `configs` (ближний — inner), cwd отдельно."""
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    inner = tmp_path / "outer" / "configs" / "inner"
+    d = inner / "configs" / "projects" / "p"
     d.mkdir(parents=True)
-    (d / "p.yaml").write_text(
-        "ocr:\n  domain_profile_path: configs/projects/p/nope.yaml\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
+    y = d / "p.yaml"
+    y.write_text(f"ocr:\n  domain_profile_path: {REL.as_posix()}\n", encoding="utf-8")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    return SimpleNamespace(yaml=y, inner=inner, cwd=cwd, exe=tmp_path / "exe")
+
+
+def test_candidates_order(nested_layout):
+    """Ближний корень configs → каталог YAML → cwd → корень репо (не frozen)."""
+    n = nested_layout
+    got = OcrBindingTab._profile_candidates(_tab(n.yaml), str(REL))
+    assert got == [n.inner / REL, n.yaml.parent / REL, n.cwd / REL, _MOD_ROOT / REL]
+
+
+def test_candidates_order_frozen(nested_layout, monkeypatch):
+    """В собранном клиенте каталог exe — после каталога YAML, до cwd."""
+    n = nested_layout
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(n.exe / "PID_Client.exe"))
+    got = OcrBindingTab._profile_candidates(_tab(n.yaml), str(REL))
+    assert got == [n.inner / REL, n.yaml.parent / REL, n.exe / REL,
+                   n.cwd / REL, _MOD_ROOT / REL]
+
+
+def test_candidates_absolute_only(nested_layout):
+    a = nested_layout.cwd / "abs" / "prof.yaml"
+    assert OcrBindingTab._profile_candidates(_tab(nested_layout.yaml), str(a)) == [a]
+
+
+def test_missing_profile_warns_with_candidates(nested_layout, caplog):
+    """В warning — ровно список опробованных путей (не только путь YAML)."""
+    n = nested_layout
     with caplog.at_level("WARNING", logger="ui.tabs.ocr_binding_tab"):
-        assert OcrBindingTab._try_load_domain_binding_config(_tab(d / "p.yaml")) is None
-    msg = " ".join(r.getMessage() for r in caplog.records if r.levelname == "WARNING")
-    assert "nope.yaml" in msg and "пробовал" in msg and str(tmp_path) in msg
+        assert OcrBindingTab._try_load_domain_binding_config(_tab(n.yaml)) is None
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(msgs) == 1 and "nope.yaml" in msgs[0], msgs
+    tried = msgs[0].split("пробовал: ", 1)[1].split(")", 1)[0]
+    expected = [n.inner / REL, n.yaml.parent / REL, n.cwd / REL, _MOD_ROOT / REL]
+    assert tried == "; ".join(str(c) for c in expected)
