@@ -213,6 +213,11 @@ celery -A worker.celery_app worker --loglevel=debug --concurrency=1 --pool=prefo
 
 # OCR worker
 celery -A worker.celery_app worker --loglevel=debug --concurrency=1 --pool=prefork -Q ocr
+
+# Ручной OCR (п. 21): распознавание областей, выделенных оператором. Без него
+# кнопка распознавания в клиенте через ~12 с отвечает «не начато: сервис
+# ручного OCR занят другим запросом или не запущен».
+celery -A worker.celery_app worker --loglevel=debug --concurrency=1 --pool=prefork -Q ocr_manual -n ocr_manual@%h
 ```
 
 `--concurrency=1` рекомендуется для отладки — одна задача за раз, предсказуемое использование VRAM.
@@ -412,11 +417,11 @@ celery -A worker.celery_app inspect registered
 API уже есть (`STATUS_MACHINE.md §6`). Правок оператора при этом ноль — прогон
 измеряет машину.
 
-Нужен полный P&ID-стек (это **5 сервисов из 15** в `docker-compose.yml`,
+Нужен полный P&ID-стек (сервисы P&ID из `docker-compose.yml`,
 остальные — CVAT; CVAT нужен: этап приёмки bbox идёт через него):
 
 ```bash
-docker compose up -d postgres redis api worker worker_ocr cvat_db \
+docker compose up -d postgres redis api worker worker_ocr worker_ocr_manual cvat_db \
   cvat_redis_inmem cvat_redis_ondisk cvat_server cvat_opa cvat_ui traefik
 ```
 

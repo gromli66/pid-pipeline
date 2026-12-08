@@ -179,20 +179,50 @@ app = _build_app() if (__name__ == "__main__" or os.getenv("PROBE_LOG")) else No
 # Числа боевого конфига (нога C). Тест импортирует их отсюда, а не копирует.
 # --------------------------------------------------------------------------- #
 
+def _module_constants(src: str) -> dict[str, object]:
+    """Числовые и строковые константы уровня модуля (`NAME = 123` / `NAME = "x"`)."""
+    out: dict[str, object] = {}
+    for name, num, text in re.findall(
+            r'^([A-Z][A-Z0-9_]*)\s*=\s*(?:([0-9]+)|"([^"]*)")\s*(?:#.*)?$', src, re.M):
+        out[name] = int(num) if num else text
+    # Производные: `B = A` и `B = A + 20` (так заданы сроки ручного OCR, п. 21).
+    for name, base, add in re.findall(
+            r"^([A-Z][A-Z0-9_]*)\s*=\s*([A-Z][A-Z0-9_]*)(?:\s*\+\s*([0-9]+))?\s*(?:#.*)?$",
+            src, re.M):
+        if isinstance(out.get(base), int):
+            out[name] = out[base] + int(add or 0)
+    return out
+
+
 def task_time_limits() -> dict[str, int]:
-    """{celery-имя задачи -> time_limit} по декораторам `worker/tasks/*.py`."""
+    """{celery-имя задачи -> time_limit} по декораторам `worker/tasks/*.py`.
+
+    Статически, без импорта задач (тянут torch/cv2). Имя и лимит — литералом либо
+    константой своего модуля или `worker/celery_app.py` (там живёт единственное
+    место имени и сроков ручного OCR, п. 21), лимит ещё и как `CONST + N`.
+    """
+    shared = _module_constants(
+        (REPO / "worker" / "celery_app.py").read_text(encoding="utf-8"))
     out: dict[str, int] = {}
     for path in sorted((REPO / "worker" / "tasks").glob("*.py")):
         src = path.read_text(encoding="utf-8")
-        consts = dict(re.findall(r"^([A-Z][A-Z0-9_]*)\s*=\s*([0-9]+)", src, re.M))
+        consts = {**shared, **_module_constants(src)}
         for dec in re.finditer(r"@celery_app\.task\(", src):
             head = src[dec.start():src.index("\ndef ", dec.start())]
-            name = re.search(r'name="([^"]+)"', head)
-            limit = re.search(r"[^_]\btime_limit=(\w+)", head)
+            name = re.search(r'\bname=(?:"([^"]+)"|([A-Z][A-Z0-9_]*))', head)
+            limit = re.search(r"[^_]\btime_limit=([^,)\n]+)", head)
             if not (name and limit):
                 continue
-            raw = limit.group(1)
-            out[name.group(1)] = int(raw) if raw.isdigit() else int(consts[raw])
+            task = name.group(1) or consts[name.group(2)]
+            expr = limit.group(1).split("#", 1)[0].strip()
+            m = re.fullmatch(r"(\w+)(?:\s*\+\s*([0-9]+))?", expr)
+            if m is None:
+                # Молча взять первое слово (`60 * 60` → 60) — значит пропустить
+                # нарушение окна брокера; лучше упасть и научить сканер.
+                raise ValueError(f"{path.name}: {task}: time_limit={expr!r} не разобран")
+            raw = m.group(1)
+            value = int(raw) if raw.isdigit() else int(consts[raw])
+            out[task] = value + int(m.group(2) or 0)
     return out
 
 

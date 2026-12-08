@@ -19,7 +19,9 @@ from pathlib import Path
 
 from celery.exceptions import SoftTimeLimitExceeded
 
-from worker.celery_app import celery_app
+from worker.celery_app import (
+    OCR_MANUAL_SOFT_LIMIT_S, OCR_MANUAL_TASK, OCR_MANUAL_TIME_LIMIT_S, celery_app,
+)
 from worker.utils.db_helpers import set_diagram_error, check_deleted, start_stage, complete_stage, fail_stage, persist_failed_attempt, make_step_reporter
 from app.core import obs
 from app.core.errors import ArtifactMissingError, OcrError
@@ -320,9 +322,24 @@ def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
 
 
 @celery_app.task(
-    name="worker.tasks.ocr.task_recognize_boxes",
-    time_limit=300,
-    soft_time_limit=280,
+    name=OCR_MANUAL_TASK,
+    # Очередь — по маршруту в celery_app (п. 21): отдельный сервис worker_ocr_manual.
+    # Сроки и их неравенство — в celery_app: задача останавливается сама раньше,
+    # чем API перестанет ждать, и API её не прерывает.
+    soft_time_limit=OCR_MANUAL_SOFT_LIMIT_S,
+    time_limit=OCR_MANUAL_TIME_LIMIT_S,
+    # Подтверждение ПОСЛЕ выполнения: пока процесс занят, неподтверждённое
+    # сообщение держит единственный слот предвыборки, и следующий запрос остаётся
+    # в Redis, где воркер при выдаче проверит его срок и отзыв. С подтверждением
+    # сразу воркер забрал бы следующий в буфер пула, и тот выполнился бы
+    # просроченным (red-team п. 21).
+    acks_late=True,
+    # Гибель процесса (OOM) — сразу ошибка оператору, а не повтор: повтор упал бы
+    # так же. Сообщение после гибели всего контейнера вернётся через окно
+    # невидимости и будет снято по сроку `expires` без работы.
+    reject_on_worker_lost=False,
+    # STARTED отличает «сервис не взял задачу» от «не уложился» в ответе API.
+    track_started=True,
 )
 def task_recognize_boxes(diagram_uid: str, boxes: list):
     """П3: распознать переданные ВРУЧНУЮ боксы (ручной режим валидации OCR), батчем.
@@ -350,11 +367,20 @@ def task_recognize_boxes(diagram_uid: str, boxes: list):
     expand_frac = float(os.getenv("OCR_EXPAND_FRAC", "0.07"))
     pad_frac = float(os.getenv("OCR_PAD_FRAC", "0.25"))
     code_fixes = ocr_code_fixes(_diagram_project_code(diagram_uid))
-    items = recognize_given_boxes(
-        image, bxs, device=device,
-        expand_frac=expand_frac, pad_frac=pad_frac, whiten=whiten,
-        code_fixes=code_fixes,
-    )
+    try:
+        items = recognize_given_boxes(
+            image, bxs, device=device,
+            expand_frac=expand_frac, pad_frac=pad_frac, whiten=whiten,
+            code_fixes=code_fixes,
+        )
+    except SoftTimeLimitExceeded:
+        # Свой лимит, а не отзыв из API (п. 21): процесс и Surya в нём живы.
+        # Тип оставляем — API узнаёт по нему «долго» и отвечает оператору.
+        logger.warning("[%s] manual OCR stopped by soft limit %ss, boxes=%d",
+                       diagram_uid, OCR_MANUAL_SOFT_LIMIT_S, len(bxs))
+        raise SoftTimeLimitExceeded(
+            f"Ручное распознавание {len(bxs)} обл. не уложилось в "
+            f"{OCR_MANUAL_SOFT_LIMIT_S} с") from None
     try:
         import torch
         if torch.cuda.is_available():

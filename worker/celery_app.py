@@ -19,6 +19,47 @@ from app.core import obs
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6380/0")
 CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "redis://localhost:6380/0")
 
+# Ручное распознавание текста (п. 21 плана работ) — ЕДИНСТВЕННОЕ место, где заданы
+# очередь, имя задачи и сроки. Оператор выделил область в клиенте и ждёт ответа,
+# поэтому задача идёт не в общую очередь `ocr` (там автоматический OCR листа до
+# ~55 мин в однопоточном воркере), а в свою, которую слушает отдельный сервис
+# `worker_ocr_manual` (docker-compose.yml; `-Q` там сверяется тестом
+# tests/test_ocr_manual_queue.py).
+OCR_MANUAL_QUEUE = "ocr_manual"
+OCR_MANUAL_TASK = "worker.tasks.ocr.task_recognize_boxes"
+#
+# Сроки связаны одним неравенством (его держит тест):
+#     EXPIRES + TIME_LIMIT + 3 <= TIMEOUT,  SOFT_LIMIT < TIME_LIMIT
+# (запас 3 с — на запись результата: без него задача, снятая жёстким лимитом
+# на границе, отвечала бы позже, чем API перестаёт ждать)
+# Задача, начатая не позже срока жизни сообщения, сама останавливается мягким
+# лимитом и отдаёт оператору понятную ошибку раньше, чем API перестанет ждать.
+# Поэтому API бегущую задачу НЕ прерывает (revoke без terminate): сигнал в
+# дочерний процесс billiard оставляет в нём флаги «завершение под контролем», и
+# его последующая настоящая гибель (OOM, segfault) не логируется (red-team п. 21).
+#: Сколько API ждёт ответа воркера, считая от постановки в очередь.
+OCR_MANUAL_TIMEOUT_S = 180
+#: Мягкий лимит задачи: `SoftTimeLimitExceeded` → «выделите меньше областей».
+OCR_MANUAL_SOFT_LIMIT_S = 157
+#: Жёсткий лимит — страховка, если мягкий не сработал (Surya в C-коде долго не
+#: отдаёт управление интерпретатору). Убивает дочерний процесс вместе с кэшем Surya.
+OCR_MANUAL_TIME_LIMIT_S = 167
+#: Срок жизни сообщения. Воркер проверяет его, когда ЗАБИРАЕТ сообщение из Redis
+#: и когда отдаёт его в пул, но не после: сообщение, уже переданное в пул, ждёт
+#: свободного процесса и выполнится, даже просроченное. Поэтому у задачи
+#: `acks_late=True` (worker/tasks/ocr.py): пока процесс занят, неподтверждённое
+#: сообщение держит единственный слот предвыборки (prefetch 1 × concurrency 1), и
+#: следующее не забирается до освобождения — тогда срок и отзыв проверяются.
+#: Но занятый воркер проверит срок лишь после конца чужой задачи, поэтому API
+#: не ждёт этого: не STARTED к EXPIRES + 2 с — отзыв и отказ «занят» сразу
+#: (app/api/ocr.py). Пока сервис лежит, запросы не копятся. Сравнение — по
+#: часам API и воркера; на одном сервере это одни часы.
+OCR_MANUAL_EXPIRES_S = 10
+#: Предел одного обращения API к брокеру/хранилищу результатов (постановка,
+#: чтение состояния, отзыв). Мёртвый Redis держит такой вызов ~64 с (повторы
+#: переподключения celery), а клиент ждёт ответа 200 с (ui/services/api_client.py).
+OCR_MANUAL_BROKER_CALL_S = 5
+
 # Создаём Celery приложение
 celery_app = Celery(
     "pid_pipeline",
@@ -73,6 +114,7 @@ celery_app.conf.update(
         "default": {},
         "gpu": {},   # GPU detection/segmentation/junction
         "ocr": {},   # OCR worker (separate container)
+        OCR_MANUAL_QUEUE: {},  # ручной OCR (п. 21) — сервис worker_ocr_manual
         "sam2": {},  # SAM2 contour extraction (same worker as gpu)
     },
 
@@ -83,6 +125,8 @@ celery_app.conf.update(
 
 # Роутинг задач по очередям
 celery_app.conf.task_routes = {
+    # Точное имя сильнее шаблона `worker.tasks.ocr.*` ниже (п. 21).
+    OCR_MANUAL_TASK: {"queue": OCR_MANUAL_QUEUE},
     "worker.tasks.detection.*": {"queue": "gpu"},
     "worker.tasks.direction.*": {"queue": "gpu"},
     "worker.tasks.segmentation.*": {"queue": "gpu"},
