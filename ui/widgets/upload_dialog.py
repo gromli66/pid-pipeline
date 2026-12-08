@@ -65,20 +65,17 @@ class UploadDialog(QDialog):
             self.project_combo.addItem(proj["name"], proj["code"])
         layout.addRow("Проект:", self.project_combo)
 
-        # Метаданные листа (0014): данные None = «не указано».
-        options = options or {}
+        # Метаданные листа (0014): данные None = «не указано». Списки могут
+        # доехать позже открытия диалога (`set_options`, запрос вне GUI-потока).
+        self._form = layout
         self.station_combo = QComboBox()
-        self.station_combo.addItem(STATION_UNKNOWN_LABEL, None)
-        for name in options.get("stations") or []:
-            self.station_combo.addItem(name, name)
-        self.sheet_type_combo = self._code_combo(options.get("sheet_types"))
-        self.designation_combo = self._code_combo(options.get("designation_types"))
+        self.sheet_type_combo = QComboBox()
+        self.designation_combo = QComboBox()
         for label, combo in (("Станция:", self.station_combo),
                              ("Тип листа:", self.sheet_type_combo),
                              ("Тип обозначений:", self.designation_combo)):
             layout.addRow(label, combo)
-            if combo.count() <= 1:
-                layout.setRowVisible(combo, False)
+        self.set_options(options)
 
         # Страница PDF (скрыто по умолчанию, показывается при выборе PDF)
         self.page_spin = QSpinBox()
@@ -102,13 +99,30 @@ class UploadDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addRow(buttons)
 
-    @staticmethod
-    def _code_combo(items) -> QComboBox:
-        combo = QComboBox()
-        combo.addItem(TYPE_UNKNOWN_LABEL, None)
-        for item in items or []:
-            combo.addItem(item.get("name") or item["code"], item["code"])
-        return combo
+    def set_options(self, options: Optional[dict]) -> None:
+        """Заполнить списки станций и типов; выбор оператора сохраняется.
+
+        Пустой список (старый сервер, нет файла станций, сбой) — строка
+        скрыта, остаётся «не указано».
+        """
+        options = options or {}
+        stations = [(name, name) for name in options.get("stations") or []]
+        self._fill(self.station_combo, STATION_UNKNOWN_LABEL, stations)
+        for combo, key in ((self.sheet_type_combo, "sheet_types"),
+                           (self.designation_combo, "designation_types")):
+            items = [(item.get("name") or item["code"], item["code"])
+                     for item in options.get(key) or []]
+            self._fill(combo, TYPE_UNKNOWN_LABEL, items)
+
+    def _fill(self, combo: QComboBox, unknown_label: str, items) -> None:
+        chosen = combo.currentData()
+        combo.clear()
+        combo.addItem(unknown_label, None)
+        for label, code in items:
+            combo.addItem(label, code)
+        index = combo.findData(chosen) if chosen is not None else 0
+        combo.setCurrentIndex(max(index, 0))
+        self._form.setRowVisible(combo, combo.count() > 1)
 
     def get_sheet_meta(self) -> dict:
         """{station, sheet_type, designation_type}; None — «не указано»."""

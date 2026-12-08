@@ -124,6 +124,13 @@ class MainWindow(QMainWindow):
         self._projects_fetch = OffGuiFetch(
             lambda: api.list_projects(), name="project-list", parent=self)
         self._projects_fetch.finished.connect(self._on_projects_loaded)
+        # Станции и типы листа для диалога загрузки (В10): диалог открывается
+        # сразу, списки доезжают в него (`_on_upload_options_loaded`).
+        self._upload_options: dict = {}
+        self._upload_dialog = None
+        self._upload_options_fetch = OffGuiFetch(
+            lambda: api.get_upload_options(), name="upload-options", parent=self)
+        self._upload_options_fetch.finished.connect(self._on_upload_options_loaded)
 
         # UI
         self._setup_ui()
@@ -401,11 +408,17 @@ class MainWindow(QMainWindow):
         if not self._projects:
             self._projects = [dict(p) for p in _FALLBACK_PROJECTS]
 
-        # Станции/типы листа — короткий запрос перед диалогом; сбой или старый
-        # сервер → пустые списки, диалог без выбора станции (не отказ).
-        options = self.api_client.get_upload_options()
-        dialog = UploadDialog(self._projects, self, options=options)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        # Станции/типы листа — вне GUI-потока: диалог открывается сразу с
+        # прошлыми списками, свежие доезжают в него. Сбой или старый сервер →
+        # пустые списки, загрузка без станции (не отказ).
+        dialog = UploadDialog(self._projects, self, options=self._upload_options)
+        self._upload_dialog = dialog
+        self._upload_options_fetch.start()
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self._upload_dialog = None
+        if not accepted:
             return
 
         file_path, project_code, pdf_page = dialog.get_values()
@@ -427,6 +440,18 @@ class MainWindow(QMainWindow):
                 self, "Ошибка",
                 f"Не удалось загрузить:\n{exc.message}",
             )
+
+    @Slot(object, object)
+    def _on_upload_options_loaded(self, options, error):
+        if error is not None:
+            # `get_upload_options` сам глотает APIError и не-JSON; здесь —
+            # дефект клиента: след с трассой, списки пустые, загрузка живёт.
+            logger.error("upload-options: отказ вне APIError, выбор станции скрыт",
+                         exc_info=(type(error), error, error.__traceback__))
+            options = {}
+        self._upload_options = options or {}
+        if self._upload_dialog is not None:
+            self._upload_dialog.set_options(self._upload_options)
 
     # === Refresh ===
 

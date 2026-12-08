@@ -837,8 +837,9 @@ Ctrl+S в редакторе делегируется вкладке (`save_requ
 тип обозначений (QComboBox). `get_values()` → `(file_path, project_code, page)`; `get_sheet_meta()` →
 `{station, sheet_type, designation_type}`.
 
-Списки станций и типов приходят из `GET /api/diagrams/upload-options` (`APIClient.get_upload_options`, запрос
-перед открытием диалога). Первый пункт — «Универсальная (станция не указана)» / «Не указан»: такое значение
+Списки станций и типов приходят из `GET /api/diagrams/upload-options` (`APIClient.get_upload_options`) вне
+GUI-потока (`OffGuiFetch` «upload-options» в `MainWindow`): диалог открывается сразу с прошлыми списками, свежие
+доезжают в него `UploadDialog.set_options` (выбор оператора сохраняется). Первый пункт — «Универсальная (станция не указана)» / «Не указан»: такое значение
 не шлётся вовсе, сервер пишет NULL («станция неизвестна»). Пустой список (старый сервер, нет файла станций,
 сбой связи) — строка скрыта, загрузка идёт как раньше. Сам список станций правится на сервере (файл
 `STATIONS_FILE`, см. [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md)), не в клиенте.

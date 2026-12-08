@@ -105,3 +105,160 @@ def test_chosen_station_goes_into_the_form(tmp_path):
 def test_options_failure_gives_empty_lists_not_an_error(spy):
     assert spy.get_upload_options() == {"stations": [], "sheet_types": [],
                                         "designation_types": []}
+
+
+# ── Списки станций — вне GUI-потока (red-team Fable, шаг 3, круг 1) ─────────
+#
+# Было: `MainWindow._on_upload_clicked` звал `get_upload_options()` прямо в
+# GUI-потоке — медленный/лежащий сервер держал окно таймаут × повторы до
+# открытия диалога. Теперь диалог открывается сразу, списки доезжают в него.
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from PySide6.QtCore import QEvent, QEventLoop, QObject, QTimer, Signal  # noqa: E402
+
+import ui.widgets.diagram_list as dl  # noqa: E402
+import ui.windows.main_window as mw  # noqa: E402
+
+#: Сколько «сервер» держит запрос списков (повторы клиента).
+HANG_S = 3.0
+#: Потолок от клика до открытия диалога (старый код ждал HANG_S).
+MAX_OPEN_S = 0.5
+
+
+class _FakeAPI:
+    def __init__(self, options_error=None):
+        self.base_url = "http://fake"
+        self.release = threading.Event()
+        self.options_error = options_error
+        self.options_calls = 0
+
+    def health_check(self):
+        return True
+
+    def list_projects(self):
+        return [{"code": "thermohydraulics", "name": "Термогидравлика"}]
+
+    def list_diagrams(self, *a, **kw):
+        return []
+
+    def get_upload_options(self):
+        self.options_calls += 1
+        self.release.wait(HANG_S)
+        if self.options_error is not None:
+            raise self.options_error
+        return dict(OPTIONS)
+
+    def close(self):
+        pass
+
+
+class _FakeStatusProvider(QObject):
+    status_updated = Signal(str, object)
+    stages_updated = Signal(str, object)
+    error_occurred = Signal(str, str)
+
+    def __init__(self, *a, **k):
+        super().__init__()
+
+    def watch(self, uid):
+        pass
+
+    def unwatch(self, uid):
+        pass
+
+    def unwatch_all(self):
+        pass
+
+    def is_watching(self, uid):
+        return True
+
+
+class _NoMsgBox:
+    StandardButton = __import__("PySide6.QtWidgets", fromlist=["QMessageBox"]).QMessageBox.StandardButton
+    calls = []
+
+    @classmethod
+    def warning(cls, *a, **k):
+        cls.calls.append(a)
+        return cls.StandardButton.Ok
+
+    @classmethod
+    def question(cls, *a, **k):
+        cls.calls.append(a)
+        return cls.StandardButton.No
+
+
+def _spin(seconds, until):
+    loop = QEventLoop()
+    QTimer.singleShot(int(seconds * 1000), loop.quit)
+    checker = QTimer()
+    checker.setInterval(10)
+    checker.timeout.connect(lambda: until() and loop.quit())
+    checker.start()
+    loop.exec()
+    checker.stop()
+
+
+def _window(monkeypatch, api, seen):
+    monkeypatch.setattr(mw, "APIClient", lambda *a, **k: api)
+    monkeypatch.setattr(mw, "StatusProvider", _FakeStatusProvider)
+    monkeypatch.setattr(mw, "QMessageBox", _NoMsgBox)
+    monkeypatch.setattr(dl, "QMessageBox", _NoMsgBox)
+
+    def fake_exec(dialog):
+        # Модальный цикл диалога: крутим события, пока списки не доедут
+        # (или не выйдет срок), и отменяем — загрузка не нужна.
+        seen["opened_at"] = time.perf_counter()
+        seen["stations_at_open"] = dialog.station_combo.count()
+        api.release.set()
+        _spin(2.0, until=lambda: api.options_calls and dialog.station_combo.count() > 1)
+        _spin(0.2, until=lambda: False)
+        seen["meta"] = dialog.get_sheet_meta()
+        seen["stations"] = [dialog.station_combo.itemData(i)
+                            for i in range(dialog.station_combo.count())]
+        seen["types"] = dialog.sheet_type_combo.count()
+        return mw.QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(mw.UploadDialog, "exec", fake_exec)
+    return mw.MainWindow()
+
+
+def _close(win, api):
+    api.release.set()
+    win.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    time.sleep(0.05)
+
+
+def test_upload_dialog_opens_at_once_and_stations_arrive_into_it(qapp, monkeypatch):
+    api, seen = _FakeAPI(), {}
+    win = _window(monkeypatch, api, seen)
+    try:
+        t0 = time.perf_counter()
+        win._on_upload_clicked()
+        assert seen["opened_at"] - t0 < MAX_OPEN_S, "диалог ждал списки в GUI-потоке"
+        assert seen["stations_at_open"] == 1          # пока только «не указана»
+        assert seen["stations"] == [None, "station_a", "station_b"]
+        assert seen["types"] == 2
+        assert seen["meta"]["station"] is None        # выбор оператора не подменён
+    finally:
+        _close(win, api)
+
+
+@pytest.mark.parametrize("error", [ValueError("not json"), RuntimeError("defect")],
+                         ids=["not-json", "defect"])
+def test_options_failure_leaves_the_dialog_usable_without_station(qapp, monkeypatch, error):
+    api, seen = _FakeAPI(options_error=error), {}
+    win = _window(monkeypatch, api, seen)
+    try:
+        t0 = time.perf_counter()
+        win._on_upload_clicked()
+        assert seen["opened_at"] - t0 < MAX_OPEN_S
+        assert seen["stations"] == [None]
+        assert seen["meta"] == {"station": None, "sheet_type": None,
+                                "designation_type": None}
+        assert _NoMsgBox.calls == []                   # без модалки об ошибке
+    finally:
+        _close(win, api)
