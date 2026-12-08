@@ -179,3 +179,47 @@ def test_hung_ping_is_single_flight(monkeypatch):
     result, _, _ = _run_with_ticker(main_mod.health_check(db=_FakeDB()))
     assert result["status"] == "healthy", result
     assert len(started) == 2
+
+
+_EXIT_SCRIPT = r"""
+import asyncio, sys, threading
+import app.main as m
+from worker.celery_app import celery_app
+
+class _DB:
+    async def execute(self, *a, **k):
+        return None
+
+forever = threading.Event()
+celery_app.control.ping = lambda *a, **k: forever.wait()   # брокер молчит вечно
+m.HEALTH_PING_BUDGET_S = 0.2
+r = asyncio.run(m.health_check(db=_DB()))
+assert r["checks"]["redis"] == "unhealthy", r
+print("answered", flush=True)
+"""
+
+
+def test_process_exits_while_ping_hangs():
+    """Висящий ping не держит выход процесса: нить — daemon (нить пула
+    `concurrent.futures` интерпретатор join-ит на выходе — остановка
+    сервера висела бы до SIGKILL)."""
+    import os
+    import subprocess
+    import sys
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    t0 = time.perf_counter()
+    try:
+        # Без подмены БД из conftest (sqlite без async-драйвера): движок
+        # создаётся на импорте, подключения в скрипте нет.
+        env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
+        r = subprocess.run([sys.executable, "-X", "utf8", "-c", _EXIT_SCRIPT],
+                           cwd=root, env=env, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("процесс не вышел за 60 с: висящий ping держит выход")
+    took = time.perf_counter() - t0
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "answered" in r.stdout
+    # Импорт app.main ~2–3 с; без daemon-нити выход не наступил бы вовсе.
+    assert took < 30, f"выход занял {took:.1f} с"
