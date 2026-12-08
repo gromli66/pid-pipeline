@@ -24,6 +24,7 @@ from PySide6.QtGui import QAction, QFont
 
 from ui.services.api_client import APIClient, APIError, DiagramStatus
 from ui.services.client_logging import bind_uid
+from ui.services.off_gui import OffGuiFetch, run_off_gui
 from ui.services.status_provider import StatusProvider
 from ui.services.thread_lifetime import hand_over
 from ui.widgets.progress_beads import ProgressBeads, BeadInfo, BeadState
@@ -681,6 +682,13 @@ class DiagramWorkspace(QWidget):
         self._ocr_rerun_blocked: Optional[str] = None
         self._ocr_rerun_forceable = False   # снимается подтверждением (R2-1)
         self._ocr_rerun_checked_at: Optional[float] = None
+        # Запрос /ocr/status ради запрета — в рабочем потоке (хвост п. 23):
+        # правило зажигания зовут тики поллера и смена статуса, и синхронный
+        # HTTP в GUI-потоке замораживал окно на время ответа сервера.
+        self._ocr_status_req_uid: Optional[str] = None
+        self._ocr_status_fetch = OffGuiFetch(
+            self._fetch_ocr_rerun_status, name="ocr-rerun-status", parent=self)
+        self._ocr_status_fetch.finished.connect(self._on_ocr_rerun_status)
         self._was_status_watching = False  # Paused status polling while tab is open
         # Отказы отправки, о которых сказал веер: ключ бусины → отпечаток строк
         # `/stages` этого этапа, известных НА МОМЕНТ отказа (None — не прочитались).
@@ -1090,6 +1098,7 @@ class DiagramWorkspace(QWidget):
         if "ocr" not in self._action_buttons:
             return
         btn = self._action_buttons["ocr"]
+        self._ocr_lit_status = status
         blocked = self._ocr_rerun_block_reason()
         if status is DiagramStatus.BUILDING_GRAPH:
             btn.setEnabled(False)
@@ -1118,8 +1127,14 @@ class DiagramWorkspace(QWidget):
     # привязки или новым прогоном.
     _OCR_RERUN_CHECK_TTL_S = 10.0
 
-    def _ocr_rerun_block_reason(self) -> Optional[str]:
-        """Причина запрета повторного OCR (кеш на `_OCR_RERUN_CHECK_TTL_S`)."""
+    def _ocr_rerun_block_reason(self, *, fresh: bool = False) -> Optional[str]:
+        """Причина запрета повторного OCR (кеш на `_OCR_RERUN_CHECK_TTL_S`).
+
+        Кеш устарел: для зажигания кнопки (`fresh=False`) запрос уходит в
+        рабочий поток (`OffGuiFetch`), ответ перезажигает кнопку сам, а сейчас
+        отдаётся прежнее знание. Клику (`fresh=True`) ответ нужен до вопроса
+        оператору — `run_off_gui`: окно перерисовывается, ввод ждёт.
+        """
         import time
 
         if not self._uid:
@@ -1129,16 +1144,47 @@ class DiagramWorkspace(QWidget):
         if last is not None and now - last < self._OCR_RERUN_CHECK_TTL_S:
             return getattr(self, "_ocr_rerun_blocked", None)
         self._ocr_rerun_checked_at = now
+        if not fresh:
+            self._ocr_status_req_uid = self._uid
+            self._ocr_status_fetch.start()      # занят — ответ уже в пути
+            return getattr(self, "_ocr_rerun_blocked", None)
+        uid = self._uid
         try:
-            info = self.api_client.get_ocr_status(self._uid)
+            info = run_off_gui(lambda: self.api_client.get_ocr_status(uid),
+                               name="ocr-rerun-status")
         except Exception as exc:  # noqa: BLE001 — сеть/сервер: решает POST
             # Кнопку не гасим по недоступности сервера: его `POST /ocr/start`
             # всё равно откажет тем же текстом.
             logger.warning("[%s] запрет повторного OCR не проверен: %s",
-                           self._uid, exc)
+                           uid, exc)
             return getattr(self, "_ocr_rerun_blocked", None)
         self._note_ocr_status(info)
         return self._ocr_rerun_blocked
+
+    def _fetch_ocr_rerun_status(self):
+        """Рабочий поток: (uid, ответ /ocr/status). Без виджетов."""
+        uid = self._ocr_status_req_uid
+        return uid, self.api_client.get_ocr_status(uid)
+
+    @Slot(object, object)
+    def _on_ocr_rerun_status(self, result, error) -> None:
+        """GUI-поток: ответ о запрете пришёл — перезажечь кнопку, если он иной."""
+        if error is not None:
+            logger.warning("[%s] запрет повторного OCR не проверен: %s",
+                           self._ocr_status_req_uid, error)
+            return
+        uid, info = result
+        if uid != self._uid:
+            return      # лист сменился, пока шёл запрос — ответ чужой
+        before = (self._ocr_rerun_blocked, self._ocr_rerun_forceable)
+        self._note_ocr_status(info)
+        lit = getattr(self, "_ocr_lit_status", None)
+        if ((self._ocr_rerun_blocked, self._ocr_rerun_forceable) != before
+                and lit is not None
+                and lit == getattr(self, "_last_status", None)):
+            # Перезажигаем только кнопку, зажжённую при ТОМ ЖЕ статусе: откат,
+            # случившийся, пока шёл запрос, свою раскраску уже поставил.
+            self._light_ocr_button(lit)
 
     def _note_ocr_status(self, info) -> None:
         """Запомнить из ответа /ocr/status причину запрета повторного OCR."""
@@ -2354,7 +2400,7 @@ class DiagramWorkspace(QWidget):
         Перечень путей остаётся ДОКАЗАТЕЛЬСТВОМ, а не несущей конструкцией:
         новая кнопка, ведущая сюда, получит вопрос без правки её ветки.
         """
-        blocked = self._ocr_rerun_block_reason()
+        blocked = self._ocr_rerun_block_reason(fresh=True)
         force = False
         if blocked and getattr(self, "_ocr_rerun_forceable", False):
             # Старый лист лишь расходится с прежним OCR (ревью Fable R2-1):

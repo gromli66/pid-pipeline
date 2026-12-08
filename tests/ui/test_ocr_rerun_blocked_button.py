@@ -7,6 +7,7 @@
 кнопка серая и объясняет почему (`rerun_blocked` из `/ocr/status`).
 """
 import os
+import threading
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -32,11 +33,22 @@ class BlockingAPI(FakeAPI):
         super().__init__(*a, **kw)
         self.rerun_blocked = rerun_blocked
         self.status_calls = 0
+        self.status_threads = []
 
     def get_ocr_status(self, uid):
         self.status_calls += 1
+        self.status_threads.append(threading.current_thread())
         return {"has_ocr_result": self.has_ocr_result,
                 "rerun_blocked": self.rerun_blocked}
+
+
+def _light(ws, status):
+    """Зажечь кнопку и дождаться ответа /ocr/status из рабочего потока
+    (хвост п. 23: запрос ушёл из GUI-потока, ответ перезажигает кнопку)."""
+    ws._light_ocr_button(status)
+    assert ws._ocr_status_fetch.wait(5)
+    for _ in range(5):
+        QApplication.processEvents()
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +85,7 @@ def bench(qapp, monkeypatch):
                                     "ocr_bound", "completed"])
 def test_button_is_grey_with_explanation_on_legacy_sheet(bench, status):
     ws, api = bench(status, REASON)
-    ws._light_ocr_button(DiagramStatus(status))
+    _light(ws, DiagramStatus(status))
     btn = ws._action_buttons["ocr"]
     assert not btn.isEnabled()
     assert btn.toolTip() == REASON
@@ -89,10 +101,21 @@ def test_button_is_grey_with_explanation_on_legacy_sheet(bench, status):
 
 def test_button_is_green_on_v3_sheet(bench):
     ws, api = bench("ocr_bound", None)
-    ws._light_ocr_button(DiagramStatus.OCR_BOUND)
+    _light(ws, DiagramStatus.OCR_BOUND)
     btn = ws._action_buttons["ocr"]
     assert btn.isEnabled()
     assert btn.toolTip() == ""
+
+
+def test_status_is_not_asked_in_the_gui_thread(bench):
+    """Хвост п. 23: зажигание кнопки не ждёт сервер в GUI-потоке."""
+    ws, api = bench("ocr_bound", REASON)
+    ws._ocr_rerun_checked_at = None          # кеш устарел
+    api.status_threads.clear()
+    _light(ws, DiagramStatus.OCR_BOUND)
+    assert api.status_threads, "запрос не ушёл"
+    assert threading.main_thread() not in api.status_threads
+    assert not ws._action_buttons["ocr"].isEnabled()   # ответ дошёл до кнопки
 
 
 def test_status_is_not_asked_on_every_tick(bench):
@@ -139,7 +162,7 @@ def test_diverged_legacy_sheet_offers_confirmed_replacement(
     try:
         ws.load_diagram(UID, "схема оператора")
         ws._on_stages_updated(UID, [])
-        ws._light_ocr_button(DiagramStatus.OCR_BOUND)
+        _light(ws, DiagramStatus.OCR_BOUND)
         btn = ws._action_buttons["ocr"]
         assert btn.isEnabled()
         assert btn.toolTip() == DIVERGED
