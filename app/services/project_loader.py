@@ -2,6 +2,8 @@
 Project Loader - загрузка конфигурации проектов из YAML файлов.
 """
 
+import logging
+
 import yaml
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -10,6 +12,13 @@ from functools import lru_cache
 
 from app.config import settings
 from app.services import class_display
+
+logger = logging.getLogger(__name__)
+
+# Порог confidence модели детекции, если ключ выпал из YAML: = боевому значению
+# ансамбля (порог после WBF, thermohydraulics.yaml; п. 39). Одно значение для
+# dataclass, формата detection.models и legacy-формата yolo:.
+DEFAULT_DETECTION_CONFIDENCE = 0.5
 
 
 @dataclass
@@ -44,8 +53,7 @@ class DetectionModelConfig:
     type: str = "yolo"                  # Тип модели: "yolo" | "ensemble"
     weights: str = ""                   # Путь к весам (для type=yolo)
     num_classes: int = 39
-    # П. 39: умолчание = боевому значению ансамбля (порог после WBF, thermohydraulics.yaml).
-    confidence: float = 0.5             # Глобальный порог confidence
+    confidence: float = DEFAULT_DETECTION_CONFIDENCE  # Глобальный порог confidence
     class_mapping: Dict[int, int] = field(default_factory=dict)
     description: str = ""               # Описание для UI tooltip
     # TODO: Настроить per-class пороги по результатам валидации.
@@ -281,21 +289,21 @@ class OcrConfig:
     code_fixes: bool = False
 
 
-def _required_enabled(section: str, data: dict) -> bool:
-    """`enabled` этапа, который в бою включён (п. 39 плана работ).
+def _stage_enabled(project: str, section: str, data: dict) -> bool:
+    """`enabled` этапа, который в бою включён (контуры, направление; п. 39).
 
-    Нет секции вовсе — этап выключен (проект без модели этапа). Секция есть,
-    а ключа `enabled` в ней нет — ошибка загрузки: тихое умолчание здесь либо
-    выключало бы боевой этап (контуры, направление), либо включало бы
-    этап без весов.
+    Нет секции или нет ключа `enabled` — этап выключен (`False`), как было до
+    п. 39: ошибка здесь роняла бы загрузку всего проекта (500 на API). Если
+    секция задана, а ключ выпал, — warning: так боевой этап не выключится молча.
     """
     if not data:
         return False
     if "enabled" not in data:
-        raise ValueError(
-            f"{section}.enabled: ключ обязателен, если секция {section} задана "
-            f"(true/false без кавычек)"
+        logger.warning(
+            "Проект %s: в секции %s нет ключа enabled — этап выключен "
+            "(задайте %s.enabled: true/false явно)", project, section, section,
         )
+        return False
     return _strict_bool(section, "enabled", data["enabled"], False)
 
 
@@ -366,6 +374,7 @@ class ProjectLoader:
             data = yaml.safe_load(f)
 
         project = data.get("project", {})
+        project_code = project.get("code", yaml_path.stem)
         cvat = data.get("cvat", {})
         classes_data = data.get("classes", [])
         seg_data = data.get("segmentation", {})
@@ -393,7 +402,7 @@ class ProjectLoader:
                     type=mdata.get("type", "yolo"),
                     weights=mdata.get("weights", ""),
                     num_classes=mdata.get("num_classes", 39),
-                    confidence=mdata.get("confidence", 0.5),
+                    confidence=mdata.get("confidence", DEFAULT_DETECTION_CONFIDENCE),
                     class_mapping={
                         int(k): int(v)
                         for k, v in mdata.get("class_mapping", {}).items()
@@ -447,7 +456,7 @@ class ProjectLoader:
                 type="yolo",
                 weights=yolo_data.get("weights", ""),
                 num_classes=yolo_data.get("num_classes", 36),
-                confidence=yolo_data.get("confidence", 0.8),
+                confidence=yolo_data.get("confidence", DEFAULT_DETECTION_CONFIDENCE),
                 class_mapping={
                     int(k): int(v)
                     for k, v in yolo_data.get("class_mapping", {}).items()
@@ -566,7 +575,7 @@ class ProjectLoader:
 
         ce_data = data.get("contour_extraction", {})
         contour_extraction = ContourExtractionConfig(
-            enabled=_required_enabled("contour_extraction", ce_data),
+            enabled=_stage_enabled(project_code, "contour_extraction", ce_data),
             checkpoint=ce_data.get("checkpoint", ""),
             base_weights=ce_data.get("base_weights", ""),
             confidence_threshold=ce_data.get("confidence_threshold", 0.85),
@@ -578,7 +587,7 @@ class ProjectLoader:
 
         dc_data = data.get("direction_classification", {})
         direction_classification = DirectionClassificationConfig(
-            enabled=_required_enabled("direction_classification", dc_data),
+            enabled=_stage_enabled(project_code, "direction_classification", dc_data),
             weights=dc_data.get("weights", ""),
             device=dc_data.get("device", "cuda"),
             img_size=dc_data.get("img_size", 128),
@@ -591,7 +600,7 @@ class ProjectLoader:
         )
 
         return ProjectConfig(
-            code=project.get("code", yaml_path.stem),
+            code=project_code,
             name=project.get("name", yaml_path.stem),
             cvat_project_name=cvat.get(
                 "project_name", f"P&ID {project.get('name', '')}"

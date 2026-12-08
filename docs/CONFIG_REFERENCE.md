@@ -248,7 +248,7 @@ detection:
 | `models.{id}.name` | str | `""` | Название для UI |
 | `models.{id}.weights` | str | `""` | Путь к весам (внутри Docker: `/models/...`) |
 | `models.{id}.num_classes` | int | `39` | Количество YOLO-классов |
-| `models.{id}.confidence` | float | `0.5` | Глобальный порог confidence (умолчание = боевому порогу ансамбля после WBF, п. 39; legacy-формат `yolo:` — по-прежнему 0.8) |
+| `models.{id}.confidence` | float | `0.5` | Глобальный порог confidence (умолчание = боевому порогу ансамбля после WBF, п. 39; то же умолчание и у legacy-формата `yolo:`) |
 | `models.{id}.class_mapping` | dict | `{}` | YOLO class_id → CVAT category_id (1-based) |
 | `models.{id}.description` | str | `""` | Описание для UI tooltip |
 | `models.{id}.per_class_confidence` | dict | `{}` | Пороги confidence per-class (имя класса → float) |
@@ -379,7 +379,7 @@ contour_extraction:
 
 | Параметр | Тип | Default | Описание |
 |----------|-----|---------|----------|
-| `enabled` | bool | — | Включить контурную экстракцию. Обязателен, если секция задана (иначе ошибка загрузки, п. 39); нет секции — этап выключен |
+| `enabled` | bool | `false` | Включить контурную экстракцию. Задавайте явно: нет ключа или секции — этап выключен, при заданной секции без ключа — warning в лог (п. 39) |
 | `checkpoint` | str | `""` | Путь к fine-tuned SAM2 чекпоинту |
 | `confidence_threshold` | float | `0.85` | Минимальный confidence для принятия контура |
 | `snap_dp_eps` | float | `0.15` | Douglas-Peucker epsilon как доля периметра bbox |

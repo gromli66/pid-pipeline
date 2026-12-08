@@ -69,6 +69,8 @@ ALIGNED = [
     ("skeleton", "max_line_length", 600, SkeletonConfig),
     ("skeleton", "bfs_max_depth", 1000, SkeletonConfig),
     ("skeleton", "mask_thickness", 4, SkeletonConfig),
+    # секция "detection.models.<default_model>" — модель по умолчанию из YAML
+    ("detection.models.*", "confidence", 0.5, DetectionModelConfig),
 ]
 # Остальные ключи skeleton — проверяются все разом (их умолчания и раньше
 # совпадали с YAML, тест держит это равенство).
@@ -83,11 +85,16 @@ def _prod():
                          ids=[f"{s}.{k}" for s, k, _, _ in ALIGNED])
 def test_aligned_default(tmp_path, section, key, value, cls):
     data = _prod()
-    assert data[section][key] == value, "боевое значение сменилось — сверь умолчание"
+    if section == "detection.models.*":
+        node = data["detection"]["models"][data["detection"]["default_model"]]
+        get = lambda loaded: getattr(loaded.detection.get_model(), key)  # noqa: E731
+    else:
+        node = data[section]
+        get = lambda loaded: getattr(getattr(loaded, section), key)  # noqa: E731
+    assert node[key] == value, "боевое значение сменилось — сверь умолчание"
     assert getattr(cls(), key) == value
-    data[section].pop(key)
-    loaded = _load(tmp_path, data)
-    assert getattr(getattr(loaded, section), key) == value
+    node.pop(key)
+    assert get(_load(tmp_path, data)) == value
 
 
 @pytest.mark.parametrize("key", _SKELETON_KEYS)
@@ -110,14 +117,40 @@ def test_detection_confidence_default(tmp_path):
     assert _load(tmp_path, data).detection.get_model().confidence == 0.5
 
 
+def test_detection_confidence_default_legacy_yolo(tmp_path):
+    """Legacy-формат `yolo:` без confidence — то же умолчание, что detection.models."""
+    data = _prod()
+    model = data["detection"]["models"][data["detection"]["default_model"]]
+    data.pop("detection")
+    data["yolo"] = {"weights": model.get("weights", ""), "num_classes": 36}
+    assert _load(tmp_path, data).detection.get_model().confidence == 0.5
+
+
 @pytest.mark.parametrize("section", ["contour_extraction", "direction_classification"])
-def test_stage_enabled_required(tmp_path, section):
-    """Секция есть, `enabled` выпал — ошибка загрузки, а не тихий False."""
+def test_stage_enabled_missing_off_with_warning(tmp_path, caplog, section):
+    """Секция есть, `enabled` выпал — этап выключен, как до п. 39, проект грузится
+    (иначе 500 на API), в логе warning с именем проекта и ключа."""
     data = _prod()
     assert data[section]["enabled"] is True
     data[section].pop("enabled")
-    with pytest.raises(ValueError, match=f"{section}.enabled"):
-        _load(tmp_path, data)
+    with caplog.at_level("WARNING", logger="app.services.project_loader"):
+        loaded = _load(tmp_path, data)
+    assert getattr(loaded, section).enabled is False
+    other = ({"contour_extraction", "direction_classification"} - {section}).pop()
+    assert getattr(loaded, other).enabled is True
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any(section in m and "enabled" in m and loaded.code in m for m in msgs), msgs
+
+
+def test_stage_enabled_missing_project_still_listed(tmp_path):
+    """Проект без ключа не выпадает из load_all (вкладка контуров видит его)."""
+    data = _prod()
+    data["direction_classification"].pop("enabled")
+    d = tmp_path / "proj"
+    d.mkdir()
+    (d / "proj.yaml").write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    loader = ProjectLoader(configs_dir=tmp_path)
+    assert [c.code for c in loader.load_all()] == [loader.load("proj").code]
 
 
 @pytest.mark.parametrize("section", ["contour_extraction", "direction_classification"])
