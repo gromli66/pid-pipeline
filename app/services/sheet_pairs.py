@@ -472,22 +472,31 @@ def _detection_diff(before: Path, after: Path, class_mapping: Optional[dict]) ->
 
 def _mask_diff(pairs) -> Optional[dict]:
     """Маски — по пикселям (бинарно, >0): клиент пересохраняет PNG, байты
-    различаются и без правок. ⚠ Обе маски листа целиком в памяти на время
-    сравнения (A0 — ~2 × 140 МБ, в потоке двери)."""
-    try:
-        import cv2
-        import numpy as np
-    except ImportError:
-        return None
+    различаются и без правок. Те же байты — без декодирования (самый частый
+    случай: «Подтвердить» без правки копирует маску автомата). Иначе обе маски
+    декодируются (A0 — ~2 × 140 МБ), сравнение — полосами по 1024 строки, без
+    временных массивов листа целиком."""
     changed = 0
     for before, after in pairs:
+        if not before.is_file() or not after.is_file():
+            return None
+        if _sha256(before) == _sha256(after):
+            continue
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            return None
         a = cv2.imread(str(before), cv2.IMREAD_GRAYSCALE)
         b = cv2.imread(str(after), cv2.IMREAD_GRAYSCALE)
         if a is None or b is None:
             return None
         if a.shape != b.shape:
             return {"changed_pixels": None, "unchanged": False, "shape_changed": True}
-        changed += int(np.count_nonzero((a > 0) != (b > 0)))
+        for row in range(0, a.shape[0], 1024):
+            changed += int(np.count_nonzero(
+                (a[row:row + 1024] > 0) != (b[row:row + 1024] > 0)))
+        del a, b
     return {"changed_pixels": changed, "unchanged": changed == 0}
 
 
@@ -501,30 +510,48 @@ def _close(u, v, tol=GEOM_TOL) -> bool:
     return u == v
 
 
+def _graph_keys():
+    """Значимые поля узла и ребра — те же, по которым устаревает холст
+    (`modules/graph/core/canvas_state.py::_NODE_KEYS/_EDGE_KEYS`: у половины
+    узлов живых листов `bbox` пуст и положение — в `centroid`; точки
+    подключения рёбер), плюс направление потока (узел `flow_direction`/
+    `direction`, ребро `direction`) и `is_terminal` — раскладку они не
+    двигают, но это правка оператора."""
+    from modules.graph.core.canvas_state import _EDGE_KEYS, _NODE_KEYS
+    return (tuple(_NODE_KEYS) + ("flow_direction", "direction"),
+            tuple(_EDGE_KEYS) + ("direction", "is_terminal"))
+
+
+GRAPH_NODE_KEYS, GRAPH_EDGE_KEYS = _graph_keys()
+
+
 def _graph_diff(before: dict, after: dict) -> dict:
-    """Граф по смыслу: узлы (id, тип, класс, bbox) и рёбра (пара узлов, конец,
-    излом) с допуском `GEOM_TOL` px. Ревизия, текстовый слой, служебные поля
-    не в счёт — их пишут сервер и OCR, а не правка схемы."""
+    """Граф по смыслу: значимые поля узлов и рёбер (`GRAPH_*_KEYS`) с допуском
+    `GEOM_TOL` px. Ревизия, текстовый слой, служебные поля не в счёт — их пишут
+    сервер и OCR, а не правка схемы. Ребро опознаётся парой узлов (порядок —
+    в поле `source`/`target`, его разворот — правка)."""
     def nodes(g):
-        return {str(n.get("id")): (n.get("type"), n.get("class_name"), n.get("bbox"))
-                for n in g.get("nodes") or []}
+        return {str(n.get("id")): n for n in g.get("nodes") or []}
 
     def links(g):
         out = {}
         for e in g.get("links") or g.get("edges") or []:
             key = tuple(sorted((str(e.get("source")), str(e.get("target")))))
-            out.setdefault(key, []).append((bool(e.get("is_terminal")), e.get("waypoints") or []))
+            out.setdefault(key, []).append(e)
         return out
+
+    def same(x, y, keys):
+        return all(_close(x.get(k), y.get(k)) for k in keys)
 
     na, nb = nodes(before), nodes(after)
     la, lb = links(before), links(after)
-    nodes_changed = sorted(k for k in set(na) | set(nb)
-                           if k not in na or k not in nb
-                           or na[k][:2] != nb[k][:2] or not _close(na[k][2], nb[k][2]))
+    nodes_changed = [k for k in set(na) | set(nb)
+                     if k not in na or k not in nb or not same(na[k], nb[k], GRAPH_NODE_KEYS)]
+    edge_keys = tuple(k for k in GRAPH_EDGE_KEYS if k != "id")
     links_changed = [k for k in set(la) | set(lb)
                      if len(la.get(k, ())) != len(lb.get(k, ()))
-                     or any(x[0] != y[0] or not _close(x[1], y[1])
-                            for x, y in zip(la.get(k, ()), lb.get(k, ())))]
+                     or not all(same(x, y, edge_keys)
+                                for x, y in zip(la.get(k, ()), lb.get(k, ())))]
     return {"nodes_changed": len(nodes_changed), "links_changed": len(links_changed),
             "unchanged": not nodes_changed and not links_changed}
 
@@ -597,8 +624,17 @@ def record_after(uid, stage: str, door: str, diagram=None,
         img = image_sha256(uid, base)
         diff = None
         if before_meta is not None and before_meta.get("image_sha256") == img:
-            diff = _content_diff(stage, before_dir, stage_dir(uid, stage, AFTER, base),
-                                 class_mapping)
+            try:
+                diff = _content_diff(stage, before_dir, stage_dir(uid, stage, AFTER, base),
+                                     class_mapping)
+            except Exception as exc:  # noqa: BLE001 — сравнение best-effort: дверь не роняем
+                # MemoryError на A0, cv2.error, битый граф — статистика не должна
+                # отвечать 500 на «Подтвердить»; снимок «после» пишется с null.
+                logger.warning("sheet_pairs %s: сравнение «до/после» этапа %s (%s) не "
+                               "удалось: %r", uid, stage, door, exc, exc_info=True,
+                               extra={"uid": str(uid), "event": "snapshot_diff_failed",
+                                      "stage": stage, "door": door})
+                diff = None
         generation = getattr(diagram, "generation", None) if diagram is not None else None
         meta = {
             "format": FORMAT_VERSION, "uid": str(uid), "stage": stage, "side": AFTER,

@@ -596,10 +596,12 @@ CLI: `python -m modules.canvas_to_fxml graph_canvas.json -o out.fxml [--order do
 (клиент сохраняет безусловно перед «Подтвердить» и автосейвом): `detection` — рамки YOLO с допуском
 1e-4 доли листа, классы «до» переведены `project.yolo.class_mapping` в индексы проекта (вне таблицы —
 `unmapped_before`, без таблицы — `null`); `masks`/`junction` — пиксели масок (>0), `changed_pixels`;
-`graph` — узлы (id, тип, класс, bbox ±1 px) и рёбра (пара узлов, конец, изломы ±1 px), ревизия и
-текстовый слой не в счёт; `contours` — `polygon_validated` против `polygon_auto` ±1 px; `binding` —
+`graph` — поля свежести холста (`canvas_state._NODE_KEYS/_EDGE_KEYS`: centroid, bbox,
+segmentation, source/target, source_point/target_point, waypoints, path) плюс направление
+(`flow_direction`/`direction`) и `is_terminal`, числа ±1 px; ревизия и текстовый слой не в счёт; `contours` — `polygon_validated` против `polygon_auto` ±1 px; `binding` —
 нет привязок `origin: operator`, правленых, ручных (`m_…`) и удалённых оператором блоков; `null` —
-«до» нет или оно с другой картинки.
+«до» нет, оно с другой картинки или сравнение упало (лог `snapshot_diff_failed`; дверь не падает).
+Одинаковые байты масок не декодируются.
 
 **`edits.json`** (6.6): `saves` — число сохранений этапа (`masks/upload`, `nodes/update`, `graph/save`,
 `graph/canvas/save` → этап `fxml`, `contours PUT validated`, `ocr binding/save`, `validation/save`,

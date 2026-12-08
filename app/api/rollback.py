@@ -457,10 +457,6 @@ async def rollback_diagram(
 
     # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
     unlink_artifact_files(uid, art_types)
-    if ArtifactType.ORIGINAL_CLEANED in art_types:
-        # Откат за рамку меняет пиксели: снимки прежней картинки — прочь
-        # (пары `pairs/` живут, их sha картинки — в `verified.json`).
-        _sheet_pairs.drop_snapshots(uid)
 
     # Откат за этап рамки: вернуть сырое изображение в канонический image.png из
     # бэкапа image_raw.png (при очистке мы перезаписали image.png очищенным).
@@ -489,6 +485,12 @@ async def rollback_diagram(
                 logger.error("rollback %s: image_raw.png не вернулся в image.png", uid,
                              exc_info=True)
                 raise
+
+    if ArtifactType.ORIGINAL_CLEANED in art_types:
+        # Откат за рамку меняет пиксели: снимки прежней картинки — прочь (пары
+        # `pairs/` живут, их sha картинки — в `verified.json`). В потоке и ПОСЛЕ
+        # восстановления image.png: между коммитом и им `await` нельзя (п. 41).
+        await asyncio.to_thread(_sheet_pairs.drop_snapshots, uid)
 
     # Отзыв задач старого поколения — после коммита И после диска (см. выше).
     await asyncio.to_thread(revoke_stale_tasks, stale_tasks, uid, stale_reason)

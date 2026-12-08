@@ -608,3 +608,78 @@ def test_freeze_skips_snapshots_of_other_pixels(store):
     sheet_pairs.snapshot_before(UID, "graph")
     frozen = sheet_pairs.freeze_layer(UID, 0, "graph")
     assert "graph" in frozen and "contours" not in frozen
+
+
+# ── red-team 08.12, круг 2 ─────────────────────────────────────────────────
+
+LIVE = {"nodes": [{"id": "c1", "type": "connector", "bbox": None, "centroid": [100, 200]},
+                  {"id": "v1", "type": "equipment", "class_name": "valve",
+                   "bbox": [10, 20, 30, 40], "centroid": [30, 20], "flow_direction": "right"}],
+        "links": [{"id": "e1", "source": "c1", "target": "v1", "is_terminal": False,
+                   "source_point": [100, 200], "target_point": [30, 10],
+                   "direction": "forward"}]}
+
+
+@pytest.mark.parametrize("edit", [
+    ("nodes", 0, "centroid", [100, 230]),           # сдвиг коннектора (bbox у него None)
+    ("links", 0, "source_point", [100, 215]),       # перенос точки подключения
+    ("links", 0, "target_point", [40, 10]),
+    ("links", 0, "direction", "backward"),          # разворот направления ребра
+    ("nodes", 1, "flow_direction", "left"),         # разворот направления узла
+])
+def test_graph_diff_sees_live_sheet_edits(edit, store):
+    """🟡4: значимые поля — как у свежести холста (`canvas_state`), плюс направление."""
+    kind, i, key, value = edit
+    _put(store, "graph/graph.json", json.dumps(LIVE))
+    sheet_pairs.snapshot_before(UID, "graph")
+    _put(store, "graph/graph_validated.json", json.dumps(LIVE))
+    sheet_pairs.record_after(UID, "graph", "t", _diagram("validated_graph"))
+    assert _meta(store, "graph", "after")["confirmed_without_edits"] is True
+    edited = json.loads(json.dumps(LIVE))
+    edited[kind][i][key] = value
+    _put(store, "graph/graph_validated.json", json.dumps(edited))
+    sheet_pairs.record_after(UID, "graph", "t", _diagram("validated_graph"))
+    assert _meta(store, "graph", "after")["confirmed_without_edits"] is False, edit
+
+
+def test_graph_diff_reuses_canvas_keys():
+    from modules.graph.core import canvas_state
+    src = (REPO / "app/services/sheet_pairs.py").read_text(encoding="utf-8")
+    assert "_NODE_KEYS" in src and "_EDGE_KEYS" in src
+    assert set(canvas_state._EDGE_KEYS) <= set(sheet_pairs.GRAPH_EDGE_KEYS)
+    assert set(canvas_state._NODE_KEYS) <= set(sheet_pairs.GRAPH_NODE_KEYS)
+
+
+@pytest.mark.parametrize("exc", [MemoryError("A0"), AttributeError("битый граф"),
+                                 RuntimeError("cv2.error")])
+def test_comparison_failure_does_not_fail_the_door(exc, store, monkeypatch):
+    """🟢: сравнение — best-effort: сбой → null + лог, снимок «после» записан."""
+    _put(store, "graph/graph.json", "{}")
+    sheet_pairs.snapshot_before(UID, "graph")
+    _put(store, "graph/graph_validated.json", "{}")
+
+    def boom(*a, **k):
+        raise exc
+
+    monkeypatch.setattr(sheet_pairs, "_content_diff", boom)
+    assert sheet_pairs.record_after(UID, "graph", "t", _diagram("validated_graph")) is not None
+    after = _meta(store, "graph", "after")
+    assert after["confirmed_without_edits"] is None and after["diff"] is None
+
+
+def test_identical_mask_bytes_are_not_decoded(store, monkeypatch):
+    """Маска без правки (байты те же) не декодируется вовсе — память A0."""
+    _put(store, "segmentation/pipe_mask.png", "same-bytes")
+    sheet_pairs.snapshot_before(UID, "masks")
+    _put(store, "segmentation/pipe_mask_validated.png", "same-bytes")
+    import cv2
+    monkeypatch.setattr(cv2, "imread", lambda *a, **k: pytest.fail("декодировали"))
+    sheet_pairs.record_after(UID, "masks", "t", _diagram("validated_masks"))
+    assert _meta(store, "masks", "after")["confirmed_without_edits"] is True
+
+
+def test_rollback_drops_snapshots_off_the_event_loop():
+    src = ast.unparse(_functions("app/api/rollback.py")["rollback_diagram"])
+    assert "to_thread(_sheet_pairs.drop_snapshots" in src
+    # и не между коммитом и восстановлением image.png (п. 41)
+    assert src.index("os.replace(raw, canon)") < src.index("drop_snapshots")
