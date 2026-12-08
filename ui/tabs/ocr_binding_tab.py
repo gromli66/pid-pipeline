@@ -1484,47 +1484,88 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
 
 
     def _try_load_domain_binding_config(self):
-        """Попробовать загрузить DomainBindingConfig из domain_profile.yaml.
+        """Попробовать загрузить DomainBindingConfig из ocr.domain_profile_path.
 
-        Возвращает DomainBindingConfig или None (если нет domain_profile).
+        Возвращает DomainBindingConfig или None (если профиль не задан/не найден).
         Это нужно чтобы UI работал и с KKS (Latin), и с кириллическим профилем.
+
+        П. 39: только явный путь из project YAML. Автопоиска domain_profile.yaml
+        рядом с project YAML нет (файл был байтовой копией domain_profile_kks.yaml
+        и снят). Относительный путь пишется от корня, где лежит `configs/`:
+        в собранном клиенте это каталог exe (configs кладётся рядом с ним), а
+        рабочий каталог — `_internal`/_MEIPASS (client_main.py), поэтому
+        разрешение от cwd там промахивалось и спасал только автопоиск.
         """
         try:
             from modules.binding.config import DomainBindingConfig
-            from pathlib import Path as _Path
 
-            # 1. Через project config → ocr.domain_profile_path
-            if self._project_config_path:
-                import yaml
-                with open(self._project_config_path, encoding="utf-8") as f:
-                    proj = yaml.safe_load(f)
-                dp_path = (proj.get("ocr", {}) or {}).get("domain_profile_path")
-                if dp_path:
-                    p = _Path(dp_path)
-                    if not p.is_absolute():
-                        p = _Path(self._project_config_path).parent / dp_path
-                    if not p.exists():
-                        # Попробовать от корня проекта
-                        p = _Path(dp_path)
-                    if p.exists():
-                        cfg = DomainBindingConfig.from_yaml(str(p))
-                        if cfg.code_types:
-                            logger.info("Loaded DomainBindingConfig from %s (%d code_types)",
-                                        p, len(cfg.code_types))
-                            return cfg
-
-            # 2. Auto-detect domain_profile.yaml рядом с project config
-            if self._project_config_path:
-                dp = _Path(self._project_config_path).parent / "domain_profile.yaml"
-                if dp.exists():
-                    cfg = DomainBindingConfig.from_yaml(str(dp))
-                    if cfg.code_types:
-                        logger.info("Auto-detected DomainBindingConfig from %s", dp)
-                        return cfg
+            if not self._project_config_path:
+                return None
+            import yaml
+            with open(self._project_config_path, encoding="utf-8") as f:
+                proj = yaml.safe_load(f) or {}
+            dp_path = (proj.get("ocr", {}) or {}).get("domain_profile_path")
+            if not dp_path:
+                return None
+            p = self._resolve_profile_path(dp_path)
+            if p is None:
+                tried = OcrBindingTab._profile_candidates(self, dp_path)
+                logger.warning(
+                    "ocr.domain_profile_path=%r из %s не найден (пробовал: %s) — "
+                    "привязка уйдёт на legacy kks_config.yaml",
+                    dp_path, self._project_config_path,
+                    "; ".join(str(c) for c in tried),
+                )
+                return None
+            cfg = DomainBindingConfig.from_yaml(str(p))
+            if cfg.code_types:
+                logger.info("Loaded DomainBindingConfig from %s (%d code_types)",
+                            p, len(cfg.code_types))
+                return cfg
 
         except Exception as exc:
             logger.debug("DomainBindingConfig not available: %s", exc)
         return None
+
+    def _resolve_profile_path(self, dp_path):
+        """Путь профиля из project YAML → существующий файл или None.
+
+        Кандидаты — `_profile_candidates`; первый существующий.
+        """
+        for c in OcrBindingTab._profile_candidates(self, dp_path):
+            if c.exists():
+                return c
+        return None
+
+    def _profile_candidates(self, dp_path):
+        """Где искать профиль из project YAML (по порядку, без повторов).
+
+        Абсолютный — только он. Иначе: от корня, где лежит `configs/` (ближний
+        предок `configs` в пути project YAML); от каталога project YAML (как до
+        п. 39 — путь, привязанный к самому проекту, важнее мест, зависящих от
+        запуска); от каталога exe (собранный клиент, configs рядом с exe); от
+        cwd; от корня репо. Пути — через abspath, а не resolve(): `configs`
+        рядом с exe может быть junction/symlink на каталог с другим именем, и
+        resolve() стёр бы предка `configs` из пути.
+        """
+        import os
+        import sys
+        from pathlib import Path as _Path
+        p = _Path(dp_path)
+        if p.is_absolute():
+            return [p]
+        proj = _Path(os.path.abspath(self._project_config_path))
+        roots = [a.parent for a in proj.parents if a.name == "configs"][:1]
+        roots.append(proj.parent)
+        if getattr(sys, "frozen", False):
+            roots.append(_Path(os.path.abspath(sys.executable)).parent)
+        roots.append(_Path(os.path.abspath(os.getcwd())))
+        roots.append(_Path(os.path.abspath(__file__)).parents[2])
+        out = []
+        for c in [r / p for r in roots]:
+            if c not in out:
+                out.append(c)
+        return out
 
     def _domain_binding_to_cls_config(self, bcfg):
         """Адаптер: DomainBindingConfig → ClassToKksConfig для legacy KksBinder."""

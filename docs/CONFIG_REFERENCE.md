@@ -58,13 +58,7 @@ ui/services/ui_settings.py ← настройки UI (QSettings, хранятс�
 | `app/config.py` | Env-переменные инфраструктуры |
 | `ui/services/ui_settings.py` | Настройки UI-приложения |
 
-**Проект "ТЭЦ Котельная" (tec_boiler):**
-
-| Файл | Назначение |
-|------|-----------|
-| `configs/projects/tec_boiler/domain_profile.yaml` | Domain profile для ТЭЦ-котельных схем |
-
-Проект `tec_boiler` использует ту же структуру конфигурации, что и `thermohydraulics`. `ProjectLoader` автоматически обнаруживает все проекты в `PROJECTS_CONFIG_DIR`.
+Проектом считается только каталог с одноимённым YAML (`{code}/{code}.yaml`) или плоский `{code}.yaml`: `ProjectLoader.load_all()`/`list_codes()` видят лишь их. Сейчас проект один — `thermohydraulics`; бывший каталог `tec_boiler/` (только domain profile, без project YAML) снят в п. 39 — его OCR-часть один в один лежит в начале `domain_profile_cyrillic.yaml`.
 
 ---
 
@@ -253,8 +247,8 @@ detection:
 | `default_model` | str | `"default"` | ID модели по умолчанию |
 | `models.{id}.name` | str | `""` | Название для UI |
 | `models.{id}.weights` | str | `""` | Путь к весам (внутри Docker: `/models/...`) |
-| `models.{id}.num_classes` | int | `36` | Количество YOLO-классов |
-| `models.{id}.confidence` | float | `0.8` | Глобальный порог confidence |
+| `models.{id}.num_classes` | int | `39` | Количество YOLO-классов |
+| `models.{id}.confidence` | float | `0.5` | Глобальный порог confidence (умолчание = боевому порогу ансамбля после WBF, п. 39; то же умолчание и у legacy-формата `yolo:`) |
 | `models.{id}.class_mapping` | dict | `{}` | YOLO class_id → CVAT category_id (1-based) |
 | `models.{id}.description` | str | `""` | Описание для UI tooltip |
 | `models.{id}.per_class_confidence` | dict | `{}` | Пороги confidence per-class (имя класса → float) |
@@ -293,12 +287,11 @@ segmentation:
 | `overlap` | int | `128` | Перекрытие тайлов (px) |
 | `batch_size` | int | `4` | Batch size инференса |
 | `threshold` | float | `0.5` | Порог бинаризации предсказания |
-| `use_tta` | bool | `true` | Test-Time Augmentation (flip-аугментации) |
-| `binarize` | bool | `true` | Бинаризовать выходную маску |
+| `use_tta` | bool | `false` | Test-Time Augmentation (flip-аугментации). Выкл: x4 времени на CPU (п. 7) |
+| `binarize` | bool | `false` | Бинаризовать вход (A_600 обучена на сыром RGB — выкл, п. 7) |
 | `binarize_method` | str | `"adaptive"` | Метод бинаризации: `"adaptive"` / `"global"` |
 | `postprocess` | bool | `true` | Включить постобработку |
-| `pipe_categories` | list | `["truba"]` | Категории, формирующие pipe mask |
-| `ignore_categories` | list | `["annotation"]` | Категории, исключаемые из node mask |
+| `ignore_categories` | list | `["annotation", "background"]` | Категории, исключаемые из node mask |
 
 **postprocess_config** — вложенная структура постобработки сегментации:
 
@@ -326,12 +319,12 @@ segmentation:
 | `mask_width` | int | `8` | Ширина маски для extend (px) |
 | `extend_radius` | int | `5` | Радиус поиска при extension скелета к узлам (px) |
 | `direction_trace_length` | int | `5` | Длина трассировки для определения направления (px) |
-| `max_line_length` | int | `600` | Макс. длина ребра графа (px). Dataclass fallback = 1000, но YAML проекта задаёт 600. **Приоритет:** значение из YAML всегда переопределяет dataclass default |
+| `max_line_length` | int | `600` | Макс. длина ребра графа (px). Умолчание загрузчика = боевому YAML (п. 39) |
 | `endpoint_search_radius` | int | `5` | Радиус поиска endpoint'ов (px) |
 | `endpoint_line_white_tolerance` | int | `2` | Допуск белых пикселей при поиске endpoint (px) |
 | `skeleton_search_radius` | int | `5` | Радиус поиска пикселей скелета (px) |
 | `skeleton_line_white_tolerance` | int | `2` | Допуск белых пикселей на скелете (px) |
-| `bfs_max_depth` | int | `1000` | Макс. глубина BFS при трассировке (в dataclass default=2000) |
+| `bfs_max_depth` | int | `1000` | Макс. глубина BFS при трассировке |
 | `bfs_iterations` | int | `1` | Количество итераций BFS |
 | `bfs_mask_tolerance` | int | `5` | Допуск маски при BFS (px) |
 | `remove_orphans` | bool | `false` | Удалять orphan-ветки |
@@ -345,7 +338,7 @@ segmentation:
 | `mask_adaptive` | bool | `true` | Адаптивная толщина из реальной ширины труб |
 | `mask_min_thickness` | int | `2` | Минимальный диаметр (px) |
 | `mask_max_thickness` | int | `40` | Максимальный диаметр (px) |
-| `mask_thickness` | int | `4` | Fallback толщина для фиксированного режима (в dataclass default=12) |
+| `mask_thickness` | int | `4` | Fallback толщина для фиксированного режима |
 | `mask_prune_spurs` | int | `5` | Длина шпор для удаления (0 = отключить) |
 | `mask_smooth_size` | int | `5` | Ядро closing-сглаживания (0 = отключить) |
 
@@ -359,8 +352,8 @@ CenterNet-модель для классификации junction (T/X/L-сое�
 | `tile_size` | int | `512` | Размер тайла (px) |
 | `overlap` | int | `128` | Перекрытие тайлов (px) |
 | `batch_size` | int | `8` | Batch size |
-| `junction_threshold` | float | `0.40` | Порог heatmap для junction (в dataclass default=0.55) |
-| `bridge_threshold` | float | `0.45` | Порог heatmap для bridge (в dataclass default=0.60) |
+| `junction_threshold` | float | `0.40` | Порог heatmap для junction |
+| `bridge_threshold` | float | `0.45` | Порог heatmap для bridge |
 | `nms_kernel` | int | `3` | Ядро NMS (px) |
 | `square_size` | int | `15` | Размер квадрата junction-области (px) |
 
@@ -372,7 +365,6 @@ SAM2-модель для извлечения контуров оборудов�
 contour_extraction:
   enabled: true
   checkpoint: "/models/sam2/sam2_pid_best.pth"
-  base_weights: "/models/sam2/sam2_hiera_small.pt"
   confidence_threshold: 0.85
   snap_dp_eps: 0.15
   snap_threshold: 0.08
@@ -387,9 +379,8 @@ contour_extraction:
 
 | Параметр | Тип | Default | Описание |
 |----------|-----|---------|----------|
-| `enabled` | bool | `false` | Включить контурную экстракцию |
+| `enabled` | bool | `false` | Включить контурную экстракцию. Задавайте явно: нет ключа или секции — этап выключен, при заданной секции без ключа — warning в лог (п. 39) |
 | `checkpoint` | str | `""` | Путь к fine-tuned SAM2 чекпоинту |
-| `base_weights` | str | `""` | Путь к базовым весам SAM2 (Hiera Small) |
 | `confidence_threshold` | float | `0.85` | Минимальный confidence для принятия контура |
 | `snap_dp_eps` | float | `0.15` | Douglas-Peucker epsilon как доля периметра bbox |
 | `snap_threshold` | float | `0.08` | Порог "smart snap" для H/V-привязки рёбер (доля стороны bbox) |
@@ -398,48 +389,28 @@ contour_extraction:
 
 ### 3.8 `ocr`
 
-Параметры OCR pipeline (3-проходный Surya OCR + PaddleOCR). Секция `ocr` в project YAML управляет выбором domain profile и тайлингом.
+Боевой OCR — `modules/ocr/pipeline_clean.py` (YOLO-text + Surya) в `worker_ocr`. Из секции `ocr` сервер читает только `enabled` и `code_fixes`; доменных профилей боевой OCR не открывает.
 
 ```yaml
 ocr:
+  enabled: true
   domain_profile_path: "configs/projects/thermohydraulics/domain_profile_kks.yaml"
-  profile_path: "configs/projects/thermohydraulics/ocr_profile.py"   # legacy 1.x
-  profile_class: "KKSProfile"                                        # legacy 1.x
-  no_protection: true
-  tile2_size: 1536
-  tile2_overlap: 256
-  tile3_size: 2560
-  tile3_overlap: 384
 ```
 
 | Параметр | Тип | Default | Описание |
 |----------|-----|---------|----------|
-| `domain_profile_path` | str \| None | `None` | Путь к domain profile YAML (v2.0, приоритет над всем) |
-| `profile_path` | str \| None | `None` | Legacy 1.x: путь к Python-файлу профиля |
-| `profile_class` | str | `"KKSProfile"` | Legacy 1.x: имя класса в Python-профиле |
-| `no_protection` | bool | `true` | Отключить protection padding вокруг текста |
-| `tile2_size` | int | `1536` | Размер тайла второго прохода OCR (px) |
-| `tile2_overlap` | int | `256` | Перекрытие тайлов второго прохода (px) |
-| `tile3_size` | int | `2560` | Размер тайла третьего прохода OCR (px) |
-| `tile3_overlap` | int | `384` | Перекрытие тайлов третьего прохода (px) |
+| `enabled` | bool | `true` | `false` — этап OCR пропускается (после контуров сразу привязка/правка) |
 | `code_fixes` | bool | `false` | П. 20: лечение OCR кодом в боевом `modules/ocr/pipeline_clean.py` — двойники Α/A/А приводятся к алфавиту слова до фильтра мусора, Surya с `max_tokens=64`, второй проход YOLO-text по листу, повёрнутому на 90° (вертикальный текст). Авто- и ручной путь. Только `true`/`false` без кавычек, иначе ошибка загрузки проекта. Выкл — выход прежний побайтно. Нужен рестарт `worker_ocr` |
+| `domain_profile_path` | str \| None | `None` | Доменный профиль привязки (`domain_profile_kks.yaml` / `domain_profile_cyrillic.yaml`). Читает только legacy-путь клиента во вкладке привязки текста; на распознавание не влияет. Только явный путь: автопоиска `domain_profile.yaml` рядом с project YAML нет (снят в п. 39) |
 
-**Приоритет загрузки профиля:** `domain_profile_path` (v2.0) → `profile_path` (v1.x .py) → auto-detect `domain_profile.yaml` рядом с project YAML.
+Ключи `profile_path`, `profile_class` (legacy 1.x), `no_protection`, `tile2_*`, `tile3_*` сняты из YAML в п. 39: читателя у них не было (тайлинг и защита текста — параметры старого 3-проходного `modules/ocr/pipeline.py`, который боевой путь не вызывает). Поля `OcrConfig` с прежними умолчаниями в загрузчике пока остались.
 
 ### 3.9 `text_recognition` (legacy)
 
-Секция `text_recognition` внутри project YAML — legacy-механизм привязки OCR-результатов к графу. В v2.0 эта логика перенесена в domain profile (секции `code_types` и `binding`). Если `domain_profile_path` задан, `text_recognition` игнорируется.
+Секция `text_recognition` внутри project YAML — legacy-механизм привязки OCR-результатов к графу. В v2.0 эта логика перенесена в domain profile (секции `code_types` и `binding`). Читается только подсекция `pipe_diameter` (`TextRecognitionConfig.from_dict`, legacy-путь клиента) и только когда domain profile не загрузился. Подсекция `kks` снята в п. 39 — её не читал никто.
 
 ```yaml
 text_recognition:
-  kks:
-    patterns:
-      - name: "standard_kks"
-        regex: "..."
-    binding:
-      target: "equipment"
-      method: "nearest_bbox"
-      max_distance: 150
   pipe_diameter:
     ocr_corrections:
       - pattern: "^0([yYvVуУ])"
@@ -623,7 +594,7 @@ fragment_head match_only    → FRAG
 
 ### 4.4 Переключение профиля
 
-Переключение между KKS и кириллическим профилем — одна строка в `thermohydraulics.yaml`:
+Переключение между KKS и кириллическим профилем — одна строка в `thermohydraulics.yaml`. Действует только на legacy-путь привязки в клиенте (вкладка привязки текста): боевой OCR (`worker_ocr`) профиля не читает, распознавание от строки не меняется.
 
 ```yaml
 ocr:
@@ -633,11 +604,7 @@ ocr:
 # domain_profile_path: "configs/projects/thermohydraulics/domain_profile_cyrillic.yaml"
 ```
 
-После изменения — рестарт OCR-воркера:
-
-```bash
-docker-compose restart worker_ocr
-```
+Рестарт воркеров не нужен; клиент перечитывает project YAML при открытии вкладки (в собранном клиенте — `configs/` рядом с exe).
 
 ---
 

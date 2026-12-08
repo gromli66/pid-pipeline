@@ -2,7 +2,12 @@
 """
 Тест Фазы 7: кириллический профиль из чистого YAML vs Python-класс.
 
-Сравнивает ConfigDrivenProfile(tec_boiler/domain_profile.yaml) с PidCyrillicProfile.
+Сравнивает ConfigDrivenProfile(thermohydraulics/domain_profile_cyrillic.yaml) с PidCyrillicProfile.
+
+П. 39: до него тест читал tec_boiler/domain_profile.yaml — каталог снят (не проект:
+без tec_boiler.yaml ProjectLoader его не видел). Тот файл — первые 342 строки
+domain_profile_cyrillic.yaml один в один; _cyrillic только дописывает code_types
+и binding, которые этот тест не читает.
 """
 
 import sys, os
@@ -18,14 +23,14 @@ if not py_path.exists():
     # Попробуем другие места
     for candidate in [
         Path(__file__).parent.parent / "pid_cyrillic.py",
-        Path(__file__).parent.parent / "configs" / "projects" / "tec_boiler" / "pid_cyrillic.py",
         Path(__file__).parent.parent / "modules" / "ocr" / "profiles" / "pid_cyrillic.py",
     ]:
         if candidate.exists():
             py_path = candidate
             break
 
-yaml_path = Path(__file__).parent.parent / "configs" / "projects" / "tec_boiler" / "domain_profile.yaml"
+yaml_path = (Path(__file__).parent.parent / "configs" / "projects" / "thermohydraulics"
+             / "domain_profile_cyrillic.yaml")
 
 # ═══ Тестовые строки из документации профиля ═══
 TEST_CASES_CLASSIFY = [

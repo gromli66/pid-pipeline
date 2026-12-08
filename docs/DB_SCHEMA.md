@@ -110,7 +110,7 @@ erDiagram
 
 | Колонка | Тип | Constraints | Описание |
 |---------|-----|------------|----------|
-| `code` | `VARCHAR(50)` | PK | Уникальный код: `thermohydraulics`, `tec_boiler` |
+| `code` | `VARCHAR(50)` | PK | Уникальный код проекта, например `thermohydraulics` |
 | `name` | `VARCHAR(200)` | NOT NULL | Человекочитаемое имя |
 | `cvat_project_id` | `INTEGER` | nullable | ID проекта в CVAT (создаётся при первом экспорте) |
 | `cvat_project_name` | `VARCHAR(200)` | nullable | Имя проекта в CVAT |

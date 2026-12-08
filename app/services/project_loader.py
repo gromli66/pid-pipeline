@@ -2,6 +2,8 @@
 Project Loader - загрузка конфигурации проектов из YAML файлов.
 """
 
+import logging
+
 import yaml
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -10,6 +12,13 @@ from functools import lru_cache
 
 from app.config import settings
 from app.services import class_display
+
+logger = logging.getLogger(__name__)
+
+# Порог confidence модели детекции, если ключ выпал из YAML: = боевому значению
+# ансамбля (порог после WBF, thermohydraulics.yaml; п. 39). Одно значение для
+# dataclass, формата detection.models и legacy-формата yolo:.
+DEFAULT_DETECTION_CONFIDENCE = 0.5
 
 
 @dataclass
@@ -44,7 +53,7 @@ class DetectionModelConfig:
     type: str = "yolo"                  # Тип модели: "yolo" | "ensemble"
     weights: str = ""                   # Путь к весам (для type=yolo)
     num_classes: int = 39
-    confidence: float = 0.8             # Глобальный порог confidence
+    confidence: float = DEFAULT_DETECTION_CONFIDENCE  # Глобальный порог confidence
     class_mapping: Dict[int, int] = field(default_factory=dict)
     description: str = ""               # Описание для UI tooltip
     # TODO: Настроить per-class пороги по результатам валидации.
@@ -145,8 +154,9 @@ class SegmentationConfig:
     pipe_categories: List[str] = field(
         default_factory=lambda: ["truba"]
     )
+    # П. 39: умолчание = боевому YAML (background тоже вне node_mask скелета).
     ignore_categories: List[str] = field(
-        default_factory=lambda: ["annotation"]
+        default_factory=lambda: ["annotation", "background"]
     )
 
 
@@ -163,19 +173,19 @@ class SkeletonConfig:
     mask_width: int = 8
     extend_radius: int = 5
     direction_trace_length: int = 5
-    max_line_length: int = 1000
+    max_line_length: int = 600              # п. 39: = боевому YAML
     endpoint_search_radius: int = 5
     endpoint_line_white_tolerance: int = 2
     skeleton_search_radius: int = 5
     skeleton_line_white_tolerance: int = 2
-    bfs_max_depth: int = 2000
+    bfs_max_depth: int = 1000               # п. 39: = боевому YAML
     bfs_iterations: int = 1
     bfs_mask_tolerance: int = 5
     remove_orphans: bool = False
     orphan_trim_length: int = 5
     orphan_touch_distance: int = 3
     # Параметры mask_generation (skeleton → mask)
-    mask_thickness: int = 12
+    mask_thickness: int = 4                 # п. 39: = боевому YAML
     mask_adaptive: bool = True
     mask_min_thickness: int = 2
     mask_max_thickness: int = 40
@@ -214,8 +224,9 @@ class JunctionSegConfig:
     tile_size: int = 512
     overlap: int = 128
     batch_size: int = 8
-    junction_threshold: float = 0.55
-    bridge_threshold: float = 0.60
+    # П. 39: умолчания = боевому YAML (пороги под текущую модель перекрёстков).
+    junction_threshold: float = 0.40
+    bridge_threshold: float = 0.45
     nms_kernel: int = 3
     square_size: int = 15
     # П. 11 (J-S1): жадный NMS по радиусу (px) внутри головы; 0 = выкл (выход прежний).
@@ -245,7 +256,7 @@ class DirectionClassificationConfig:
     """
     enabled: bool = False
     weights: str = ""                       # путь к best.pt (YOLOv8-cls)
-    device: str = "cuda"
+    device: str = "cuda"                    # не читается: воркер берёт resolve_device() (п. 39)
     img_size: int = 128                     # должен совпадать с обучением
     pad_frac: float = 0.20                  # паддинг кропа (как extract_crops.py)
     # Имена классов объектов, для которых проставляем направление.
@@ -266,7 +277,7 @@ class OcrConfig:
     profile_class: str = "KKSProfile"
     profile_path: Optional[str] = None    # 1.x: путь к .py файлу профиля (приоритет над profile_module)
     profile_yaml: Optional[str] = None
-    # 2.0: путь к единому domain_profile.yaml (приоритет над всем)
+    # 2.0: путь к доменному профилю (domain_profile_kks/_cyrillic.yaml), только явный
     domain_profile_path: Optional[str] = None
     no_protection: bool = True
     tile2_size: int = 1536
@@ -276,6 +287,25 @@ class OcrConfig:
     # П. 20 плана работ: лечение OCR кодом в pipeline_clean (двойники до junk_reason,
     # max_tokens Surya, второй проход по повёрнутому листу). Выкл = прежний выход.
     code_fixes: bool = False
+
+
+def _stage_enabled(project: str, section: str, data: dict) -> bool:
+    """`enabled` этапа, который в бою включён (контуры, направление; п. 39).
+
+    Нет секции или нет ключа `enabled` — этап выключен (`False`), как было до
+    п. 39: ошибка здесь роняла бы загрузку всего проекта (500 на API). Если
+    секция задана, а ключ выпал или пуст (`enabled:` / `~`), — warning: так
+    боевой этап не выключится молча.
+    """
+    if not data:
+        return False
+    if data.get("enabled") is None:
+        logger.warning(
+            "Проект %s: в секции %s нет значения enabled — этап выключен "
+            "(задайте %s.enabled: true/false явно)", project, section, section,
+        )
+        return False
+    return _strict_bool(section, "enabled", data["enabled"], False)
 
 
 def _strict_bool(section: str, key: str, value, default: bool) -> bool:
@@ -345,6 +375,7 @@ class ProjectLoader:
             data = yaml.safe_load(f)
 
         project = data.get("project", {})
+        project_code = project.get("code", yaml_path.stem)
         cvat = data.get("cvat", {})
         classes_data = data.get("classes", [])
         seg_data = data.get("segmentation", {})
@@ -372,7 +403,7 @@ class ProjectLoader:
                     type=mdata.get("type", "yolo"),
                     weights=mdata.get("weights", ""),
                     num_classes=mdata.get("num_classes", 39),
-                    confidence=mdata.get("confidence", 0.8),
+                    confidence=mdata.get("confidence", DEFAULT_DETECTION_CONFIDENCE),
                     class_mapping={
                         int(k): int(v)
                         for k, v in mdata.get("class_mapping", {}).items()
@@ -426,7 +457,7 @@ class ProjectLoader:
                 type="yolo",
                 weights=yolo_data.get("weights", ""),
                 num_classes=yolo_data.get("num_classes", 36),
-                confidence=yolo_data.get("confidence", 0.8),
+                confidence=yolo_data.get("confidence", DEFAULT_DETECTION_CONFIDENCE),
                 class_mapping={
                     int(k): int(v)
                     for k, v in yolo_data.get("class_mapping", {}).items()
@@ -472,7 +503,7 @@ class ProjectLoader:
             postprocess_config=seg_data.get("postprocess_config", {}),
             pipe_categories=seg_data.get("pipe_categories", ["truba"]),
             ignore_categories=seg_data.get(
-                "ignore_categories", ["annotation"]
+                "ignore_categories", ["annotation", "background"]
             ),
         )
 
@@ -484,7 +515,7 @@ class ProjectLoader:
             mask_width=skel_data.get("mask_width", 8),
             extend_radius=skel_data.get("extend_radius", 5),
             direction_trace_length=skel_data.get("direction_trace_length", 5),
-            max_line_length=skel_data.get("max_line_length", 1000),
+            max_line_length=skel_data.get("max_line_length", 600),
             endpoint_search_radius=skel_data.get("endpoint_search_radius", 5),
             endpoint_line_white_tolerance=skel_data.get(
                 "endpoint_line_white_tolerance", 2
@@ -493,13 +524,13 @@ class ProjectLoader:
             skeleton_line_white_tolerance=skel_data.get(
                 "skeleton_line_white_tolerance", 2
             ),
-            bfs_max_depth=skel_data.get("bfs_max_depth", 2000),
+            bfs_max_depth=skel_data.get("bfs_max_depth", 1000),
             bfs_iterations=skel_data.get("bfs_iterations", 1),
             bfs_mask_tolerance=skel_data.get("bfs_mask_tolerance", 5),
             remove_orphans=skel_data.get("remove_orphans", False),
             orphan_trim_length=skel_data.get("orphan_trim_length", 5),
             orphan_touch_distance=skel_data.get("orphan_touch_distance", 3),
-            mask_thickness=skel_data.get("mask_thickness", 12),
+            mask_thickness=skel_data.get("mask_thickness", 4),
             mask_adaptive=skel_data.get("mask_adaptive", True),
             mask_min_thickness=skel_data.get("mask_min_thickness", 2),
             mask_max_thickness=skel_data.get("mask_max_thickness", 40),
@@ -512,8 +543,8 @@ class ProjectLoader:
             tile_size=jseg_data.get("tile_size", 512),
             overlap=jseg_data.get("overlap", 128),
             batch_size=jseg_data.get("batch_size", 8),
-            junction_threshold=jseg_data.get("junction_threshold", 0.55),
-            bridge_threshold=jseg_data.get("bridge_threshold", 0.60),
+            junction_threshold=jseg_data.get("junction_threshold", 0.40),
+            bridge_threshold=jseg_data.get("bridge_threshold", 0.45),
             nms_kernel=jseg_data.get("nms_kernel", 3),
             square_size=jseg_data.get("square_size", 15),
             nms_radius=jseg_data.get("nms_radius", 0),
@@ -521,12 +552,11 @@ class ProjectLoader:
 
         ocr_data = data.get("ocr", {})
 
-        # Auto-detect domain_profile.yaml рядом с project YAML
+        # Профиль — только явный ocr.domain_profile_path. Автопоиска
+        # domain_profile.yaml рядом с project YAML больше нет (п. 39): файл был
+        # байтовой копией domain_profile_kks.yaml и снят, а подхват по имени
+        # тихо менял бы профиль от лишнего файла в каталоге.
         domain_profile_path = ocr_data.get("domain_profile_path", None)
-        if domain_profile_path is None:
-            candidate = yaml_path.parent / "domain_profile.yaml"
-            if candidate.exists():
-                domain_profile_path = str(candidate)
 
         ocr = OcrConfig(
             enabled=ocr_data.get("enabled", True),
@@ -546,7 +576,7 @@ class ProjectLoader:
 
         ce_data = data.get("contour_extraction", {})
         contour_extraction = ContourExtractionConfig(
-            enabled=ce_data.get("enabled", False),
+            enabled=_stage_enabled(project_code, "contour_extraction", ce_data),
             checkpoint=ce_data.get("checkpoint", ""),
             base_weights=ce_data.get("base_weights", ""),
             confidence_threshold=ce_data.get("confidence_threshold", 0.85),
@@ -558,7 +588,7 @@ class ProjectLoader:
 
         dc_data = data.get("direction_classification", {})
         direction_classification = DirectionClassificationConfig(
-            enabled=dc_data.get("enabled", False),
+            enabled=_stage_enabled(project_code, "direction_classification", dc_data),
             weights=dc_data.get("weights", ""),
             device=dc_data.get("device", "cuda"),
             img_size=dc_data.get("img_size", 128),
@@ -571,7 +601,7 @@ class ProjectLoader:
         )
 
         return ProjectConfig(
-            code=project.get("code", yaml_path.stem),
+            code=project_code,
             name=project.get("name", yaml_path.stem),
             cvat_project_name=cvat.get(
                 "project_name", f"P&ID {project.get('name', '')}"

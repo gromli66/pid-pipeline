@@ -11,5 +11,6 @@ API:
   from modules.ocr.domain_profile import BaseDomainProfile, load_profile
   from modules.ocr.evaluate import semantic_regroup
 
-Профили хранятся в configs/projects/<project>/ocr_profile.py
+Python-профили (legacy 1.x) — modules/ocr/profiles/*.py; доменный профиль 2.0 —
+configs/projects/<project>/domain_profile_*.yaml (ocr.domain_profile_path).
 """

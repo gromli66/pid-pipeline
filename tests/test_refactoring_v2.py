@@ -3,7 +3,9 @@
 Верификационный тест рефакторинга OCR + Binding.
 
 Проверяет:
-1. domain_profile.yaml парсится без ошибок
+1. domain_profile_kks.yaml парсится без ошибок
+   (п. 39: до него тест читал domain_profile.yaml — байтовую копию _kks,
+   снятую вместе с автопоиском в ProjectLoader)
 2. ConfigDrivenProfile создаётся из YAML
 3. classify() возвращает корректные категории
 4. is_noise() фильтрует правильно
@@ -25,10 +27,10 @@ from pathlib import Path
 
 
 def test_domain_profile_yaml_parses():
-    """domain_profile.yaml загружается без ошибок."""
+    """domain_profile_kks.yaml загружается без ошибок."""
     import yaml
-    yaml_path = Path(__file__).parent.parent / "configs/projects/thermohydraulics/domain_profile.yaml"
-    assert yaml_path.exists(), f"domain_profile.yaml not found: {yaml_path}"
+    yaml_path = Path(__file__).parent.parent / "configs/projects/thermohydraulics/domain_profile_kks.yaml"
+    assert yaml_path.exists(), f"domain_profile_kks.yaml not found: {yaml_path}"
 
     with open(yaml_path, encoding="utf-8") as f:
         data = yaml.safe_load(f)
@@ -50,7 +52,7 @@ def test_domain_profile_yaml_parses():
 def test_config_driven_profile_creates():
     """ConfigDrivenProfile создаётся из YAML."""
     from modules.ocr.domain_profile import ConfigDrivenProfile
-    yaml_path = Path(__file__).parent.parent / "configs/projects/thermohydraulics/domain_profile.yaml"
+    yaml_path = Path(__file__).parent.parent / "configs/projects/thermohydraulics/domain_profile_kks.yaml"
     profile = ConfigDrivenProfile(yaml_path=str(yaml_path))
 
     assert profile.name == "KKS (Росатом)"
@@ -196,7 +198,7 @@ def test_grouping_passes(profile):
 def test_binding_config_parses():
     """DomainBindingConfig парсится из YAML."""
     from modules.binding.config import DomainBindingConfig
-    yaml_path = Path(__file__).parent.parent / "configs/projects/thermohydraulics/domain_profile.yaml"
+    yaml_path = Path(__file__).parent.parent / "configs/projects/thermohydraulics/domain_profile_kks.yaml"
     cfg = DomainBindingConfig.from_yaml(yaml_path)
 
     assert "equipment_code" in cfg.code_types
@@ -280,28 +282,35 @@ def test_binding_validator(cfg):
     return True
 
 
-def test_project_loader_autodetect():
-    """ProjectLoader автодетектит domain_profile.yaml."""
-    try:
-        from app.services.project_loader import ProjectLoader
-    except ImportError as e:
-        print(f"  ⊘ ProjectLoader: skip (missing dep: {e})")
-        # Verify logic manually
-        yaml_path = Path(__file__).parent.parent / "configs/projects/thermohydraulics/thermohydraulics.yaml"
-        candidate = yaml_path.parent / "domain_profile.yaml"
-        assert candidate.exists(), f"domain_profile.yaml should exist at {candidate}"
-        print(f"  ✓ domain_profile.yaml exists for auto-detect at: {candidate}")
-        return True
+def test_project_loader_domain_profile_explicit():
+    """Профиль проекта берётся только из ocr.domain_profile_path (п. 39).
 
-    configs_dir = Path(__file__).parent.parent / "configs/projects"
-    loader = ProjectLoader(configs_dir)
-    config = loader.load("thermohydraulics")
+    Автопоиск domain_profile.yaml рядом с project YAML снят вместе с самим
+    файлом: путь задаётся в thermohydraulics.yaml явно, и файл по нему есть.
+    """
+    from app.services.project_loader import ProjectLoader
+
+    root = Path(__file__).parent.parent
+    config = ProjectLoader(root / "configs/projects").load("thermohydraulics")
     assert config is not None, "Failed to load thermohydraulics config"
-    assert config.ocr.domain_profile_path is not None, \
-        "domain_profile_path should be auto-detected"
-    assert "domain_profile.yaml" in config.ocr.domain_profile_path
-    print(f"  ✓ ProjectLoader autodetect: {config.ocr.domain_profile_path}")
-    return True
+    assert config.ocr.domain_profile_path == \
+        "configs/projects/thermohydraulics/domain_profile_kks.yaml"
+    assert (root / config.ocr.domain_profile_path).exists()
+
+
+def test_project_loader_no_autodetect(tmp_path):
+    """Лишний domain_profile.yaml рядом с project YAML не подхватывается."""
+    import yaml
+    from app.services.project_loader import ProjectLoader
+
+    d = tmp_path / "proj"
+    d.mkdir()
+    (d / "proj.yaml").write_text(
+        yaml.safe_dump({"project": {"code": "proj"}, "ocr": {"enabled": True}}),
+        encoding="utf-8")
+    (d / "domain_profile.yaml").write_text("meta: {name: stray}\n", encoding="utf-8")
+    config = ProjectLoader(configs_dir=tmp_path).load("proj")
+    assert config.ocr.domain_profile_path is None
 
 
 def main():
@@ -362,7 +371,7 @@ def main():
 
     print("\n── Phase 5: Integration ──")
     try:
-        all_ok &= test_project_loader_autodetect()
+        test_project_loader_domain_profile_explicit()
     except Exception as e:
         print(f"  ✗ ProjectLoader: {e}")
         import traceback; traceback.print_exc()

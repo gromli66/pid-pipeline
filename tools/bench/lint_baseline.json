@@ -4,7 +4,7 @@
    "BLE001",
    "E722"
   ],
-  "total": 169,
+  "total": 162,
   "per_file": {
    "app/api/contours.py": 2,
    "app/api/cvat.py": 2,
@@ -42,7 +42,6 @@
    "tests/test_ocr_phase0.py": 2,
    "tests/test_phase7_cyrillic.py": 1,
    "tests/test_refactoring_v2.py": 6,
-   "tools/check_profile_setup.py": 7,
    "tools/enhance_pid.py": 1,
    "tools/extract_skin_geometry.py": 1,
    "tools/fxml_preview.py": 1,

@@ -394,8 +394,8 @@ segmentation:
       enabled: true
       max_hole_size: 500
 
-  # ─── Категории для node_mask (без изменений) ───
-  pipe_categories: ["truba"]
+  # ─── Категории, исключаемые из node_mask (worker/tasks/skeleton.py) ───
+  # Труба (truba) задана в воркере константой — ключ pipe_categories снят в п. 39.
   ignore_categories: ["annotation", "background"]
 
 # =============================================================================
@@ -447,7 +447,6 @@ junction_seg:
 contour_extraction:
   enabled: true
   checkpoint: "/models/sam2/sam2_pid_best.pth"
-  base_weights: "/models/sam2/sam2_hiera_small.pt"
   confidence_threshold: 0.85
   snap_dp_eps: 0.15
   snap_threshold: 0.08
@@ -470,7 +469,8 @@ direction_classification:
   # Веса YOLOv8-cls (обучены пакетом pid_direction_classifier, best.pt).
   # Положи файл и пропиши путь (в Docker модели монтируются в /models).
   weights: "/models/direction/best.pt"
-  device: "cuda"
+  # Устройство не настраивается здесь: воркер берёт его из resolve_device()
+  # (env воркера; боевой сервер — CPU). Ключ device снят в п. 39.
   img_size: 128          # должен совпадать с обучением
   pad_frac: 0.20         # паддинг кропа (как в extract_crops.py)
   confidence_threshold: 0.5
@@ -485,46 +485,25 @@ direction_classification:
     - rashodomernaya_shaiba
 
 # =============================================================================
-# OCR Pipeline (Phase B) — 3-проходный Surya OCR
+# OCR (Phase B) — боевой путь modules/ocr/pipeline_clean.py (YOLO-text + Surya)
 # =============================================================================
+# Боевой OCR (worker_ocr) из этой секции читает только `enabled` и `code_fixes`
+# (п. 20, по умолчанию false); доменных профилей он не открывает.
 ocr:
   enabled: true    # OCR включён → нормальная последовательность: контуры → OCR → привязка → правка (без прыжка в OCR_BOUND)
-  # ══ 2.0: Переключение OCR-профиля — ОДНА СТРОКА ══
-  #  docker-compose restart worker_ocr
+  # Доменный профиль привязки (legacy-путь клиента, вкладка привязки текста;
+  # уходит в фазе 2). На распознавание НЕ влияет.
   # KKS (Росатом):
   domain_profile_path: "configs/projects/thermohydraulics/domain_profile_kks.yaml"
   # Кириллический (ТЭЦ):
 #  domain_profile_path: "configs/projects/thermohydraulics/domain_profile_cyrillic.yaml"
 
-  # 1.x legacy (используется если domain_profile_path не задан):
-  profile_path: "configs/projects/thermohydraulics/ocr_profile.py"
-  profile_class: "KKSProfile"
-
-  # Параметры pipeline:
-  no_protection: true
-  tile2_size: 1536
-  tile2_overlap: 256
-  tile3_size: 2560
-  tile3_overlap: 384
-
 # =============================================================================
 # Распознавание текста (OCR → привязка к графу)
 # =============================================================================
+# Читается только pipe_diameter (modules/text_binding/config.py, legacy-путь
+# клиента). Блок kks снят в п. 39 — читателя у него не было.
 text_recognition:
-
-  # --- KKS (Kraftwerk-Kennzeichensystem) ---
-  kks:
-    patterns:
-      - name: "standard_kks"
-        # Блок(0-2ц) + Система(2-3б) + FN(2-3ц) + [пробел] + Агрегат(2б) + Счётчик(2-4ц)
-        # Примеры: 10LFN10 AA017, 10LAB30AA201, 2LAC03CT002
-        regex: "(?P<block>\\d{0,2})(?P<system>[A-Za-z]{2,3})(?P<fn>\\d{2,3})\\s*(?P<unit>[A-Za-z]{2})(?P<unit_num>\\d{2,4})"
-        flags: "IGNORECASE"
-        description: "Стандартный KKS: блок + система + агрегат"
-    binding:
-      target: "equipment"
-      method: "nearest_bbox"
-      max_distance: 150
 
   # --- Диаметр трубы ---
   pipe_diameter:
