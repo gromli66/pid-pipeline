@@ -1,19 +1,19 @@
 {
-  "recorded": "2026-12-07",
+  "recorded": "2026-12-08",
   "command": "python -m pytest -q --tb=no -rEf -p no:cacheprovider -o faulthandler_timeout=120",
   "platform": "win32 · CPython 3.11.9",
   "env": "requirements/api.txt + ui.txt + dev.txt + shapely==2.1.2",
   "totals": {
-    "failed": 22,
-    "passed": 6403,
-    "skipped": 42,
+    "failed": 21,
+    "passed": 6572,
+    "skipped": 40,
     "xfailed": 7,
     "errors": 9
   },
-  "collected": 6478,
-  "corpus_local": 0,
-  "collected_git_visible": 6478,
-  "min_collected": 6473,
+  "collected": 6644,
+  "corpus_local": 22,
+  "collected_git_visible": 6622,
+  "min_collected": 6617,
   "per_file": {
     "tests/observability/test_contours_errors.py": [
       5,
@@ -335,6 +335,10 @@
       12,
       "77bfd147ae70"
     ],
+    "tests/test_health_ping_off_loop.py": [
+      8,
+      "3c9aca306101"
+    ],
     "tests/test_junction_nms.py": [
       25,
       "2be326fc36f1"
@@ -383,6 +387,10 @@
       36,
       "1f2025ee49a5"
     ],
+    "tests/test_ocr_manual_queue.py": [
+      44,
+      "bd24699908b2"
+    ],
     "tests/test_ocr_model_cache.py": [
       187,
       "5276b3ef11ff"
@@ -405,7 +413,7 @@
     ],
     "tests/test_phase7_cyrillic.py": [
       1,
-      "23bb8537faab"
+      "2fb198e82270"
     ],
     "tests/test_phase_b_reentry.py": [
       149,
@@ -420,8 +428,8 @@
       "146f0b1e8f9e"
     ],
     "tests/test_project_loader_defaults.py": [
-      3,
-      "835c95193a77"
+      50,
+      "7308897c98b4"
     ],
     "tests/test_projects_classes_contract.py": [
       6,
@@ -452,8 +460,8 @@
       "e7f6258eefd9"
     ],
     "tests/test_refactoring_v2.py": [
-      13,
-      "f6569181a0c8"
+      14,
+      "1e945942001a"
     ],
     "tests/test_requirements_pins.py": [
       9,
@@ -751,6 +759,10 @@
       85,
       "19c3d7a60a2d"
     ],
+    "tests/ui/test_domain_profile_path_frozen.py": [
+      10,
+      "66676414d77e"
+    ],
     "tests/ui/test_download_failure_is_visible.py": [
       30,
       "10e609f922e3"
@@ -867,6 +879,10 @@
       2,
       "120aa99f05fa"
     ],
+    "tests/ui/test_offline_diagram_list.py": [
+      34,
+      "699011d6131d"
+    ],
     "tests/ui/test_operator_error_report.py": [
       9,
       "4571da611d6a"
@@ -969,7 +985,7 @@
     ],
     "tests/ui/test_status_provider_thread.py": [
       10,
-      "ab4edaf4a4a1"
+      "a41d73b30f67"
     ],
     "tests/ui/test_swarm_junction_mask_undo.py": [
       3,
@@ -1055,7 +1071,6 @@
     "tests/test_refactoring_v2.py::test_has_secondary_script",
     "tests/test_refactoring_v2.py::test_is_noise",
     "tests/test_refactoring_v2.py::test_is_target",
-    "tests/test_refactoring_v2.py::test_project_loader_autodetect",
     "tests/test_refactoring_v2.py::test_split_inline",
     "tests/test_refactoring_v2.py::test_unified_matcher",
     "tests/ui/test_canvas_gate_instead_of_fallback.py::test_a_broken_stages_tick_does_not_reload_anything",
