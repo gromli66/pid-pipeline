@@ -29,6 +29,7 @@ from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services.layout_dispatch import dispatch_layout
 from app.services.storage import StorageService
+from app.services.sheet_generation import dispatch_headers
 
 router = APIRouter()
 
@@ -115,6 +116,7 @@ async def extract_contours(
         args=[str(uid)],
         kwargs={"ann_ids": ann_ids},
         queue="sam2",
+        headers=dispatch_headers(diagram, uid),
     )
     return {
         "status": "started",

@@ -604,3 +604,5 @@ del engine
 if device == "cuda":
     torch.cuda.empty_cache()
 ```
+
+**Файлы результатов задач (В4 шаг 2, 08.12).** Выходы этапов пишутся только через `worker/utils/task_files.py` (`write_json` / `write_text` / `imwrite`): черновик `<имя>.<pid>.<поток>.tmp<расширение>` рядом с целью, сверка номера поколения задачи с листом, `os.replace`. Задача прошлого поколения файл не заменяет (`StaleGenerationError`), обрыв записи цель не усекает, байты те же. Прямые `cv2.imwrite`/`open(…,"w")` в `worker/tasks/` запрещены сторожем `tests/test_task_files.py` (исключения со своей атомарностью: FXML, `coco_validated.json`, холст раскладки). Номер поколения задача получает заголовком `pid_generation` уже при постановке из API (`dispatch_headers`).

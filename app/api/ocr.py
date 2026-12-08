@@ -25,6 +25,7 @@ from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services import graph_store
 from app.services.storage import StorageService
+from app.services.sheet_generation import dispatch_headers
 from modules.graph.core import text_binding
 
 logger = logging.getLogger(__name__)
@@ -244,6 +245,7 @@ async def start_ocr(
             "worker.tasks.ocr.task_run_ocr",
             args=[str(uid)],
             queue="ocr",
+            headers=dispatch_headers(diagram, uid),
             **extra,
         )
         task_id = result.id
@@ -764,6 +766,7 @@ async def recognize_ocr_boxes(
             args=[str(uid), boxes],
             queue=OCR_MANUAL_QUEUE,
             expires=OCR_MANUAL_EXPIRES_S,
+            headers=dispatch_headers(diagram, uid),
         ), timeout=OCR_MANUAL_BROKER_CALL_S)
     except (*_REDIS_DOWN_ERRORS, RuntimeError) as e:
         if not _redis_down(e):

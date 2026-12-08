@@ -71,7 +71,8 @@ def _save_mask_visualization(
     overlay[mask_bool] = color  # BGR
     vis = cv2.addWeighted(overlay, alpha, vis, 1.0 - alpha, 0)
 
-    cv2.imwrite(str(output_path), vis)
+    from worker.utils import task_files
+    task_files.imwrite(output_path, vis)
 
 
 # =============================================================================
@@ -383,7 +384,8 @@ def task_skeletonize(
             logger.warning("direction-box tails restore failed: %s", tails_exc,
                            exc_info=True)
 
-        cv2.imwrite(str(skeleton_mask_output_path), mask_result)
+        from worker.utils import task_files
+        task_files.imwrite(skeleton_mask_output_path, mask_result)
 
         mask_pixels = int(np.sum(mask_result > 127))
         logger.info("Skeleton mask created: %d pixels", mask_pixels)
@@ -635,7 +637,8 @@ def task_skeletonize_simple(
                                exc_info=True)
 
             refined_path = diagram_dir / "segmentation" / "pipe_mask_refined.png"
-            cv2.imwrite(str(refined_path), refined_mask)
+            from worker.utils import task_files
+            task_files.imwrite(refined_path, refined_mask)
 
             logger.info(
                 "Mask refinement: %d -> %d px (%.1fs, median_thickness=%.1f)",

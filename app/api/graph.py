@@ -26,6 +26,7 @@ from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.models.stage import ProcessingStage, StageStatus, StageType
 from app.services.storage import StorageService
+from app.services.sheet_generation import dispatch_headers
 
 router = APIRouter()
 
@@ -162,6 +163,7 @@ async def start_graph_building(
             celery_app.send_task(
                 "worker.tasks.skeleton.task_skeletonize_simple",
                 args=[str(uid)],
+                headers=dispatch_headers(diagram, uid),
             )
         except Exception as exc:  # noqa: BLE001 — на бою это RuntimeError
             # (мёртвый result-бэкенд), а не OperationalError брокера:
@@ -218,6 +220,7 @@ async def start_graph_building(
         async_result = celery_app.send_task(
             "worker.tasks.graph.task_build_graph",
             args=[str(uid)],
+            headers=dispatch_headers(diagram, uid),
         )
         task_id = async_result.id
     except Exception as exc:
@@ -356,6 +359,7 @@ async def generate_fxml(
             "worker.tasks.graph.task_generate_fxml",
             args=[str(uid)],
             kwargs=task_kwargs,
+            headers=dispatch_headers(diagram, uid),
         )
         task_id = async_result.id
     except Exception as exc:

@@ -14,6 +14,7 @@ from app.core import obs
 from app.core.logging import get_logger
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus
+from app.services.sheet_generation import dispatch_headers
 
 router = APIRouter()
 
@@ -75,6 +76,7 @@ async def start_junction_detection(
             "worker.tasks.junction.task_detect_junctions",
             args=[str(uid), diagram.project_code],
             queue="gpu",
+            headers=dispatch_headers(diagram, uid),
         )
     except Exception as exc:
         # Брокер недоступен — возвращаем состояние, каким оно было до вызова.

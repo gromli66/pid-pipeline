@@ -233,8 +233,11 @@ def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
 
         with obs.step("persist_artifacts", logger):
             ocr_result_path = ocr_dir / "ocr_result.json"
-            with open(ocr_result_path, "w", encoding="utf-8") as f:
-                json.dump(result, f, ensure_ascii=False, indent=2, cls=_NumpyEncoder)
+            # Черновик + `os.replace` при совпадении поколения листа (В4,
+            # шаг 2): ни усечённого файла при обрыве, ни записи поверх отката.
+            from worker.utils import task_files
+            task_files.write_json(ocr_result_path, result, encoding="utf-8",
+                                  ensure_ascii=False, indent=2, cls=_NumpyEncoder)
             logger.info(
                 "[%s] OCR result saved: %d target, %d secondary",
                 diagram_uid,

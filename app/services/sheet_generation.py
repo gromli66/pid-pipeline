@@ -69,6 +69,31 @@ def generation_header(diagram_uid, generation: Optional[int]) -> dict:
     return {GENERATION_HEADER: {"uid": str(diagram_uid), "gen": generation}}
 
 
+def dispatch_headers(diagram, uid=None) -> dict:
+    """Заголовки постановки задачи листа из API: номер поколения НА ПОСТАНОВКЕ.
+
+    Без него номер задачи брался при её старте, и задача, поставленная до
+    отката и дождавшаяся очереди после него, считалась новой (шаг 2 сторожа,
+    дорожка A 08.12). Все `send_task`/`apply_async` из `app/` идут с ним —
+    сторож `tests/test_generation_dispatch.py`.
+    """
+    return generation_header(diagram.uid if uid is None else uid,
+                             getattr(diagram, "generation", None))
+
+
+async def read_dispatch_headers(db, diagram_uid) -> dict:
+    """`dispatch_headers` для места, где строки листа под рукой нет (раскладка)."""
+    from sqlalchemy import select
+
+    from app.models import Diagram
+
+    result = await db.execute(select(Diagram).where(Diagram.uid == diagram_uid))
+    diagram = result.scalar_one_or_none()
+    if diagram is None:
+        return {}
+    return generation_header(diagram_uid, getattr(diagram, "generation", None))
+
+
 async def close_stale_stages(db, diagram_uid, reason: str) -> list:
     """Закрыть SKIPPED незавершённые стадии задач листа — в транзакции нового поколения.
 

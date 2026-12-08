@@ -500,7 +500,8 @@ def task_segment_pipes(
                 node_mask = np.zeros((h, w), dtype=np.uint8)
 
             node_mask_path = seg_dir / "node_mask.png"
-            cv2.imwrite(str(node_mask_path), node_mask)
+            from worker.utils import task_files
+            task_files.imwrite(node_mask_path, node_mask)
 
         # ===== 4. LOAD_MODEL: чекпоинт + U2-Net++ + движок tiled inference =====
         with obs.step("load_model", logger):
@@ -574,7 +575,8 @@ def task_segment_pipes(
         # ===== 6. PERSIST_ARTIFACTS: pipe_mask + overlay + запись в БД =====
         with obs.step("persist_artifacts", logger):
             pipe_mask_path = seg_dir / "pipe_mask.png"
-            cv2.imwrite(str(pipe_mask_path), pipe_mask)
+            from worker.utils import task_files
+            task_files.imwrite(pipe_mask_path, pipe_mask)
 
             # Overlay визуализация (best-effort — не роняет стадию)
             overlay_path = None
@@ -597,7 +599,7 @@ def task_segment_pipes(
                         node_bool.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
                     )
                     cv2.drawContours(overlay, node_contours, -1, (0, 0, 255), 2)
-                    cv2.imwrite(str(overlay_path), overlay)
+                    task_files.imwrite(overlay_path, overlay)
                     logger.info("Segmentation overlay saved: %s", overlay_path.name)
                 except Exception as viz_exc:
                     logger.warning("Failed to create overlay: %s", viz_exc, exc_info=True)

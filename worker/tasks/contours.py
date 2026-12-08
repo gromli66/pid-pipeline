@@ -416,8 +416,9 @@ def _save_and_register(
     from app.models import Artifact, ArtifactType
 
     output_path = contours_dir / "contours_auto.json"
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(result_data, f, ensure_ascii=False, indent=2, cls=_NumpyEncoder)
+    from worker.utils import task_files
+    task_files.write_json(output_path, result_data, encoding="utf-8",
+                          ensure_ascii=False, indent=2, cls=_NumpyEncoder)
 
     rel_path = str(output_path.relative_to(storage_path))
 

@@ -254,8 +254,10 @@ async def dispatch_layout(uid: UUID, db, *, force: bool = False) -> dict:
         await db.refresh(stage)
 
         from app.services.dispatch import async_safe_dispatch
+        from app.services.sheet_generation import read_dispatch_headers
         task_id = await async_safe_dispatch(
-            TASK_NAME, [str(uid), stage.id, source_sha])
+            TASK_NAME, [str(uid), stage.id, source_sha],
+            headers=await read_dispatch_headers(db, uid))
 
         if task_id is None:
             # Брокер недоступен: стадия обязана стать FAILED, иначе гейт будет

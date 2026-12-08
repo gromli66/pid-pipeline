@@ -23,6 +23,7 @@ from app.core import obs
 from app.core.logging import get_logger
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus
+from app.services.sheet_generation import dispatch_headers
 
 router = APIRouter()
 
@@ -100,6 +101,9 @@ async def dispatch_segmentation(db: AsyncSession, diagram: Diagram) -> dict:
 
     uid = str(diagram.uid)
     project_code = diagram.project_code
+    # Номер поколения на постановке (В4, шаг 2): цепочка несёт его первой
+    # задаче, следующей — сторож воркера (`stamp_publish`).
+    headers = dispatch_headers(diagram)
 
     def _send():
         # Обе ветки отправки — под одной защитой: цепочка уходит в брокер тем же
@@ -109,8 +113,9 @@ async def dispatch_segmentation(db: AsyncSession, diagram: Diagram) -> dict:
                 celery_app.signature(_DIRECTION_TASK, args=[uid], immutable=True),
                 celery_app.signature(_SEGMENT_TASK, args=[uid, project_code],
                                      immutable=True),
-            ).apply_async()
-        return celery_app.send_task(task_name, args=[uid, project_code])
+            ).apply_async(headers=headers)
+        return celery_app.send_task(task_name, args=[uid, project_code],
+                                    headers=headers)
 
     try:
         async_result = await asyncio.to_thread(_send)

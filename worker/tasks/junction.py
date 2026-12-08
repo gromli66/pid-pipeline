@@ -234,10 +234,10 @@ def task_detect_junctions(
         with obs.step("postprocess", logger):
             j_mask = create_binary_mask(h, w, junctions, jcfg.square_size)
             b_mask = create_binary_mask(h, w, bridges, jcfg.square_size)
-            cv2.imwrite(str(junction_dir / "junction_mask.png"), j_mask)
-            cv2.imwrite(str(junction_dir / "bridge_mask.png"), b_mask)
+            from worker.utils import task_files
+            task_files.imwrite(junction_dir / "junction_mask.png", j_mask)
+            task_files.imwrite(junction_dir / "bridge_mask.png", b_mask)
 
-            import json
             points_doc = {
                 "junctions": junctions,
                 "bridges": bridges,
@@ -251,13 +251,14 @@ def task_detect_junctions(
             _nms_r = normalize_radius(jcfg.nms_radius)
             if _nms_r > 0:
                 points_doc["nms_radius"] = _nms_r
-            with open(junction_dir / "points.json", "w") as f:
-                json.dump(points_doc, f, indent=2)
+            task_files.write_json(junction_dir / "points.json", points_doc,
+                                  indent=2)
 
         if project_config.save_visualizations:
             vis = create_visualization(img_rgb, skeleton, junctions, bridges, jcfg.square_size)
-            cv2.imwrite(
-                str(junction_dir / "visualization.png"),
+            from worker.utils import task_files
+            task_files.imwrite(
+                junction_dir / "visualization.png",
                 cv2.cvtColor(vis, cv2.COLOR_RGB2BGR),
             )
 

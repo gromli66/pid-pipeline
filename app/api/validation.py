@@ -31,6 +31,7 @@ from app.services.dispatch import async_safe_dispatch
 from app.services.layout_dispatch import dispatch_layout
 from app.services.storage import StorageService
 from app.services.sheet_locks import sheet_lock
+from app.services.sheet_generation import dispatch_headers
 from modules.graph.core import canvas_state
 
 logger = logging.getLogger(__name__)
@@ -694,6 +695,7 @@ async def complete_mask_validation(
         task_id = await async_safe_dispatch(
             "worker.tasks.skeleton.task_skeletonize_simple",
             args=[str(uid)],
+            headers=dispatch_headers(diagram, uid),
         )
         if task_id is None:
             # Молчаливый `None` здесь дороже всего: `validated_masks` не лежит
@@ -889,6 +891,7 @@ async def complete_junction_validation(
                 "worker.tasks.graph.task_build_graph",
                 args=[str(uid)],
                 queue="gpu",
+                headers=dispatch_headers(diagram, uid),
             )
             if task_id is None:
                 await _restore_and_fail(db, diagram, previous_state, "сборки графа")
@@ -908,6 +911,7 @@ async def complete_junction_validation(
                 "worker.tasks.ocr.task_run_ocr",
                 args=[str(uid)],
                 queue="ocr",
+                headers=dispatch_headers(diagram, uid),
             )
             if ocr_task_id is None:
                 # Возвращать состояние ЗДЕСЬ нельзя: сборка графа уже в брокере,
@@ -1063,6 +1067,7 @@ async def complete_simple_graph_validation(
                 "worker.tasks.ocr.task_run_ocr",
                 args=[str(uid)],
                 queue="ocr",
+                headers=dispatch_headers(diagram, uid),
             )
             if task_id is None:
                 # Здесь OCR — единственная задача шага, и возвращать есть куда:
@@ -1486,6 +1491,7 @@ async def complete_graph_validation(
         "worker.tasks.graph.task_generate_fxml",
         args=[str(uid)],
         task_kwargs=({"bridge_gap": bridge_gap} if bridge_gap is not None else None),
+        headers=dispatch_headers(diagram, uid),
     )
     if task_id is None:
         # Путь «после контуров» — второй тупик пункта: `generating_fxml` не лежит
