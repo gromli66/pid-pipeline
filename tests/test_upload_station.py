@@ -171,4 +171,12 @@ def test_station_template_is_in_git_and_real_list_is_ignored():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]
     assert (root / "configs" / "stations.example.txt").is_file()
-    assert "configs/stations.txt" in (root / ".gitignore").read_text(encoding="utf-8")
+    assert "storage/stations.txt" in (root / ".gitignore").read_text(encoding="utf-8")
+
+
+def test_stations_file_defaults_to_server_data_folder():
+    from pathlib import Path
+    from app.services.sheet_meta import stations_file_path
+    assert stations_file_path("", "/storage/diagrams") == Path("/storage/stations.txt")
+    assert stations_file_path("  ", "./storage/diagrams") == Path("./storage/stations.txt")
+    assert stations_file_path("/etc/pid/st.txt", "/storage/diagrams") == Path("/etc/pid/st.txt")

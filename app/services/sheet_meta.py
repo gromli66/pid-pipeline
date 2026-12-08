@@ -5,10 +5,9 @@
 перечислений в БД — значения строкой.
 
 Список станций (В10, фаза 1) — плоский текстовый файл вне git: путь в
-`settings.STATIONS_FILE` (по умолчанию `./configs/stations.txt`, рядом с
-конфигами проектов, но не внутри `configs/projects/` — клиент перебирает
-все `*.yaml` папки проекта, а загрузчик проектов кэширует её на жизнь
-процесса). Шаблон — `configs/stations.example.txt` (в git), реальный файл —
+`settings.STATIONS_FILE`; пусто (по умолчанию) — `stations.txt` в папке
+данных сервера, родителе `STORAGE_PATH` (в контейнерах `/storage/stations.txt`,
+локально `./storage/stations.txt`; В10 — там же потом профили станций). Шаблон — `configs/stations.example.txt` (в git), реальный файл —
 в `.gitignore`. Одна станция на строку, `#` — комментарий, пустые строки и
 повторы пропускаются. Файл перечитывается при каждом запросе (он маленький):
 правка списка не требует перезапуска сервера.
@@ -44,6 +43,14 @@ DESIGNATION_TYPES = {
 
 class SheetMetaError(ValueError):
     """Значение метаданных листа вне допустимого списка (→ 400)."""
+
+
+def stations_file_path(stations_file: str, storage_path: str) -> Path:
+    """Путь списка станций: явный `STATIONS_FILE` или папка данных сервера
+    (родитель `STORAGE_PATH`, рядом с `diagrams/`) — В10."""
+    if stations_file and stations_file.strip():
+        return Path(stations_file.strip())
+    return Path(storage_path).parent / "stations.txt"
 
 
 def load_stations(path: Path | str) -> list[str]:

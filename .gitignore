@@ -29,7 +29,8 @@ eggs/
 *.swo
 
 # Список станций (В10): реальные названия в git не кладём, шаблон —
-# configs/stations.example.txt
+# configs/stations.example.txt; реальный — в папке данных (storage/stations.txt)
+storage/stations.txt
 configs/stations.txt
 
 # Storage (не коммитим файлы диаграмм)

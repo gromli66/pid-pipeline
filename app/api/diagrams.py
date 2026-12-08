@@ -34,7 +34,7 @@ from app.services.storage import StorageService
 from app.services.sheet_locks import sheet_lock
 from app.services.sheet_meta import (
     DESIGNATION_TYPES, SHEET_TYPES, SheetMetaError,
-    load_stations, resolve_code, resolve_station,
+    load_stations, resolve_code, resolve_station, stations_file_path,
 )
 from app.services.project_loader import get_project_loader, ProjectLoader
 from app.services.sheet_generation import (
@@ -162,7 +162,7 @@ async def upload_diagram(
     """
     # Метаданные листа — до любых записей: опечатка не должна оставить лист.
     try:
-        station_value = resolve_station(station, load_stations(settings.STATIONS_FILE))
+        station_value = resolve_station(station, load_stations(stations_file_path(settings.STATIONS_FILE, settings.STORAGE_PATH)))
         sheet_type_value = resolve_code(sheet_type, SHEET_TYPES, "тип листа")
         designation_value = resolve_code(
             designation_type, DESIGNATION_TYPES, "тип обозначений")
@@ -332,7 +332,7 @@ async def upload_options():
     Объявлен до `/{uid}`: иначе путь ушёл бы в разбор uid и вернул 422.
     """
     return UploadOptionsResponse(
-        stations=load_stations(settings.STATIONS_FILE),
+        stations=load_stations(stations_file_path(settings.STATIONS_FILE, settings.STORAGE_PATH)),
         sheet_types=[UploadOption(code=c, name=n) for c, n in SHEET_TYPES.items()],
         designation_types=[UploadOption(code=c, name=n)
                            for c, n in DESIGNATION_TYPES.items()],
