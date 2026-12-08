@@ -81,6 +81,8 @@ class FakeAPI:
         self.hang_s = HANG_S
         self.release = threading.Event()     # досрочно «разбудить» сервер
         self.list_calls = 0
+        self.project_calls = 0
+        self.projects_gate = None            # threading.Event — держать проекты
         self.health_calls = []               # time.perf_counter() каждого вызова
         self.in_flight = 0
         self.max_in_flight = 0
@@ -88,11 +90,15 @@ class FakeAPI:
 
     def health_check(self):
         self.health_calls.append(time.perf_counter())
+        up = not self.down                   # ответ — на момент запроса
         if self.health_delay:
             time.sleep(self.health_delay)
-        return not self.down
+        return up
 
     def list_projects(self):
+        self.project_calls += 1
+        if self.projects_gate is not None:
+            self.projects_gate.wait(5.0)
         # Как настоящий `APIClient.list_projects`: `APIError` глотается,
         # отдаётся запасной список — «успех» и при мёртвом API.
         return [{"code": "thermohydraulics", "name": "Термогидравлика"}]
@@ -774,3 +780,78 @@ def test_thread_start_failure_unlocks(qapp, monkeypatch):
         assert fetch.wait(5.0)
     finally:
         fetch.deleteLater()
+
+
+# ── 8. Круг 3 red-team ────────────────────────────────────────────────────
+
+def test_recheck_requested_during_a_stale_check_is_not_lost(window, qapp):
+    """Значок красный, плановая проверка ушла (API ещё лежал); API поднялся,
+    список пришёл — просьба о проверке, пока старая в полёте, не теряется:
+    после её ответа — ещё одна, значок зеленеет без планового тика."""
+    window.api.down = True
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == DOWN)
+    assert window.connection_label.text() == DOWN
+    window._connection_timer.stop()          # плановых тиков нет
+    _spin(qapp, 0.2)
+    window.api.health_delay = 0.4
+    window._check_connection()               # проверка ушла, пока API лежит
+    _spin(qapp, 0.1)
+    assert window._health_fetch.busy()
+    window.api.down = False
+    window.api.items = [_diagram(7, "новый.png")]
+    window._on_refresh()
+    _spin(qapp, 2.0, until=lambda: _rows(window) == ["новый.png"])
+    assert _rows(window) == ["новый.png"]
+    _spin(qapp, 3.0, until=lambda: window.connection_label.text() == UP)
+    assert window.connection_label.text() == UP, (
+        "просьба о проверке потеряна: значок красный при свежем списке")
+
+
+def test_came_back_reloads_projects_too(window, qapp):
+    """Возврат API по `/health` — перезагружаются и список, и проекты."""
+    window.api.down = True
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == DOWN)
+    projects_before = window.api.project_calls
+    window.api.down = False
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == UP)
+    _spin(qapp, 0.3)
+    assert window.api.project_calls - projects_before == 1, (
+        f"проектов после возврата: {window.api.project_calls - projects_before}")
+
+
+def test_tick_checks_when_red_even_after_fresh_success(window, qapp):
+    """Свежий успех откладывает плановую проверку только при зелёном."""
+    window.api.down = True
+    _spin(qapp, 2.0, until=lambda: window.connection_label.text() == DOWN)
+    assert window.connection_label.text() == DOWN
+    window._connection_timer.stop()
+    window.CONNECTION_IDLE_S = 3600.0
+    _spin(qapp, 0.3)
+    window._last_success = time.monotonic()
+    calls = window.api.health_calls
+    calls.clear()
+    window._on_connection_tick()
+    _spin(qapp, 0.5, until=lambda: calls)
+    assert calls, "тик при красном значке пропущен из-за свежего успеха"
+
+
+def test_projects_request_during_load_is_kept(window, qapp):
+    """Просьба загрузить проекты, пока прошлая загрузка в полёте, — одна
+    догрузка после ответа (как у списка)."""
+    gate = threading.Event()
+    window.api.projects_gate = gate
+    before = window.api.project_calls
+    try:
+        window._load_projects()
+        _spin(qapp, 0.2)
+        window._load_projects()
+        window._load_projects()
+        assert window.api.project_calls - before == 1
+        gate.set()
+        _spin(qapp, 2.0, until=lambda: window.api.project_calls - before >= 2
+              and not window._projects_fetch.busy())
+        _spin(qapp, 0.3)
+        assert window.api.project_calls - before == 2, (
+            f"загрузок проектов: {window.api.project_calls - before} (ждали 2)")
+    finally:
+        gate.set()

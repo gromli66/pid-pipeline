@@ -109,6 +109,11 @@ class MainWindow(QMainWindow):
         self._last_success: Optional[float] = None
         #: `time.monotonic()` начала последней проверки `/health`.
         self._last_check_started: Optional[float] = None
+        #: Просьба о внеочередной проверке пришла, пока проверка была в
+        #: полёте: та могла начаться ДО причины просьбы (red-team, круг 3).
+        self._recheck_wanted = False
+        #: Просьба загрузить проекты, пока прошлая загрузка в полёте.
+        self._projects_pending = False
 
         # Запросы вне GUI-потока (механизм п. 42 — `OffGuiFetch`): без API
         # окно не замирает, в полёте не больше одного запроса каждого вида.
@@ -272,7 +277,12 @@ class MainWindow(QMainWindow):
 
     def _request_recheck(self) -> None:
         """Внеочередной `/health`, не чаще раза в `CONNECTION_RECHECK_S`."""
-        if self._recheck_timer.isActive() or self._health_fetch.busy():
+        if self._recheck_timer.isActive():
+            return
+        if self._health_fetch.busy():
+            # Проверка в полёте могла уйти до успеха/отказа, ради которого
+            # просят: её ответ устарел. Повтор — после него, с тем же дебаунсом.
+            self._recheck_wanted = True
             return
         last = self._last_check_started
         wait_s = 0.0 if last is None else max(
@@ -300,6 +310,9 @@ class MainWindow(QMainWindow):
             logger.info("API снова доступен — перезагружаю список и проекты")
             self._load_projects()
             self.diagram_list.load_diagrams()
+        if self._recheck_wanted:
+            self._recheck_wanted = False
+            self._request_recheck()
 
     def _note_outcome(self, error) -> None:
         """Исход обычного запроса → только решение о проверке, не значок.
@@ -350,8 +363,16 @@ class MainWindow(QMainWindow):
         self.diagram_list.load_diagrams()
 
     def _load_projects(self):
-        """Проекты — в фоне: без API старт окна не замирает на ~14 с."""
-        self._projects_fetch.start()
+        """Проекты — в фоне: без API старт окна не замирает на ~14 с.
+
+        Загрузка в полёте — просьба запоминается, после ответа ещё одна
+        (как у списка): иначе возврат API во время старой загрузки оставлял
+        запасной список проектов до следующего возврата.
+        """
+        if self._projects_fetch.start():
+            self._projects_pending = False
+        else:
+            self._projects_pending = True
 
     @Slot(object, object)
     def _on_projects_loaded(self, projects, error):
@@ -366,6 +387,9 @@ class MainWindow(QMainWindow):
                              exc_info=(type(error), error, error.__traceback__))
             self._projects = [dict(p) for p in _FALLBACK_PROJECTS]
         self.diagram_list.set_projects(self._projects)
+        if self._projects_pending:
+            self._projects_pending = False
+            self._load_projects()
         # Исход проектов о связи не говорит: `APIClient.list_projects` сам
         # глотает `APIError` и отдаёт запасной список — «успех» при мёртвом
         # API (red-team, круг 2).

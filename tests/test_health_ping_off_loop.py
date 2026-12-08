@@ -12,7 +12,9 @@
   `redis: unhealthy`, статус `degraded`, след в логе; неожиданное исключение
   не глотается;
 - ping дольше потолка `HEALTH_PING_BUDGET_S` — ответ к потолку, `degraded`
-  (потолок меньше клиентского таймаута `/health`).
+  (потолок меньше клиентского таймаута `/health`);
+- ping «один в полёте»: пока прошлый висит, новый не запускается —
+  `/health` за `/health` не плодят нитей (red-team, круг 3).
 """
 import asyncio
 import threading
@@ -26,6 +28,14 @@ import app.main as main_mod
 from worker.celery_app import celery_app
 
 PING_S = 0.5
+
+
+@pytest.fixture(autouse=True)
+def _ping_slot_free():
+    """Каждый тест — со свободным слотом ping (прошлый дорабатывает)."""
+    yield
+    assert main_mod._PING_IN_FLIGHT.acquire(timeout=10.0), "ping не кончился"
+    main_mod._PING_IN_FLIGHT.release()
 
 
 class _FakeDB:
@@ -132,3 +142,39 @@ def test_unexpected_error_in_ping_is_not_swallowed(monkeypatch):
     monkeypatch.setattr(celery_app.control, "ping", broken_ping)
     with pytest.raises(KeyError):
         _run_with_ticker(main_mod.health_check(db=_FakeDB()))
+
+
+def test_hung_ping_is_single_flight(monkeypatch):
+    """Брокер принял TCP и молчит: серия `/health` — одна живая нить ping,
+    каждый ответ `degraded` к потолку; ping отпустило — следующий снова идёт."""
+    gate = threading.Event()
+    started = []
+
+    def hung_ping(*_a, **_kw):
+        started.append(threading.get_ident())
+        gate.wait(10.0)
+        return [{"w1": {"ok": "pong"}}]
+
+    monkeypatch.setattr(main_mod, "HEALTH_PING_BUDGET_S", 0.2)
+    monkeypatch.setattr(celery_app.control, "ping", hung_ping)
+    warned = []
+    monkeypatch.setattr(main_mod.logger, "warning",
+                        lambda msg, *a, **k: warned.append(msg))
+    try:
+        for _ in range(4):
+            t0 = time.perf_counter()
+            result, _, _ = _run_with_ticker(main_mod.health_check(db=_FakeDB()))
+            assert time.perf_counter() - t0 < 1.0
+            assert result["status"] == "degraded", result
+        assert len(started) == 1, f"нитей ping запущено: {len(started)}"
+        alive = [t for t in threading.enumerate()
+                 if t.name.startswith("health-ping") and t.is_alive()]
+        assert len(alive) <= 1, f"живых нитей ping: {len(alive)}"
+        assert sum("ещё висит" in m for m in warned) == 3, warned
+    finally:
+        gate.set()
+    assert main_mod._PING_IN_FLIGHT.acquire(timeout=5.0)
+    main_mod._PING_IN_FLIGHT.release()
+    result, _, _ = _run_with_ticker(main_mod.health_check(db=_FakeDB()))
+    assert result["status"] == "healthy", result
+    assert len(started) == 2

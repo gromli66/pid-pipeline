@@ -3,9 +3,10 @@ P&ID Pipeline API - FastAPI Application.
 """
 
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Depends
-from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from kombu.exceptions import KombuError
@@ -62,8 +63,25 @@ async def global_exception_handler(request: Request, exc: Exception):
 #: red-team: ответ `/health` за 6,3 с). Клиент ждёт `/health` 5 с
 #: (`APIClient.HEALTH_TIMEOUT_S`) и считал бы живой API мёртвым — поэтому
 #: сервер отвечает не дольше потолка: брокер не ответил — `redis: unhealthy`,
-#: статус `degraded` (API жив). Нить ping дорабатывает в пуле сама.
+#: статус `degraded` (API жив). Нить ping дорабатывает сама.
 HEALTH_PING_BUDGET_S = 3.0
+
+#: Ping — «один в полёте» в своей единственной нити. Брокер, который принял
+#: TCP и молчит, держит ping сколь угодно долго: потолок отменяет только
+#: ожидание, нить живёт — и каждый `/health` оставлял бы ещё одну (замер
+#: red-team: 46 запросов → 46 нитей). Пока прошлый ping висит, новый не
+#: запускается: `redis: unhealthy` сразу. Таймауты сокета брокера в
+#: `worker/celery_app.py` не трогаем — они общие с воркерами.
+_PING_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="health-ping")
+_PING_IN_FLIGHT = threading.Lock()
+
+
+def _ping_and_release(control):
+    """Нить ping: замок «в полёте» снимается, чем бы ping ни кончился."""
+    try:
+        return control.ping(timeout=2)
+    finally:
+        _PING_IN_FLIGHT.release()
 
 
 # Health
@@ -82,13 +100,24 @@ async def health_check(db: AsyncSession = Depends(get_async_db)):
     # Проверка Redis (через Celery ping). `control.ping` синхронный и ждёт
     # ответа воркеров до `timeout`: прямо в корутине он держал цикл событий
     # uvicorn (воркер один) — все запросы сервера стояли по 2 с на каждый
-    # `/health`. Поэтому — в пуле нитей.
+    # `/health`. Поэтому — в своей нити, один в полёте, под потолком.
     try:
         from worker.celery_app import celery_app
-        result = await asyncio.wait_for(
-            run_in_threadpool(celery_app.control.ping, timeout=2),
-            timeout=HEALTH_PING_BUDGET_S)
-        checks["redis"] = "healthy" if result else "no workers"
+        if not _PING_IN_FLIGHT.acquire(blocking=False):
+            logger.warning("/health: прошлый Celery ping ещё висит — новый не запускаю")
+            checks["redis"] = "unhealthy"
+        else:
+            try:
+                fut = asyncio.get_running_loop().run_in_executor(
+                    _PING_EXECUTOR, _ping_and_release, celery_app.control)
+            except BaseException:
+                _PING_IN_FLIGHT.release()
+                raise
+            # `shield`: потолок отменяет ожидание, а не сам ping — его нить
+            # дорабатывает и снимает замок (поздний итог `shield` забирает сам).
+            result = await asyncio.wait_for(asyncio.shield(fut),
+                                            timeout=HEALTH_PING_BUDGET_S)
+            checks["redis"] = "healthy" if result else "no workers"
     except asyncio.TimeoutError:
         logger.warning(f"/health: Celery ping не уложился в {HEALTH_PING_BUDGET_S} с")
         checks["redis"] = "unhealthy"
