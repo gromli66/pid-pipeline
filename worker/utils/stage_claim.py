@@ -43,9 +43,32 @@ TASK_STAGES = {
     "worker.tasks.direction.task_classify_direction": "direction_classification",
 }
 
+#: Жёсткий срок (`time_limit`) охраняемых задач — копия декораторов
+#: `worker/tasks/*.py` для API (`app/services/stage_busy.py`), которому грузить
+#: модули задач незачем. Сверка с декораторами — `tests/test_stage_busy_api.py`.
+TASK_TIME_LIMITS = {
+    "worker.tasks.ocr.task_run_ocr": 3600,
+    "worker.tasks.graph.task_build_graph": 1800,
+    "worker.tasks.junction.task_detect_junctions": 1200,
+    "worker.tasks.skeleton.task_skeletonize": 1800,
+    "worker.tasks.skeleton.task_skeletonize_simple": 600,
+    "worker.tasks.segmentation.task_segment_pipes": 3600,
+    "worker.tasks.direction.task_classify_direction": 600,
+}
+
 #: Запас к жёсткому сроку задачи: строка старше — от убитого процесса.
 _TTL_MARGIN_S = 600
 _DEFAULT_TTL_S = 7200
+
+
+def live_window_s(ttl_s: Optional[float]) -> float:
+    """Сколько секунд от начала стадия считается живой (дальше — сирота).
+
+    Одно правило для воркера (`claim_stage`) и для API (`stage_busy`): сервер
+    обещает оператору «повторить можно после …» ровно тем сроком, после
+    которого воркер перестаёт снимать задачу.
+    """
+    return (ttl_s + _TTL_MARGIN_S) if ttl_s else _DEFAULT_TTL_S
 
 _claim: ContextVar[Optional[int]] = ContextVar("pid_stage_claim", default=None)
 
@@ -71,8 +94,7 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
     from app.models import Diagram
     from app.models.stage import ProcessingStage, StageStatus
 
-    cutoff = datetime.utcnow() - timedelta(
-        seconds=(ttl_s + _TTL_MARGIN_S) if ttl_s else _DEFAULT_TTL_S)
+    cutoff = datetime.utcnow() - timedelta(seconds=live_window_s(ttl_s))
     sheet = _uuid.UUID(str(uid))
     db = session_factory()
     try:

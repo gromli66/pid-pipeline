@@ -1378,6 +1378,23 @@ class DiagramWorkspace(QWidget):
                 return True
         return False
 
+    def _show_stage_busy(self, result) -> bool:
+        """Автоцепочка не поставила этап: он уже шёл (поле `stage_busy`).
+
+        Решение Максима 08.12: повторный запуск занятого этапа не снимается
+        молча — сервер кладёт в ответ подтверждения готовый русский текст
+        (какой этап, с какого времени, когда повторить или «откатите этап»),
+        клиент показывает его как есть. -> True, если было что показать.
+        """
+        busy = (result.get("stage_busy") or []) if isinstance(result, dict) else []
+        texts = [b.get("message") or b.get("stage", "") for b in busy if isinstance(b, dict)]
+        if not texts:
+            return False
+        logger.warning("Сервер не поставил занятые этапы: %s",
+                       ", ".join(b.get("stage", "?") for b in busy))
+        QMessageBox.information(self, "Этап уже идёт", "\n\n".join(texts))
+        return True
+
     def _note_dispatch_refusals(self, result: dict) -> list:
         """Записать отказы отправки из ответа веера и вернуть их подписи.
 
@@ -2120,6 +2137,7 @@ class DiagramWorkspace(QWidget):
                 msg += " (цепочка уже запущена)"
             self.status_provider.watch(self._uid)
             self.status_message.emit(msg, 5000)
+            self._show_stage_busy(result)
         except Exception as exc:
             # ⚠ Здесь стояло «Don't show error dialog — chain may have already
             # moved past this point», и до ноги 1.16 это было правдой: отказ
@@ -3117,6 +3135,7 @@ class DiagramWorkspace(QWidget):
             if refused:
                 msg += f" · НЕ запущено: {', '.join(refused)}"
             self.status_message.emit(msg, 10000 if refused else 5000)
+            self._show_stage_busy(result)
         except Exception as exc:
             logger.error("complete_junction_validation failed: %s", exc)
             QMessageBox.warning(
@@ -3143,8 +3162,9 @@ class DiagramWorkspace(QWidget):
         """Простая валидация графа завершена."""
         logger.info("Simple graph confirmed")
         try:
-            self.api_client.complete_simple_graph_validation(self._uid)
+            result = self.api_client.complete_simple_graph_validation(self._uid)
             self.status_message.emit("✅ Валидация графа завершена", 5000)
+            self._show_stage_busy(result)
         except APIError as exc:
             QMessageBox.warning(
                 self, "Ошибка",

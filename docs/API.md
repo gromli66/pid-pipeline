@@ -49,6 +49,8 @@ curl http://localhost:8000/health
 | 400 | Невалидный запрос / недопустимый статус |
 | 404 | Ресурс не найден |
 | 409 | Конфликт (дубликат имени файла) |
+
+**Этап уже идёт (409, Ф9, решение 08.12).** Двери запуска охраняемых этапов — `/ocr/{uid}/start`, `/graph/{uid}/build` (и её авто-скелетизация), `/junction/{uid}/detect-junctions`, `/skeleton/{uid}/skeletonize`, `/segmentation/{uid}/segment` — до `send_task` и до перехода статуса проверяют живую стадию (PENDING/RUNNING) того же этапа листа (`app/services/stage_busy.py`). Есть — **409**, `detail` по-русски: какой этап, с какого времени (UTC) идёт, когда можно повторить (срок = `time_limit` задачи + 10 мин — тот же, после которого воркер `stage_claim` перестаёт считать стадию живой) или «откатите этап». Автоцепочки (`/validation/{uid}/masks/complete`, `junctions/complete`, `graph/complete-simple`, подтверждение CVAT) занятый этап не ставят и не падают: warning в логе (`event=stage_busy`) и поле ответа `stage_busy: [{stage, message, since, until}]` (пусто — занятых нет). Охраняются OCR, сборка графа, перекрёстки, обе скелетизации, сегментация, направления; вторая линия — `Ignore` воркера (`docs/WORKER_TASKS.md`).
 | 413 | Файл слишком большой (>200MB) |
 | 503 | Worker недоступен |
 
@@ -356,6 +358,7 @@ curl -X POST "http://localhost:8000/api/detection/{uid}/detect?model_id=yolov8m_
 | исход | ответ | что со статусом |
 |-------|-------|-----------------|
 | `status == building_graph` | 200, `already in progress` | не меняется, задача не отправляется повторно |
+| сборка уже идёт (живая стадия при другом статусе) | **409** с текстом для оператора (см. §1) | не меняется |
 | нет артефакта `SKELETON_FINAL` | 200, `skeletonizing` | не меняется; автоматически запускается `task_skeletonize_simple` |
 | отправка задачи не удалась (брокер лёг) | 503 | **возвращается таким, каким был до вызова** — вместе с `error_message`/`error_stage` |
 

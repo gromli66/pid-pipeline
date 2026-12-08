@@ -907,6 +907,8 @@ HTTP клиент к backend на `httpx`. Persistent connection + retry при 
 
 **`error_stage` несут ОБА ответа о состоянии.** `get_status()` → `DiagramStatusInfo` (путь полинга) и `get_diagram()` → `DiagramInfo` (путь открытия диаграммы и `_refresh_status`). У второго поля не было, и воркспейс, читающий его через `getattr(diagram, 'error_stage', None)`, молча получал `None` при любом значении на сервере; для диаграммы, открытой уже сломанной, это единственный источник — слежение `load_diagram` не включает, а полинг у стоящей диаграммы молчит (пункт 1.x11 дороги).
 
+**Этап уже идёт (Ф9, решение 08.12).** Кнопка запуска на занятом этапе получает 409 с готовым русским текстом сервера (этап, с какого времени, когда повторить или «откатите этап»); воркспейс показывает его общим образцом ошибок API — `QMessageBox.warning(..., exc.message)`, бусина «в процессе» не зажигается. Ответы подтверждений (`complete_mask_validation`, `complete_junction_validation`, `complete_simple_graph_validation`) несут поле `stage_busy` — `DiagramWorkspace._show_stage_busy` показывает его тексты окном «Этап уже идёт». Тест — `tests/ui/test_stage_busy_notice.py`.
+
 `DiagramStatus` enum — зеркало backend (29 статусов, от `UPLOADED` до `COMPLETED` + `ERROR`).
 
 ### 11.2 StatusProvider

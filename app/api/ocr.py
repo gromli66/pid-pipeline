@@ -26,6 +26,7 @@ from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services import graph_store
 from app.services.storage import StorageService
 from app.services.sheet_generation import dispatch_headers
+from app.services.stage_busy import ensure_stage_free
 from modules.graph.core import text_binding
 
 logger = logging.getLogger(__name__)
@@ -218,6 +219,9 @@ async def start_ocr(
     blocked = await _rerun_blocked_reason(uid, db, accept_differs=force)
     if blocked:
         raise HTTPException(status_code=409, detail=blocked)
+    # OCR этого листа уже идёт — 409 с текстом. ДО сноса OCR_RESULT: иначе
+    # отказ стёр бы результат, который бегущая задача вот-вот перепишет.
+    await ensure_stage_free(db, uid, "worker.tasks.ocr.task_run_ocr")
     if force:
         logger.info("[%s] повторный OCR с заменой текста старого листа "
                     "(подтверждение оператора)", uid)
