@@ -149,6 +149,12 @@ erDiagram
 | `bridge_count` | `INTEGER` | nullable | Количество мостов |
 | `node_count` | `INTEGER` | nullable | Количество узлов в графе |
 | `edge_count` | `INTEGER` | nullable | Количество рёбер в графе |
+| `station` | `VARCHAR(100)` | nullable | Станция листа (0014; при загрузке из списка `STATIONS_FILE`, В10). NULL — «станция неизвестна» |
+| `station_profile_version` | `INTEGER` | nullable | Версия профиля станции (0014; в фазе 1 всегда NULL) |
+| `verified_detection` / `verified_graph` / `verified_binding` | `BOOLEAN` | nullable | «Проверен полностью» по этапу (0014, Ф1-Д.3); NULL — неизвестно |
+| `sheet_type` | `VARCHAR(32)` | nullable | Тип листа строкой: `scan` / `raster` / `vector` (0014, В9) |
+| `designation_type` | `VARCHAR(32)` | nullable | Тип обозначений строкой: `kks` / `station_tags` / `isa` (0014, В9) |
+| `generation` | `INTEGER` | nullable | Поколение листа (0014, В4) |
 | `is_deleted` | `BOOLEAN` | NOT NULL, default `false` | Soft delete |
 | `created_at` | `TIMESTAMP` | NOT NULL, default `now()` | Время создания |
 | `updated_at` | `TIMESTAMP` | NOT NULL, default `now()`, onupdate | Время последнего обновления |

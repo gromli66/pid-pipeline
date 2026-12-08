@@ -83,7 +83,7 @@ MainWindow (QMainWindow)
 - Двойной клик по диаграмме в списке → `stack.setCurrentIndex(1)`, workspace загружает диаграмму.
 - Кнопка «← Назад» в workspace → `stack.setCurrentIndex(0)`, возврат к списку.
 
-**Загрузка диаграммы:** кнопка «📁 Загрузить» → `UploadDialog` (выбор файла + проекта) → `api_client.upload_diagram()`.
+**Загрузка диаграммы:** кнопка «📁 Загрузить» → `UploadDialog` (выбор файла, проекта, станции, типа листа и обозначений; §9.2) → `api_client.upload_diagram()`.
 
 **Закрытие клиента** — `MainWindow.closeEvent` (пункт 1.18 дороги):
 
@@ -833,7 +833,15 @@ Ctrl+S в редакторе делегируется вкладке (`save_requ
 
 Файл: `ui/widgets/upload_dialog.py`.
 
-`QDialog` с двумя полями: файл (QLineEdit + кнопка browse) и проект (QComboBox). Возвращает `(file_path, project_code)`.
+`QDialog`: файл (QLineEdit + кнопка browse), проект (QComboBox), страница PDF (только для PDF), станция, тип листа,
+тип обозначений (QComboBox). `get_values()` → `(file_path, project_code, page)`; `get_sheet_meta()` →
+`{station, sheet_type, designation_type}`.
+
+Списки станций и типов приходят из `GET /api/diagrams/upload-options` (`APIClient.get_upload_options`, запрос
+перед открытием диалога). Первый пункт — «Универсальная (станция не указана)» / «Не указан»: такое значение
+не шлётся вовсе, сервер пишет NULL («станция неизвестна»). Пустой список (старый сервер, нет файла станций,
+сбой связи) — строка скрыта, загрузка идёт как раньше. Сам список станций правится на сервере (файл
+`STATIONS_FILE`, см. [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md)), не в клиенте.
 
 ### 9.3 NodeListDialog
 

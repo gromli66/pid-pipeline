@@ -4,10 +4,15 @@ Upload Dialog - диалог загрузки новой диаграммы.
 Поддерживает изображения (PNG/JPG/TIFF) и PDF. Для PDF можно выбрать страницу;
 если страниц несколько — показывается предупреждение. Рендер PDF→PNG @300 DPI
 выполняется на сервере при загрузке.
+
+Станция, тип листа и тип обозначений (Ф1-Д.4, В10) — из `/upload-options`
+сервера; первый пункт каждого списка — «не указано» (на сервере NULL,
+«станция неизвестна»). Пустой список (старый сервер, нет файла станций) —
+строка скрыта.
 """
 
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFormLayout,
@@ -20,10 +25,17 @@ from ui.services.ui_settings import UISettings
 _PDF_EXT = ".pdf"
 
 
+# Подпись пункта «станция не указана»: в фазе 1 это «Универсальная» —
+# лист без станционных настроек, в БД станция NULL.
+STATION_UNKNOWN_LABEL = "Универсальная (станция не указана)"
+TYPE_UNKNOWN_LABEL = "Не указан"
+
+
 class UploadDialog(QDialog):
     """Диалог выбора файла, проекта (и страницы для PDF) для загрузки."""
 
-    def __init__(self, projects: List[dict], parent=None):
+    def __init__(self, projects: List[dict], parent=None,
+                 options: Optional[dict] = None):
         super().__init__(parent)
         self.setWindowTitle("Загрузить диаграмму")
         self.setMinimumWidth(420)
@@ -53,6 +65,21 @@ class UploadDialog(QDialog):
             self.project_combo.addItem(proj["name"], proj["code"])
         layout.addRow("Проект:", self.project_combo)
 
+        # Метаданные листа (0014): данные None = «не указано».
+        options = options or {}
+        self.station_combo = QComboBox()
+        self.station_combo.addItem(STATION_UNKNOWN_LABEL, None)
+        for name in options.get("stations") or []:
+            self.station_combo.addItem(name, name)
+        self.sheet_type_combo = self._code_combo(options.get("sheet_types"))
+        self.designation_combo = self._code_combo(options.get("designation_types"))
+        for label, combo in (("Станция:", self.station_combo),
+                             ("Тип листа:", self.sheet_type_combo),
+                             ("Тип обозначений:", self.designation_combo)):
+            layout.addRow(label, combo)
+            if combo.count() <= 1:
+                layout.setRowVisible(combo, False)
+
         # Страница PDF (скрыто по умолчанию, показывается при выборе PDF)
         self.page_spin = QSpinBox()
         self.page_spin.setMinimum(1)
@@ -74,6 +101,22 @@ class UploadDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addRow(buttons)
+
+    @staticmethod
+    def _code_combo(items) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem(TYPE_UNKNOWN_LABEL, None)
+        for item in items or []:
+            combo.addItem(item.get("name") or item["code"], item["code"])
+        return combo
+
+    def get_sheet_meta(self) -> dict:
+        """{station, sheet_type, designation_type}; None — «не указано»."""
+        return {
+            "station": self.station_combo.currentData(),
+            "sheet_type": self.sheet_type_combo.currentData(),
+            "designation_type": self.designation_combo.currentData(),
+        }
 
     def _set_pdf_controls_visible(self, visible: bool):
         self.page_label.setVisible(visible)

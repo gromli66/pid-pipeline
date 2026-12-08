@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     
     # Projects
     PROJECTS_CONFIG_DIR: str = Field(default="./configs/projects")
+    # Плоский список станций для выбора при загрузке (В10): файл вне git,
+    # шаблон — configs/stations.example.txt (`app/services/sheet_meta.py`).
+    STATIONS_FILE: str = Field(default="./configs/stations.txt")
     
     # === Конвертер расчётной схемы САПФИР (.prtx) ===
     # Сервис из docker/prtx: держит движок САПФИР, ключ лицензии приезжает с

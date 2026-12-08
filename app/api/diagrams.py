@@ -27,9 +27,15 @@ from app.schemas.diagram import (
     DiagramUploadResponse,
     ProcessingStageResponse,
     StagesResponse,
+    UploadOption,
+    UploadOptionsResponse,
 )
 from app.services.storage import StorageService
 from app.services.sheet_locks import sheet_lock
+from app.services.sheet_meta import (
+    DESIGNATION_TYPES, SHEET_TYPES, SheetMetaError,
+    load_stations, resolve_code, resolve_station,
+)
 from app.services.project_loader import get_project_loader, ProjectLoader
 from app.services.sheet_generation import (
     bump_generation, close_stale_stages, revoke_stale_tasks,
@@ -137,14 +143,32 @@ async def upload_diagram(
     file: UploadFile = File(...),
     project_code: str = Form(..., description="Код проекта"),
     page: int = Form(1, description="Страница PDF (1-based); игнорируется для изображений"),
+    station: Optional[str] = Form(
+        None, description="Станция из списка сервера (`/upload-options`); "
+                          "нет поля / пусто — «станция неизвестна» (NULL)"),
+    sheet_type: Optional[str] = Form(
+        None, description="Тип листа: scan | raster | vector; нет — NULL"),
+    designation_type: Optional[str] = Form(
+        None, description="Тип обозначений: kks | station_tags | isa; нет — NULL"),
     db: AsyncSession = Depends(get_async_db),
     loader: ProjectLoader = Depends(get_project_loader),
 ):
     """
     Загрузить новую диаграмму.
 
-    Требует указания project_code.
+    Требует указания project_code. Станция, тип листа и тип обозначений
+    (колонки 0014) — необязательны: старый клиент их не шлёт, лист
+    грузится со «станция неизвестна». Значение не из списка — 400.
     """
+    # Метаданные листа — до любых записей: опечатка не должна оставить лист.
+    try:
+        station_value = resolve_station(station, load_stations(settings.STATIONS_FILE))
+        sheet_type_value = resolve_code(sheet_type, SHEET_TYPES, "тип листа")
+        designation_value = resolve_code(
+            designation_type, DESIGNATION_TYPES, "тип обозначений")
+    except SheetMetaError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # Проверка проекта
     config = loader.load(project_code)
     if not config:
@@ -217,6 +241,9 @@ async def upload_diagram(
         project_code=project_code,
         original_filename=sanitized_name,
         status=DiagramStatus.UPLOADED,
+        station=station_value,
+        sheet_type=sheet_type_value,
+        designation_type=designation_value,
     )
     db.add(diagram)
     await db.flush()
@@ -292,6 +319,23 @@ async def upload_diagram(
         project_code=diagram.project_code,
         status=diagram.status,
         filename=diagram.original_filename,
+        station=diagram.station,
+        sheet_type=diagram.sheet_type,
+        designation_type=diagram.designation_type,
+    )
+
+
+@router.get("/upload-options", response_model=UploadOptionsResponse)
+async def upload_options():
+    """Что выбрать при загрузке: станции (файл `STATIONS_FILE`), типы листа и обозначений.
+
+    Объявлен до `/{uid}`: иначе путь ушёл бы в разбор uid и вернул 422.
+    """
+    return UploadOptionsResponse(
+        stations=load_stations(settings.STATIONS_FILE),
+        sheet_types=[UploadOption(code=c, name=n) for c, n in SHEET_TYPES.items()],
+        designation_types=[UploadOption(code=c, name=n)
+                           for c, n in DESIGNATION_TYPES.items()],
     )
 
 

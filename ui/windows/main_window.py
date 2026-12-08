@@ -401,18 +401,23 @@ class MainWindow(QMainWindow):
         if not self._projects:
             self._projects = [dict(p) for p in _FALLBACK_PROJECTS]
 
-        dialog = UploadDialog(self._projects, self)
+        # Станции/типы листа — короткий запрос перед диалогом; сбой или старый
+        # сервер → пустые списки, диалог без выбора станции (не отказ).
+        options = self.api_client.get_upload_options()
+        dialog = UploadDialog(self._projects, self, options=options)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
         file_path, project_code, pdf_page = dialog.get_values()
+        sheet_meta = dialog.get_sheet_meta()
         if not file_path or not str(file_path):
             QMessageBox.warning(self, "Ошибка", "Файл не выбран")
             return
 
         try:
             self._show_progress("Загрузка файла...")
-            info = self.api_client.upload_diagram(file_path, project_code, page=pdf_page)
+            info = self.api_client.upload_diagram(
+                file_path, project_code, page=pdf_page, **sheet_meta)
             self._hide_progress()
             self.statusbar.showMessage(f"Загружено: {info.filename}", 3000)
             self.diagram_list.load_diagrams()
