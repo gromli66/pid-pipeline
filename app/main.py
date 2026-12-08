@@ -113,10 +113,10 @@ async def health_check(db: AsyncSession = Depends(get_async_db)):
             except BaseException:
                 _PING_IN_FLIGHT.release()
                 raise
-            # `shield`: потолок отменяет ожидание, а не сам ping — его нить
-            # дорабатывает и снимает замок (поздний итог `shield` забирает сам).
-            result = await asyncio.wait_for(asyncio.shield(fut),
-                                            timeout=HEALTH_PING_BUDGET_S)
+            # Потолок отменяет ожидание, а не сам ping: нить уже бежит,
+            # дорабатывает и снимает замок; поздний итог отменённой обёртки
+            # asyncio отбрасывает.
+            result = await asyncio.wait_for(fut, timeout=HEALTH_PING_BUDGET_S)
             checks["redis"] = "healthy" if result else "no workers"
     except asyncio.TimeoutError:
         logger.warning(f"/health: Celery ping не уложился в {HEALTH_PING_BUDGET_S} с")

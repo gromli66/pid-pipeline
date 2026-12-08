@@ -855,3 +855,37 @@ def test_projects_request_during_load_is_kept(window, qapp):
             f"загрузок проектов: {window.api.project_calls - before} (ждали 2)")
     finally:
         gate.set()
+
+
+@pytest.mark.parametrize("health_says_up", [False, True])
+def test_request_outcome_during_startup_check_is_not_lost(
+        qapp, monkeypatch, health_says_up):
+    """Стартовая проверка ушла, пока API был в одном состоянии, а исход
+    списка пришёл уже в другом (значок ещё «неизвестен»): после ответа
+    стартовой проверки — повторная, значок по правде, без планового тика."""
+    api = FakeAPI()
+    api.down = not health_says_up
+    api.health_delay = 0.5                   # стартовая проверка ещё в полёте
+    api.hang_s = 0.0
+    monkeypatch.setattr(mw, "APIClient", lambda *a, **k: api)
+    monkeypatch.setattr(mw, "StatusProvider", FakeStatusProvider)
+    monkeypatch.setattr(dl, "QMessageBox", FakeMsgBox)
+    monkeypatch.setattr(mw.MainWindow, "CONNECTION_CHECK_MS", 600_000,
+                        raising=False)
+    monkeypatch.setattr(mw.MainWindow, "CONNECTION_RECHECK_S", RECHECK_S,
+                        raising=False)
+    win = mw.MainWindow()
+    try:
+        _spin(qapp, 0.05)
+        assert win._health_fetch.busy()
+        api.down = health_says_up            # состояние сменилось
+        want = DOWN if health_says_up else UP
+        _spin(qapp, 3.0, until=lambda: win.connection_label.text() == want
+              and not win._health_fetch.busy())
+        assert win.connection_label.text() == want, (
+            f"исход списка при стартовой проверке потерян: "
+            f"{win.connection_label.text()!r}")
+    finally:
+        api.release.set()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

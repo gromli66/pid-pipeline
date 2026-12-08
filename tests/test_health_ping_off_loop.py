@@ -129,7 +129,8 @@ def test_slow_ping_is_cut_by_the_budget(monkeypatch):
     assert took < 1.5, f"/health ждал ping {took:.2f} с при потолке 0.3 с"
     assert result["status"] == "degraded"
     assert result["checks"]["redis"] == "unhealthy"
-    assert warned, "срыв потолка без следа в логе"
+    assert any("не уложился" in m for m in warned), (
+        f"срыв потолка без своего следа в логе: {warned}")
     # Боевой потолок с запасом меньше клиентского таймаута `/health`.
     monkeypatch.undo()
     assert main_mod.HEALTH_PING_BUDGET_S + 1.0 <= APIClient.HEALTH_TIMEOUT_S
