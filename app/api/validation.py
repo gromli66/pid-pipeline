@@ -1216,7 +1216,10 @@ async def save_validated_graph(
     try:
         revision = await asyncio.to_thread(
             graph_store.write_graph, graph_path, graph,
-            base_revision=base_revision, keep_text_layer=keep_text_layer)
+            base_revision=base_revision, keep_text_layer=keep_text_layer,
+            # Пока `graph_validated` нет, вкладка открыта на сыром графе
+            # сборки — его ревизию база и обязана повторить (F2).
+            source_path=stage_path / "graph.json")
     except graph_store.RevisionConflict as exc:
         raise HTTPException(status_code=409, detail=(
             "Граф на сервере изменён после того, как вкладка его открыла "
@@ -1227,34 +1230,47 @@ async def save_validated_graph(
     except graph_store.GraphLockTimeout as exc:
         raise HTTPException(status_code=503, detail=(
             f"Граф сейчас записывает другой процесс, повторите сохранение: {exc}"))
+    if if_match is None:
+        # Решение главной сессии 08.12: 428 — после обновления всех клиентов,
+        # пока — след в логе, чтобы видеть, кто ещё пишет вслепую.
+        logger.warning(
+            "graph/save без If-Match: uid=%s, записана ревизия %s "
+            "(keep_text_layer=%s) — запись безусловная",
+            uid, revision, keep_text_layer,
+            extra={"uid": str(uid), "event": "graph_save_without_if_match",
+                   "revision": revision})
     file_path = str(graph_path.relative_to(storage.base_path))
     file_size = graph_path.stat().st_size
+
+    # Строка артефакта — под строкой листа `FOR UPDATE` и правкой на месте
+    # (старое, п. 23): прежнее «удалить + вставить» без замка у двух
+    # одновременных сохранений давало второму 500 (StaleDataError на DELETE
+    # уже снятой строки или нарушение `uq_artifact_diagram_type`), хотя файл
+    # он уже записал. Блокировка — до смены статуса: она перечитывает лист.
+    from app.services.sheet_generation import lock_sheet
+    await lock_sheet(db, uid)
 
     # Автоматически переводим в VALIDATING_GRAPH
     if diagram.status == DiagramStatus.BUILT:
         diagram.status = DiagramStatus.VALIDATING_GRAPH
 
-    # Удаляем старый артефакт если есть
     old_result = await db.execute(
         select(Artifact).where(
             Artifact.diagram_uid == uid,
             Artifact.artifact_type == ArtifactType.GRAPH_VALIDATED,
         )
     )
-    old_artifact = old_result.scalar_one_or_none()
-    if old_artifact:
-        await db.delete(old_artifact)
-        await db.flush()
-
-    # Создаём новый артефакт
-    artifact = Artifact(
-        diagram_uid=uid,
-        artifact_type=ArtifactType.GRAPH_VALIDATED,
-        file_path=file_path,
-        file_size=file_size,
-        mime_type="application/json",
-    )
-    db.add(artifact)
+    artifact = old_result.scalar_one_or_none()
+    if artifact is None:
+        artifact = Artifact(
+            diagram_uid=uid,
+            artifact_type=ArtifactType.GRAPH_VALIDATED,
+            mime_type="application/json",
+        )
+        db.add(artifact)
+    artifact.file_path = file_path
+    artifact.file_size = file_size
+    artifact.mime_type = "application/json"
 
     await db.commit()
 

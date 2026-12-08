@@ -24,6 +24,7 @@ import uuid
 
 import pytest
 
+from app.core.errors import OcrRerunBlockedError
 from app.services.ocr_graph_merge import merge_ocr_result_into_graph
 from modules.graph.core import canvas_state, text_binding as tb
 
@@ -222,7 +223,9 @@ def test_legacy_sheet_with_operator_edits_refuses_rerun(tmp_path):
     legacy = _legacy_graph()
     _write(gp, legacy)
     assert tb.legacy_rerun_blocked(legacy)
-    assert _run(tmp_path, gp, list(reversed(RUN1)), "ocr2") == 0
+    # п. 23 (08.12): не «слили 0» (зелёный этап без текста), а отказ стадии.
+    with pytest.raises(OcrRerunBlockedError):
+        _run(tmp_path, gp, list(reversed(RUN1)), "ocr2")
     assert _read(gp) == legacy                      # граф не тронут
     with pytest.raises(tb.LegacyRerunBlocked):
         tb.merge_run(copy.deepcopy(legacy), RUN1)
@@ -570,7 +573,8 @@ def test_fable_r1_legacy_tab_edits_without_bindings_block_rerun(tmp_path):
     _write(gp, legacy)
     assert tb.legacy_rerun_blocked(legacy)
     assert "старом формате" in tb.legacy_rerun_blocked(legacy)
-    assert _run(tmp_path, gp, R1_OCR, "ocr2") == 0
+    with pytest.raises(OcrRerunBlockedError):       # п. 23: не «0», а отказ
+        _run(tmp_path, gp, R1_OCR, "ocr2")
     assert _read(gp) == legacy                      # граф не тронут
     with pytest.raises(tb.LegacyRerunBlocked):
         tb.merge_run(copy.deepcopy(legacy), R1_OCR)
@@ -591,8 +595,8 @@ def test_fable_r1_legacy_text_fix_is_seen_against_raw_ocr(tmp_path):
     _write(gp, g)
     p = tmp_path / "ocr_new.json"
     _write(p, _ocr(RUN1))
-    assert merge_ocr_result_into_graph(gp, p, new_run=True,
-                                       prior_ocr=_ocr(raw)) == 0
+    with pytest.raises(OcrRerunBlockedError):       # п. 23: не «0», а отказ
+        merge_ocr_result_into_graph(gp, p, new_run=True, prior_ocr=_ocr(raw))
     assert _read(gp) == g
 
 
@@ -825,8 +829,8 @@ def test_fable_r2_1_diverged_sheet_reason_and_forced_exit(tmp_path):
     _write(gp, g)
     p = tmp_path / "ocr_new.json"
     _write(p, _ocr(RUN1))
-    assert merge_ocr_result_into_graph(gp, p, new_run=True,
-                                       prior_ocr=_ocr(raw2)) == 0
+    with pytest.raises(OcrRerunBlockedError):       # п. 23: не «0», а отказ
+        merge_ocr_result_into_graph(gp, p, new_run=True, prior_ocr=_ocr(raw2))
     assert _read(gp) == g                           # без подтверждения — нет
     assert merge_ocr_result_into_graph(gp, p, new_run=True,
                                        prior_ocr=_ocr(raw2),

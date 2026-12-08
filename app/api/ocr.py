@@ -138,9 +138,12 @@ async def _rerun_inputs(uid: UUID, db: AsyncSession):
 # тронул восьмой) плюс `building_graph`.
 #
 # ⚠ `BUILDING_GRAPH` — ЕДИНСТВЕННОЕ намеренное расхождение, и оно в силе:
-# эндпоинт первым же делом СНОСИТ `OCR_RESULT` (ниже), а сборка графа в этот
-# момент как раз ждёт текстовые блоки, чтобы слить их в свежий граф
-# (`worker/tasks/ocr.py`). Решением Максима 2026-08-25 кнопка на этом статусе
+# эндпоинт первым же делом СНОСИТ `OCR_RESULT` (ниже), а сборка графа текст
+# НЕ ждёт и не берёт (в `task_build_graph` OCR нет, п. 23 / П23): текст в граф
+# вливает только конец OCR-таска (`worker/tasks/ocr.py`) — в тот граф, что
+# лежит на диске в этот момент. Пока граф собирается, графа ещё нет или его
+# перепишет сборка (`graph.json` пишет builder мимо `graph_store`), и влитый
+# текст пропадёт. Решением Максима 2026-08-25 кнопка на этом статусе
 # ПОГАШЕНА (`_light_ocr_button`); этот отказ — страховка прямых путей (API,
 # гонка тика) и обязан оставаться ПО-РУССКИМ, а не английской строкой про
 # 'validated_junctions'.
@@ -626,8 +629,19 @@ async def apply_ocr_binding(
         raise HTTPException(status_code=404, detail="Files not found on disk")
 
     # Применить привязки
-    binding_text = await asyncio.to_thread(binding_path.read_text, "utf-8")
-    binding_raw = json.loads(binding_text)
+    # Битый файл привязки (п. 23): прежде голый 500 без следа, какой лист и
+    # какой файл. Теперь 422 с причиной оператору и лог с контекстом.
+    try:
+        binding_text = await asyncio.to_thread(binding_path.read_text, "utf-8")
+        binding_raw = json.loads(binding_text)
+    except (OSError, ValueError) as exc:
+        logger.error("[%s] binding/apply: файл привязки %s не читается: %s",
+                     uid, binding_path, exc,
+                     extra={"uid": str(uid), "event": "binding_apply_bad_file"})
+        raise HTTPException(
+            status_code=422 if isinstance(exc, ValueError) else 500, detail=(
+            "Файл привязки подписей на сервере не читается и не применён: "
+            f"{exc}. Сохраните привязку заново во вкладке «Привязка подписей»."))
     # Поддержка формата v2 {bindings, edited_blocks} и legacy (list)
     if isinstance(binding_raw, dict) and "bindings" in binding_raw:
         bindings = binding_raw["bindings"]
@@ -635,6 +649,14 @@ async def apply_ocr_binding(
         bindings = binding_raw
     else:
         bindings = []
+    if not isinstance(bindings, list) or not all(
+            isinstance(b, dict) for b in bindings):
+        logger.error("[%s] binding/apply: в %s привязки — не список объектов",
+                     uid, binding_path,
+                     extra={"uid": str(uid), "event": "binding_apply_bad_file"})
+        raise HTTPException(status_code=422, detail=(
+            "Файл привязки подписей на сервере повреждён (привязки — не список "
+            "объектов) и не применён. Сохраните привязку заново."))
     # Обновить node labels
     binding_map = {}
     for b in bindings:
@@ -667,6 +689,16 @@ async def apply_ocr_binding(
     except graph_store.GraphLockTimeout as exc:
         raise HTTPException(status_code=503, detail=(
             f"Граф сейчас записывает другой процесс, повторите: {exc}"))
+    except (OSError, ValueError) as exc:
+        # ValueError — битый JSON графа (422: данные листа, не сбой сервера);
+        # OSError — диск/права (500, но с причиной, а не голый).
+        logger.error("[%s] binding/apply: граф %s не прочитан/не записан: %s",
+                     uid, graph_path, exc, exc_info=True,
+                     extra={"uid": str(uid), "event": "binding_apply_bad_graph"})
+        raise HTTPException(
+            status_code=422 if isinstance(exc, ValueError) else 500,
+            detail=(f"Граф листа на сервере не прочитан или не записан "
+                    f"({exc}); привязки не применены, граф не изменён."))
     updated = counts["updated"]
 
     # Перевести статус → OCR_BOUND (диаграмма уже прочитана гейтом выше)

@@ -8,7 +8,9 @@ F1. Ревизии graph.json и graph_validated.json — два независ�
     ревизией 1 -> вторая вкладка проходит If-Match и молча затирает первую.
 F2. Файла нет -> любая база принимается. После отката + пересборки (статус
     снова BUILT) вкладка прошлого поколения с If-Match старой ревизии пишет
-    свой граф как graph_validated нового поколения.
+    свой граф как graph_validated нового поколения. Закрыто 08.12 (п. 23):
+    без файла база обязана равняться ревизии graph.json, номера уникальны
+    на папку листа (`graph_store.write_graph(source_path=...)`).
 """
 import copy
 
@@ -52,7 +54,6 @@ def test_f1_two_tabs_opened_on_raw_graph_second_save_must_conflict(server):
     assert _read(server.gp) == after_a
 
 
-@pytest.mark.xfail(strict=True, reason="🟡 F2 открыто: нет файла графа -> любая база; вкладка прошлого поколения после отката и пересборки пишет свой граф (дыра старше починки)")
 def test_f2_stale_tab_after_rollback_and_rebuild_must_not_write(server):
     from app.api.rollback import unlink_artifact_files
     from app.models import ArtifactType, DiagramStatus

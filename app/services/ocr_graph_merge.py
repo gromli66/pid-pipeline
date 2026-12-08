@@ -23,6 +23,7 @@ import logging
 from pathlib import Path
 from typing import Union
 
+from app.core.errors import OcrGraphMergeError, OcrRerunBlockedError
 from app.services import graph_store
 from modules.graph.core import text_binding
 
@@ -78,6 +79,10 @@ def merge_ocr_result_into_graph(
     старого листа без привязок (`text_binding.legacy_rerun_blocked`).
     `accept_differs` — оператор подтвердил замену текста свежим OCR
     (`POST /ocr/start?force=true`, ревью Fable R2-1).
+
+    Отказы — исключениями, не нулём (п. 23): граф не читается/не пишется —
+    `OcrGraphMergeError`; повторный прогон на старом листе с правками —
+    `OcrRerunBlockedError`; замок не взят — `GraphLockTimeout`.
     """
     graph_path = Path(graph_path)
     ocr_result_path = Path(ocr_result_path)
@@ -109,10 +114,15 @@ def merge_ocr_result_into_graph(
         except text_binding.LegacyRerunBlocked as exc:
             # Сюда доходит только мимо гейта `POST /ocr/start` (прямой вызов
             # задачи, гонка). Граф не трогаем: правки оператора дороже свежего
-            # текста; сырой ocr_result на диске остаётся.
-            logger.warning("merge_ocr: %s — граф %s не изменён (%s)",
-                           "повторный OCR на листе старого формата", graph_path, exc)
-            return False
+            # текста. Но и «готово» не объявляем (п. 23): стадия OCR падает
+            # с причиной, которую оператор прочтёт в «Этапах».
+            logger.error("merge_ocr: повторный OCR на листе старого формата "
+                         "с правками оператора — граф %s не изменён (%s)",
+                         graph_path, exc)
+            raise OcrRerunBlockedError(
+                "Повторное распознавание не влито в граф: на листе старого "
+                "формата есть правки оператора, новый прогон сдвинул бы "
+                f"привязки ({exc}). Граф не изменён.", stage="ocr") from exc
         return True
 
     # ⛔ Запись — ТОЛЬКО через одну точку `graph_store` (ревизия + замок,
@@ -121,12 +131,18 @@ def merge_ocr_result_into_graph(
     # получит 409 вместо того, чтобы молча затереть его своим сохранением.
     # Атомарность (черновик + `os.replace`) — там же.
     # ⚠ `GraphLockTimeout` наружу: это честный отказ этапа (решение №8),
-    # а не «слили 0 блоков».
+    # а не «слили 0 блоков». Битый/незаписываемый граф — тоже (п. 23):
+    # прежний `return 0` был неотличим от «сливать нечего», этап зеленел
+    # без текста в графе.
     try:
         rev = graph_store.update_graph(graph_path, _mutate)
     except (OSError, ValueError) as exc:
-        logger.warning("merge_ocr: граф %s не прочитан/не записан: %s", graph_path, exc)
-        return 0
+        logger.error("merge_ocr: граф %s не прочитан/не записан: %s",
+                     graph_path, exc, exc_info=True)
+        raise OcrGraphMergeError(
+            f"Текст не влит в граф: граф {graph_path.name} не прочитан или не "
+            f"записан ({exc}). Граф на диске не изменён.",
+            stage="ocr", cause=exc) from exc
     if rev is None:
         return 0
 

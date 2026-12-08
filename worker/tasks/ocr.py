@@ -249,11 +249,15 @@ def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
             # уходит в «Привязку подписей» по графу БЕЗ текстовых блоков.
             # Граф уже создан (graph_validated при simple-валидации) — переносим
             # блоки в graph["text_blocks"]. Идемпотентно; сырой ocr_result остаётся.
-            # ⛔ Падение слияния БОЛЬШЕ НЕ ГЛОТАЕТСЯ (решение №8 от 2026-08-25):
-            # прежний `except Exception` с warning делал провал неотличимым от
-            # успеха — этап зеленел, а текста в графе не было. Теперь это
-            # честная ошибка этапа: стадия `failed`, `error_stage='ocr'`,
-            # артефакт не закоммичен, повтор возможен (файл на диске остаётся).
+            # ⛔ Падение слияния НЕ ГЛОТАЕТСЯ — ни здесь (решение №8 от
+            # 2026-08-25), ни внутри `merge_ocr_result_into_graph` (п. 23):
+            # битый/незаписываемый граф — `OcrGraphMergeError`, повторный
+            # прогон на старом листе с правками оператора —
+            # `OcrRerunBlockedError`, замок не взят — `GraphLockTimeout`.
+            # Итог один: стадия `failed` с причиной, `error_stage='ocr'`,
+            # артефакт не закоммичен; файл ocr_result.json на диске остаётся.
+            # Ошибки слияния не повторяются автоматически (`retryable=False`):
+            # повтор пересчитал бы весь OCR, а граф от этого не починится.
             from app.services.ocr_graph_merge import merge_ocr_result_into_graph
             graph_art = pick_graph_artifact(db, diagram_uid)
             if graph_art:
@@ -308,7 +312,8 @@ def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
         # exc_info=True + exc= в fail_stage → error_code/failed_step/traceback
         # доезжают до /stages (DoD §4).
         logger.error("[%s] OCR failed: %s", diagram_uid, exc, exc_info=True)
-        if self.request.retries < self.max_retries:
+        if (self.request.retries < self.max_retries
+                and getattr(exc, "retryable", True)):
             # rollback теперь ВНУТРИ (и ДО fail_stage): прежний порядок стирал сам фейл
             persist_failed_attempt(db, stage, str(exc)[:500], traceback.format_exc(), exc=exc)
             raise self.retry(exc=exc)
