@@ -7,6 +7,7 @@ Main Window — главное окно P&ID Pipeline.
 """
 
 import logging
+import time
 from typing import Optional
 
 from PySide6.QtWidgets import (
@@ -51,13 +52,33 @@ if APP_VERSION == "dev":
 #: Проекты, если сервер их не отдал (прежний запасной список).
 _FALLBACK_PROJECTS = [{"code": "thermohydraulics", "name": "Термогидравлика"}]
 
+#: Коды ответа, которые означают «до API не достучались» (шлюз перед ним), а
+#: не отказ самого API. 503 сюда не входит: API отдаёт его сам («модель не
+#: загружена» и т.п.) — значит, он жив.
+_GATEWAY_DOWN_CODES = (502, 504)
+
+
+def _is_connection_failure(error) -> bool:
+    """Отказ запроса — это отказ СВЯЗИ с API (а не ответ API с ошибкой)?
+
+    `APIClient` даёт `status_code == 0` ровно тогда, когда HTTP-ответа не
+    было вовсе (обрыв, отказ соединения, таймаут после повторов).
+    """
+    return isinstance(error, APIError) and (
+        not error.status_code or error.status_code in _GATEWAY_DOWN_CODES)
+
 
 class MainWindow(QMainWindow):
     """Главное окно приложения."""
 
-    #: Период фоновой проверки связи для значка «API». Проверка — один
-    #: `GET /health` без повторов с коротким таймаутом, в фоновой нити.
-    CONNECTION_CHECK_MS = 10_000
+    #: Значок «API» ведут прежде всего исходы обычных запросов (список,
+    #: проекты): успех — зелёный, отказ связи — красный. `GET /health` —
+    #: только когда обычные запросы молчат: таймер раз в
+    #: `CONNECTION_CHECK_MS`, проверка уходит, если последнего исхода не было
+    #: `CONNECTION_IDLE_S` (ревью ветки 08.12: опрос `/health` раз в 10 с бил
+    #: по серверу, где `/health` держал цикл событий на Celery ping).
+    CONNECTION_CHECK_MS = 30_000
+    CONNECTION_IDLE_S = 30.0
 
     def __init__(self):
         super().__init__()
@@ -75,8 +96,11 @@ class MainWindow(QMainWindow):
 
         # State
         self._projects: list = []
-        #: Последний ответ проверки связи; `None` — ещё не проверяли.
+        #: Последнее известное состояние связи; `None` — ещё не знаем.
         self._api_up: Optional[bool] = None
+        #: `time.monotonic()` последнего исхода, решившего значок (запрос
+        #: или `/health`); `None` — исходов не было.
+        self._last_contact: Optional[float] = None
 
         # Запросы вне GUI-потока (механизм п. 42 — `OffGuiFetch`): без API
         # окно не замирает, в полёте не больше одного запроса каждого вида.
@@ -189,12 +213,13 @@ class MainWindow(QMainWindow):
         self.statusbar.addPermanentWidget(self.connection_label)
 
         # Значок обязан следить за API всё время сеанса, а не только на
-        # старте: раньше при упавшем API он так и оставался зелёным.
+        # старте: раньше при упавшем API он так и оставался зелёным. Первый
+        # исход даёт стартовая загрузка списка и проектов (`_load_initial_data`);
+        # таймер нужен, когда запросов нет (окно стоит, открыт лист).
         self._connection_timer = QTimer(self)
         self._connection_timer.setInterval(self.CONNECTION_CHECK_MS)
-        self._connection_timer.timeout.connect(self._check_connection)
+        self._connection_timer.timeout.connect(self._on_connection_tick)
         self._connection_timer.start()
-        self._check_connection()
 
     # === Navigation ===
 
@@ -219,29 +244,53 @@ class MainWindow(QMainWindow):
     # === Connection ===
 
     @Slot()
+    def _on_connection_tick(self):
+        """Таймер: `/health`, только если обычные запросы молчат."""
+        last = self._last_contact
+        if last is not None and time.monotonic() - last < self.CONNECTION_IDLE_S:
+            return
+        self._check_connection()
+
     def _check_connection(self):
         """Запустить проверку связи в фоне (прошлая в полёте — пропуск)."""
         self._health_fetch.start()
 
     @Slot(object, object)
     def _on_health_checked(self, healthy, error):
-        """GUI-поток: ответ `health_check` → значок «API».
-
-        API вернулся (значок был красным) — список и проекты перезагружаются
-        сами: отказ, пока API лежал, оставил на экране старый список и
-        запасной перечень проектов, а просьбы того времени сброшены.
-        """
+        """GUI-поток: ответ `health_check` → значок «API»."""
         if error is not None:
             # `health_check` сам отвечает `False` на отказ сети и сервера;
             # сюда доходит только неожиданное — значок красный, след в логе.
             logger.warning("Проверка связи с API упала: %r", error)
-        ok = error is None and bool(healthy)
+        self._note_contact(error is None and bool(healthy), source="health")
+
+    def _note_outcome(self, error, *, source: str) -> None:
+        """Исход обычного запроса → значок. Успех — связь есть; отказ связи —
+        её нет; ответ API с ошибкой (4xx/5xx) о связи не говорит — значок
+        не трогаем, при долгом молчании его сверит `/health`."""
+        if error is None:
+            self._note_contact(True, source=source)
+        elif _is_connection_failure(error):
+            self._note_contact(False, source=source)
+
+    def _note_contact(self, ok: bool, *, source: str) -> None:
+        """Известное состояние связи → значок; API вернулся — догрузить.
+
+        Отказ, пока API лежал, оставил на экране старый список и запасной
+        перечень проектов, а просьбы того времени сброшены, — поэтому при
+        возврате перезагружается всё, кроме того, чей успех и показал
+        возврат.
+        """
+        self._last_contact = time.monotonic()
         came_back = ok and self._api_up is False
         self._set_connection(ok)
         if came_back:
-            logger.info("API снова доступен — перезагружаю список и проекты")
-            self._load_projects()
-            self.diagram_list.load_diagrams()
+            logger.info("API снова доступен (%s) — перезагружаю список и проекты",
+                        source)
+            if source != "projects":
+                self._load_projects()
+            if source != "list":
+                self.diagram_list.load_diagrams()
 
     def _set_connection(self, ok: bool) -> None:
         self._api_up = ok
@@ -252,18 +301,11 @@ class MainWindow(QMainWindow):
             self.connection_label.setText("🔴 API недоступен")
             self.connection_label.setStyleSheet("color: red;")
 
-    @Slot(bool)
-    def _on_list_loaded(self, ok: bool):
-        """Исход загрузки расходится со значком — сверить его сразу.
-
-        Значок по-прежнему решает только `GET /health` (один источник правды),
-        здесь лишь внеочередная проверка: отказ списка без неё был бы виден
-        в строке статуса, а значок оставался бы зелёным до 10 с. Когда исход
-        и значок согласны, проверки нет: список перезагружается на каждый
-        `status_updated`, и лишний `/health` на каждом тике ни к чему.
-        """
-        if ok != bool(self._api_up):
-            self._check_connection()
+    @Slot(object)
+    def _on_list_loaded(self, error):
+        """Исход загрузки списка решает значок сам — без внеочередного
+        `/health` (список грузится на каждый `status_updated`)."""
+        self._note_outcome(error, source="list")
 
     # === Progress ===
 
@@ -301,6 +343,7 @@ class MainWindow(QMainWindow):
                              exc_info=(type(error), error, error.__traceback__))
             self._projects = [dict(p) for p in _FALLBACK_PROJECTS]
         self.diagram_list.set_projects(self._projects)
+        self._note_outcome(error, source="projects")
 
     # === Upload ===
 
@@ -387,6 +430,13 @@ class MainWindow(QMainWindow):
             return
 
         self.workspace.cleanup()
+        # Фоновые запросы окна: ответ «в полёте» на закрытое окно не ляжет и
+        # новых не уйдёт (тот же замок `OffGuiFetch.shutdown`, что на выходе
+        # клиента; здесь — раньше, чем `aboutToQuit`).
+        self._connection_timer.stop()
+        self._health_fetch.shutdown()
+        self._projects_fetch.shutdown()
+        self.diagram_list.shutdown()
         logger.info("Клиент закрывается")
         event.accept()
 

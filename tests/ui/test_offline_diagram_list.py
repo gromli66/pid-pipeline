@@ -16,10 +16,16 @@
 Фейковый сервер «лежит» так, как лежит настоящий: запрос списка долго
 не отвечает (повторы клиента), затем `APIError` без кода ответа;
 `health_check` отвечает `False`.
+
+Red-team ветки (08.12): значок — по исходам обычных запросов, `/health` —
+только при молчании и не чаще периода; отложенная перезагрузка переживает
+отказ; защита закрытия `OffGuiFetch` (выход клиента, закрытие окна, ответ в
+очереди) — тесты падают, если её снять.
 """
 import os
 import threading
 import time
+import types
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -27,9 +33,10 @@ import pytest                                              # noqa: E402
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QEvent, QEventLoop, QObject, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QEvent, QEventLoop, QObject, Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox    # noqa: E402
 
+import ui.services.off_gui as off_gui                     # noqa: E402
 import ui.widgets.diagram_list as dl                       # noqa: E402
 import ui.windows.main_window as mw                        # noqa: E402
 from ui.services.api_client import (                       # noqa: E402
@@ -44,8 +51,10 @@ MAX_CALL_S = 0.1
 #: машине под нагрузкой планировщик сам даёт паузы зонда до десятых долей
 #: секунды, поэтому предел мягче вызова, но в 6 раз ниже заморозки.
 MAX_LAG_S = float(os.environ.get("A1_MAX_LAG_S", "0.5"))
-#: Период проверки связи в наборе — короткий, чтобы её видеть.
+#: Период таймера проверки связи в наборе — короткий, чтобы её видеть.
 CHECK_MS = 50
+#: Молчание обычных запросов, после которого уходит `/health` (в наборе).
+IDLE_S = 0.05
 
 UP, DOWN = "🟢 API", "🔴 API недоступен"
 
@@ -66,11 +75,13 @@ class FakeAPI:
         self.hang_s = HANG_S
         self.release = threading.Event()     # досрочно «разбудить» сервер
         self.list_calls = 0
+        self.health_calls = []               # time.perf_counter() каждого вызова
         self.in_flight = 0
         self.max_in_flight = 0
         self._lock = threading.Lock()
 
     def health_check(self):
+        self.health_calls.append(time.perf_counter())
         return not self.down
 
     def list_projects(self):
@@ -194,6 +205,8 @@ def window(qapp, monkeypatch):
     monkeypatch.setattr(dl, "QMessageBox", FakeMsgBox)
     monkeypatch.setattr(mw.MainWindow, "CONNECTION_CHECK_MS", CHECK_MS,
                         raising=False)
+    monkeypatch.setattr(mw.MainWindow, "CONNECTION_IDLE_S", IDLE_S,
+                        raising=False)
 
     win = mw.MainWindow()
     win.api = api
@@ -270,19 +283,25 @@ def test_health_check_runs_off_the_gui_thread(window, qapp):
 
 
 def test_repeated_clicks_do_not_start_parallel_loads(window, qapp):
-    """Пять кликов «Обновить» во время загрузки — один запрос в полёте."""
+    """Пять кликов «Обновить» во время загрузки — один запрос в полёте.
+
+    Просьбы, пришедшие в полёте, дают после ответа ровно ОДНУ догрузку и
+    после отказа (ревью ветки 08.12), но не цепочку к упавшему API.
+    """
     window.api.down = True
+    window.api.hang_s = 0.5
     for _ in range(5):
         window._on_refresh()
         _spin(qapp, 0.05)
     assert window.api.max_in_flight == 1, (
         f"параллельных загрузок: {window.api.max_in_flight}")
     calls_during = window.api.list_calls
-    _spin(qapp, HANG_S + 2.0, until=lambda: _messages(window.status_log))
-    _spin(qapp, 0.3)
-    # После ОТКАЗА повтор не ставится: к упавшему API — только по клику.
-    assert window.api.list_calls == calls_during, (
-        f"после отказа ушёл ещё запрос: {window.api.list_calls}")
+    _spin(qapp, 5.0, until=lambda: len(_messages(window.status_log)) >= 2)
+    _spin(qapp, 0.8)
+    assert window.api.max_in_flight == 1
+    assert window.api.list_calls == calls_during + 1, (
+        f"запросов после отказа: {window.api.list_calls - calls_during} "
+        f"(ждали одну догрузку)")
 
 
 def test_click_during_successful_load_reloads_once(window, qapp):
@@ -398,5 +417,214 @@ def test_answer_waiting_in_the_queue_is_still_in_flight(qapp):
         _spin(qapp, 1.0, until=lambda: got)
         assert got == [(42, None)]
         assert not fetch.busy()
+    finally:
+        fetch.deleteLater()
+
+
+# ── 4. Значок — по исходам запросов, `/health` — только при молчании ───────
+
+def test_badge_follows_request_outcomes_without_health(window, qapp):
+    """Отказ связи обычного запроса — красный, успех — зелёный; `/health`
+    для этого не нужен (ревью ветки 08.12)."""
+    window.CONNECTION_IDLE_S = 3600.0        # периодической проверки нет
+    window.api.health_calls.clear()
+    window.api.down = True
+    window.api.hang_s = 0.2
+    window._on_refresh()
+    _spin(qapp, 3.0, until=lambda: window.connection_label.text() == DOWN)
+    assert window.connection_label.text() == DOWN, (
+        "отказ связи загрузки списка не перекрасил значок")
+
+    window.api.down = False
+    window._on_refresh()
+    _spin(qapp, 3.0, until=lambda: window.connection_label.text() == UP)
+    assert window.connection_label.text() == UP
+    assert window.api.health_calls == [], (
+        f"значок шёл через /health: {len(window.api.health_calls)} вызовов")
+
+
+def test_http_error_answer_does_not_turn_badge_red(window, qapp):
+    """Ответ API с ошибкой (5xx) — связь есть, значок не краснеет."""
+    window.CONNECTION_IDLE_S = 3600.0
+
+    def broken(*a, **kw):
+        raise APIError("Internal server error", 500)
+
+    window.api.list_diagrams = broken
+    window._on_refresh()
+    _spin(qapp, 2.0, until=lambda: _messages(window.status_log))
+    assert _messages(window.status_log)
+    assert window.connection_label.text() == UP
+
+
+def test_periodic_health_only_when_idle_and_not_more_often(window, qapp):
+    """`/health` — не чаще `CONNECTION_IDLE_S` и только без обычных запросов."""
+    idle = 0.3
+    window.CONNECTION_IDLE_S = idle
+    calls = window.api.health_calls
+    calls.clear()
+    _spin(qapp, 1.6)
+    assert 1 <= len(calls) <= int(1.6 / idle) + 1, (
+        f"/health за 1.6 с при пороге {idle} с: {len(calls)}")
+    gaps = [b - a for a, b in zip(calls, calls[1:])]
+    assert all(g >= idle * 0.9 for g in gaps), f"интервалы /health: {gaps}"
+
+    # Запросы идут (список перезагружается чаще порога) — /health нет.
+    calls.clear()
+    deadline = time.perf_counter() + 1.2
+    while time.perf_counter() < deadline:
+        window._on_refresh()
+        _spin(qapp, 0.1)
+    assert calls == [], f"/health при живых запросах: {len(calls)}"
+
+
+# ── 5. Отложенная перезагрузка переживает отказ ───────────────────────────
+
+def test_reload_request_survives_the_failure_of_the_request_in_flight(qapp):
+    """Порядок red-team: API лежит → запрос в полёте → API поднялся, окно
+    просит перезагрузку (`came_back`) → старый запрос падает. Просьба не
+    теряется: ровно одна догрузка, на экране свежий список."""
+    api = FakeAPI()
+    api.down = True
+    api.hang_s = 10.0
+    w = dl.DiagramListWidget(api_client=api,
+                             status_provider=FakeStatusProvider())
+    outcomes = []
+    w.list_loaded.connect(lambda e: outcomes.append(e))
+    try:
+        w.load_diagrams()                         # обречённый запрос
+        _spin(qapp, 2.0, until=lambda: api.in_flight == 1)
+        assert api.in_flight == 1
+        api.items = [_diagram(7, "после-возврата.png")]
+        api.down = False                          # API поднялся
+        w.load_diagrams()                         # просьба окна в полёте
+        api.release.set()                         # старый запрос падает
+        _spin(qapp, 3.0, until=lambda: len(outcomes) >= 2)
+        _spin(qapp, 0.2)
+        assert len(outcomes) == 2 and isinstance(outcomes[0], APIError), outcomes
+        assert outcomes[1] is None, outcomes
+        assert api.list_calls == 2, f"запросов: {api.list_calls} (ждали 2)"
+        rows = [w.table.item(r, 0).text() for r in range(w.table.rowCount())]
+        assert rows == ["после-возврата.png"], rows
+    finally:
+        api.release.set()
+        w.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+# ── 6. Защита закрытия `OffGuiFetch` ──────────────────────────────────────
+
+def _spy_done(fetch):
+    """Испускал ли поток ответ вообще (шпион прямо в нити, мимо очереди)."""
+    emitted = []
+    fetch._done.connect(lambda *a: emitted.append(a),
+                        Qt.ConnectionType.DirectConnection)
+    return emitted
+
+
+def test_close_window_with_load_in_flight_drops_the_answer(window, qapp):
+    """Крестик окна при загрузке в полёте: ответ не испускается вовсе."""
+    window.api.down = True
+    window._on_refresh()
+    fetch = window.diagram_list._list_fetch
+    thread = fetch._thread
+    assert thread is not None and thread.is_alive()
+    emitted = _spy_done(fetch)
+    loaded = []
+    window.diagram_list.list_loaded.connect(lambda e: loaded.append(e))
+
+    assert window.close(), "окно не закрылось"
+    window.api.release.set()
+    thread.join(5.0)
+    assert not thread.is_alive()
+    _spin(qapp, 0.3)
+    assert emitted == [], "нить испустила ответ после закрытия окна"
+    assert loaded == [], f"ответ дошёл до закрытого окна: {loaded}"
+
+
+class _FakeApp(QObject):
+    aboutToQuit = Signal()
+
+
+def test_about_to_quit_with_request_in_flight_drops_the_answer(qapp, monkeypatch):
+    """Выход клиента (`aboutToQuit` → `shutdown`) при запросе в полёте."""
+    app = _FakeApp()
+    monkeypatch.setattr(off_gui, "QCoreApplication",
+                        types.SimpleNamespace(instance=lambda: app))
+    gate = threading.Event()
+    fetch = off_gui.OffGuiFetch(lambda: gate.wait(5.0) and 42, name="t-quit")
+    got = []
+    fetch.finished.connect(lambda r, e: got.append((r, e)))
+    emitted = _spy_done(fetch)
+    try:
+        assert fetch.start()
+        app.aboutToQuit.emit()
+        gate.set()
+        assert fetch.wait(5.0)
+        _spin(qapp, 0.3)
+        assert emitted == [], "нить испустила ответ после aboutToQuit"
+        assert got == [], f"ответ дошёл после выхода клиента: {got}"
+        assert not fetch.start(), "после выхода клиента запрос ушёл снова"
+    finally:
+        gate.set()
+        fetch.deleteLater()
+
+
+def test_shutdown_drops_an_answer_already_in_the_queue(qapp):
+    """Нить кончилась, ответ в очереди Qt, затем выход — ответ не доставлен."""
+    fetch = off_gui.OffGuiFetch(lambda: 42, name="t-queued")
+    got = []
+    fetch.finished.connect(lambda r, e: got.append((r, e)))
+    try:
+        assert fetch.start()
+        assert fetch.wait(5.0)                    # ответ лежит в очереди
+        fetch.shutdown()
+        _spin(qapp, 0.3)
+        assert got == [], f"ответ из очереди доставлен после выхода: {got}"
+        assert not fetch.busy()
+    finally:
+        fetch.deleteLater()
+
+
+# ── 7. Флаг «в полёте» не залипает ────────────────────────────────────────
+
+def test_base_exception_in_request_is_delivered_and_unlocks(qapp):
+    """`SystemExit` в нити — ответ с ошибкой, следующий запрос не заперт."""
+    def boom():
+        raise SystemExit("стоп в нити")
+
+    fetch = off_gui.OffGuiFetch(boom, name="t-base-exc")
+    got = []
+    fetch.finished.connect(lambda r, e: got.append((r, e)))
+    try:
+        assert fetch.start()
+        _spin(qapp, 2.0, until=lambda: got)
+        assert len(got) == 1 and isinstance(got[0][1], SystemExit), got
+        assert not fetch.busy(), "флаг «в полёте» залип после SystemExit"
+        assert fetch.start(), "следующий запрос не начался"
+        _spin(qapp, 2.0, until=lambda: len(got) == 2)
+    finally:
+        fetch.wait(5.0)
+        fetch.deleteLater()
+
+
+def test_thread_start_failure_unlocks(qapp, monkeypatch):
+    """Нить не стартовала — флаг «в полёте» снят, следующий запрос пойдёт."""
+    class _NoThread:
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    fetch = off_gui.OffGuiFetch(lambda: 1, name="t-no-thread")
+    try:
+        monkeypatch.setattr(off_gui.threading, "Thread", _NoThread)
+        with pytest.raises(RuntimeError):
+            fetch.start()
+        assert not fetch.busy(), "флаг «в полёте» залип после сбоя старта нити"
+        monkeypatch.undo()
+        assert fetch.start()
+        assert fetch.wait(5.0)
     finally:
         fetch.deleteLater()

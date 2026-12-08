@@ -139,9 +139,16 @@ class OffGuiFetch(QObject):
             logger.debug("%s: прошлый запрос ещё в полёте, новый не начат", self._name)
             return False
         self._in_flight = True
-        self._thread = threading.Thread(target=self._worker, name=self._name,
-                                        daemon=True)
-        self._thread.start()
+        try:
+            self._thread = threading.Thread(target=self._worker, name=self._name,
+                                            daemon=True)
+            self._thread.start()
+        except BaseException:
+            # Нить не стартовала (нет ресурсов, прерывание) — ответа не будет,
+            # и взведённый флаг навсегда запер бы этот вид запроса.
+            self._in_flight = False
+            self._thread = None
+            raise
         return True
 
     def shutdown(self) -> None:
@@ -163,23 +170,26 @@ class OffGuiFetch(QObject):
         return not thread.is_alive()
 
     def _worker(self) -> None:
-        closed, lock = self._closed, self._emit_lock
+        closed, lock, name = self._closed, self._emit_lock, self._name
         result = error = None
         try:
             result = self._fn()
-        except Exception as exc:  # noqa: BLE001 — уходит получателю как есть
+        except BaseException as exc:  # noqa: BLE001 — уходит получателю как есть
+            # И `BaseException` (`SystemExit`, `KeyboardInterrupt` в нити):
+            # без ответа `_in_flight` не снялся бы никогда — вид запроса
+            # заперт до перезапуска клиента. Нить на этом и так кончается;
+            # след с трассой оставляет получатель (отказ вне `APIError`).
             error = exc
         with lock:
             if closed.is_set():
-                logger.debug("%s: закрыт, пока шёл запрос — ответ отброшен",
-                             self._name)
-                return
-            try:
-                self._done.emit(result, error)
-            except RuntimeError as exc:
-                # Не должно случаться: снос закрывает под этим же замком
-                # раньше, чем объект Qt исчезнет. Вторая линия — громко.
-                logger.warning("%s: результат некуда отдать (%s)", self._name, exc)
+                logger.debug("%s: закрыт, пока шёл запрос — ответ отброшен", name)
+            else:
+                try:
+                    self._done.emit(result, error)
+                except RuntimeError as exc:
+                    # Не должно случаться: снос закрывает под этим же замком
+                    # раньше, чем объект Qt исчезнет. Вторая линия — громко.
+                    logger.warning("%s: результат некуда отдать (%s)", name, exc)
 
     @Slot(object, object)
     def _on_done(self, result, error) -> None:
