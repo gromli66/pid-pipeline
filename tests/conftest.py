@@ -75,3 +75,49 @@ def pytest_collection_modifyitems(config, items):
         path = getattr(item, "path", None)
         if path is not None and _needs_qt(str(path)):
             item.add_marker(pytest.mark.ui)
+
+
+# --- Qt-мусор не-UI наборов убирается в главном потоке -----------------------
+# Механизм — тот же, что разобран в `tests/ui/conftest.py` (крах 0xC0000005:
+# питоний сборщик уносит Qt-объект чужой нитью). Там уборка стоит только на
+# `tests/ui`, а не-UI наборы с Qt (`ui`-маркер: модуль импортирует PySide6 —
+# test_export_client, test_prtx_*, test_seat_contract…) оставляли свой мусор
+# до первого UI-теста. Между ними идут наборы с рабочими нитями (asyncio-
+# порталы TestClient, `asyncio_0`): журнал `gc.callbacks` полного не-UI
+# прогона — 68 проходов сборщика вне главного потока. Какой из них заберёт
+# Qt-мусор, решают пороги сборщика, то есть объём ЛЮБЫХ аллокаций до него:
+# добавленный набор сдвигает их, и крах всплывает у первого, кто крутит
+# очередь Qt (`test_apply_resize_undo_invariant.py::ed`, `processEvents`).
+# Лечение то же, что в `tests/ui`: после Qt-теста — доставить отложенные
+# удаления и собрать мусор здесь, в главном потоке. Только для `ui`-модулей
+# вне `tests/ui` (там своя уборка): полный `gc.collect` после каждого из
+# ~4800 не-UI тестов стоил бы минуты.
+_UI_DIR = str(Path(__file__).resolve().parent / "ui")
+
+
+def _sweep_qt_garbage() -> None:
+    import gc
+
+    try:
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QApplication
+    except ImportError:
+        return
+    if QApplication.instance() is not None:
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    gc.collect()
+
+
+import pytest as _pytest_for_hooks  # noqa: E402
+
+
+@_pytest_for_hooks.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    """Обёртка: уборка ПОСЛЕ всех финализаторов теста, как в `tests/ui`."""
+    try:
+        return (yield)
+    finally:
+        path = getattr(item, "path", None)
+        if (path is not None and _needs_qt(str(path))
+                and not str(Path(path).resolve()).startswith(_UI_DIR)):
+            _sweep_qt_garbage()
