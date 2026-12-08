@@ -164,6 +164,10 @@ def bench(tmp_path, monkeypatch):
     import app.db.session as session_module
     monkeypatch.setattr(session_module, "SessionLocal", lambda: db)
     monkeypatch.setattr(task_module, "check_deleted", lambda *a, **kw: False)
+    # Заявка этапа (Ф9) — своей клеткой (`tests/test_stage_claim.py`), здесь
+    # поддельная сессия не БД.
+    from worker.utils import stage_claim
+    monkeypatch.setattr(stage_claim, "claim_stage", lambda *a, **kw: None)
     monkeypatch.setattr(task_module, "start_stage", lambda *a, **kw: FakeStage())
     monkeypatch.setattr(task_module, "make_step_reporter", lambda *a, **kw: None)
 

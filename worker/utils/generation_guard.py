@@ -401,6 +401,12 @@ class GenerationGuardedTask(Task):
 
         try:
             capture_for_task(self.request, args, kwargs, SessionLocal)
+            # Ф9: одна задача этапа на лист и поколение — после номера
+            # поколения (задача прошлого поколения снята раньше и заявку не кладёт).
+            from worker.utils import stage_claim
+            stage_claim.claim_stage(SessionLocal, self.name, task_id,
+                                    _diagram_uid(args, kwargs),
+                                    ttl_s=self.time_limit)
         except OperationalError as exc:
             # БД недоступна (перезапуск, сеть) — номер листа не прочесть. Без
             # номера задача либо писала бы вслепую, либо падала голым

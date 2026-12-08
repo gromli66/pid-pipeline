@@ -207,8 +207,9 @@ def _reset_obs_context(**_kwargs) -> None:
     """
     obs.reset()
     # Поколение листа — тоже с чистого листа (контекст процесса переживает задачу).
-    from worker.utils import generation_guard
+    from worker.utils import generation_guard, stage_claim
     generation_guard.release()
+    stage_claim._claim.set(None)
 
 
 @task_postrun.connect
@@ -216,9 +217,12 @@ def _release_generation(**_kwargs) -> None:
     """Номер поколения задачи — только на время задачи (В4, 0014).
 
     `after_return` для Retry/Ignore не зовётся — поэтому сигнал, он в `finally`.
+    Заявка этапа (Ф9), не ставшая стадией, снимается ПОСЛЕ номера: удаление
+    своей PENDING-строки — не запись результата, сторож её не судит.
     """
-    from worker.utils import generation_guard
+    from worker.utils import generation_guard, stage_claim
     generation_guard.release()
+    stage_claim.release()
 
 
 @before_task_publish.connect

@@ -163,6 +163,15 @@ def start_stage(db, diagram_uid: str, stage_type, celery_task_id: str = None):
     """
     from app.models.stage import ProcessingStage, StageStatus
 
+    # Строка-заявка этой задачи (Ф9, `worker/utils/stage_claim.py`): её
+    # положил сторож до тела задачи — она и становится стадией, второй строки нет.
+    from worker.utils import stage_claim
+    claimed = stage_claim.adopt(db, diagram_uid, stage_type, celery_task_id)
+    if claimed is not None:
+        claimed.start()
+        db.commit()
+        return claimed
+
     # Count previous attempts for this diagram + stage_type
     attempt = (
         db.query(ProcessingStage)
