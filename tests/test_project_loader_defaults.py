@@ -126,13 +126,18 @@ def test_detection_confidence_default_legacy_yolo(tmp_path):
     assert _load(tmp_path, data).detection.get_model().confidence == 0.5
 
 
+@pytest.mark.parametrize("how", ["missing", "null"])
 @pytest.mark.parametrize("section", ["contour_extraction", "direction_classification"])
-def test_stage_enabled_missing_off_with_warning(tmp_path, caplog, section):
-    """Секция есть, `enabled` выпал — этап выключен, как до п. 39, проект грузится
-    (иначе 500 на API), в логе warning с именем проекта и ключа."""
+def test_stage_enabled_missing_off_with_warning(tmp_path, caplog, section, how):
+    """Секция есть, `enabled` выпал или пуст (`enabled:` / `~`) — этап выключен,
+    как до п. 39, проект грузится (иначе 500 на API), в логе warning с именем
+    проекта и ключа."""
     data = _prod()
     assert data[section]["enabled"] is True
-    data[section].pop("enabled")
+    if how == "missing":
+        data[section].pop("enabled")
+    else:
+        data[section]["enabled"] = None
     with caplog.at_level("WARNING", logger="app.services.project_loader"):
         loaded = _load(tmp_path, data)
     assert getattr(loaded, section).enabled is False
@@ -173,3 +178,15 @@ def test_prod_stages_enabled(tmp_path):
     loaded = _load(tmp_path, _prod())
     assert loaded.contour_extraction.enabled is True
     assert loaded.direction_classification.enabled is True
+
+
+@pytest.mark.parametrize("how", ["missing", "null"])
+def test_strict_bool_null_is_default(tmp_path, how):
+    """Пустой флаг (`ключ:` / `~`) = умолчание (False), а не True: держит
+    _strict_bool на флаге, которого в боевом YAML нет (filter_after_merge)."""
+    data = _prod()
+    model = data["detection"]["models"][data["detection"]["default_model"]]
+    assert "filter_after_merge" not in model
+    if how == "null":
+        model["filter_after_merge"] = None
+    assert _load(tmp_path, data).detection.get_model().filter_after_merge is False

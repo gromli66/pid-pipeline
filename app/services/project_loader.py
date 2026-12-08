@@ -294,13 +294,14 @@ def _stage_enabled(project: str, section: str, data: dict) -> bool:
 
     Нет секции или нет ключа `enabled` — этап выключен (`False`), как было до
     п. 39: ошибка здесь роняла бы загрузку всего проекта (500 на API). Если
-    секция задана, а ключ выпал, — warning: так боевой этап не выключится молча.
+    секция задана, а ключ выпал или пуст (`enabled:` / `~`), — warning: так
+    боевой этап не выключится молча.
     """
     if not data:
         return False
-    if "enabled" not in data:
+    if data.get("enabled") is None:
         logger.warning(
-            "Проект %s: в секции %s нет ключа enabled — этап выключен "
+            "Проект %s: в секции %s нет значения enabled — этап выключен "
             "(задайте %s.enabled: true/false явно)", project, section, section,
         )
         return False
