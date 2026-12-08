@@ -584,12 +584,22 @@ CLI: `python -m modules.canvas_to_fxml graph_canvas.json -o out.fxml [--order do
 
 **`snapshot.json`** (общие поля): `format` (1), `uid`, `stage`, `side` (`before|after`), `generation`,
 `created_at` (UTC ISO), `code_version` (`PID_CODE_VERSION` образа → `git:<sha>` рабочей копии →
-`app:<версия>`), `files` — `{имя: {source: "<подкаталог>/<имя>", sha256, size}}`, `missing`, `extra`.
+`app:<версия>`), `image_sha256` — sha `original/image.png`, с которой снят снимок, `files` —
+`{имя: {source: "<подкаталог>/<имя>", sha256, size}}`, `missing`, `extra`. Задача старого
+поколения снимок не пишет (номер задачи сверяется с `diagrams.generation`, warning в лог); «до»
+привязки пишется только после успешного слияния OCR в граф.
 Только у `before`: `weights` — `{имя: {path, sha256}}` (у `binding` версии моделей в `extra.models`,
 у `detection` — `extra.model`). Только у `after`: `door` (модуль.функция двери; `verified.backfill` —
-снят при отметке листа, подтверждённого до появления снимков), `status_at_confirm`, `edits` (копия
-`edits.json`), `confirmed_without_edits` (6.1: `detection` — рамки YOLO «до» и «после» совпали с
-точностью 0.001; прочие — `saves == 0`; `null` — «до» нет), `before_generation`, `before_present`.
+снят при отметке листа, подтверждённого до появления снимков или с другой картинки),
+`status_at_confirm`, `edits` (копия `edits.json`), `saves`, `before_generation`, `before_present`,
+`confirmed_without_edits` + `diff` (6.1) — «после» совпало с «до» ПО СМЫСЛУ, не по числу сохранений
+(клиент сохраняет безусловно перед «Подтвердить» и автосейвом): `detection` — рамки YOLO с допуском
+1e-4 доли листа, классы «до» переведены `project.yolo.class_mapping` в индексы проекта (вне таблицы —
+`unmapped_before`, без таблицы — `null`); `masks`/`junction` — пиксели масок (>0), `changed_pixels`;
+`graph` — узлы (id, тип, класс, bbox ±1 px) и рёбра (пара узлов, конец, изломы ±1 px), ревизия и
+текстовый слой не в счёт; `contours` — `polygon_validated` против `polygon_auto` ±1 px; `binding` —
+нет привязок `origin: operator`, правленых, ручных (`m_…`) и удалённых оператором блоков; `null` —
+«до» нет или оно с другой картинки.
 
 **`edits.json`** (6.6): `saves` — число сохранений этапа (`masks/upload`, `nodes/update`, `graph/save`,
 `graph/canvas/save` → этап `fxml`, `contours PUT validated`, `ocr binding/save`, `validation/save`,
@@ -597,12 +607,16 @@ CLI: `python -m modules.canvas_to_fxml graph_canvas.json -o out.fxml [--order do
 `junctions/start`, `graph/start`, `cvat open-validation`). Обнуляется новым «до». Гонка двух
 сохранений может потерять единицу — статистика, не учёт.
 
-**`verified.json`**: `format`, `uid`, `generation`, `layers` — `{слой: {verified, at, stages}}`.
+**`verified.json`**: `format`, `uid`, `generation`, `image_sha256` (картинка, с которой сняты пары),
+`layers` — `{слой: {verified, at, stages}}`. Этап, чьи снимки сняты с другой картинки, в пару не
+копируется; без главного этапа слоя отметка — 409.
 
 **Жизнь при откате.** `snapshots/` — в таблице отката рядом с файлами своего этапа (владелец —
 `ROLLBACK_OWNER`): откат, переоткрытие CVAT и `preserve_*` обращаются с ними как с файлами этапа;
 `snapshots/binding/before/` живёт, как `ocr_result.json` (до п. 27а). `pairs/` откат не трогает
 никогда (`_DIRS_KEPT_ON_ROLLBACK`); откат снимает флаги слоёв, чья точка подтверждения позже цели.
+Сменились пиксели листа (повторная загрузка оригинала, откат за рамку) — `snapshots/` снимается
+целиком после коммита (`drop_snapshots`).
 Оператор, сняв отметку, удаляет копии этапов слоя из `pairs/<поколение>/` (в `verified.json` —
 `verified: false`). Выгрузка берёт пару слоя, только если в `verified.json` он `verified: true`.
 

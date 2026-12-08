@@ -559,7 +559,9 @@ Signal: `confirmed()` — без аргументов.
 
 `ui/widgets/verified_check.py::VerifiedCheck` — в тулбаре у «Подтвердить»: `CvatTab` (слой
 `detection`), `BaseGraphTab` — обе вкладки графа (`graph`), `OcrBindingTab` (`binding`). При
-открытии вкладки `_open_tab` читает флаг с сервера (`GET /api/diagrams/{uid}/verified`). Галочка —
+открытии вкладки `_open_tab` читает флаг с сервера (`GET /api/diagrams/{uid}/verified`) вне
+GUI-потока (`OffGuiFetch`; поздний ответ не перебивает галочку, которую оператор уже тронул); запись —
+`run_off_gui`. Любой отказ (`APIError`, не-JSON, обрыв) — лог/статусбар. Галочка —
 намерение: на сервер (`PUT .../verified/{layer}`) она уходит только после прошедшей двери
 «Подтвердить» и только если отличается от серверной (`DiagramWorkspace._commit_verified`, у
 привязки — `OcrBindingTab._on_confirm`). Отказ сервера — строка в статусбаре, не диалог.

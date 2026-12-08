@@ -247,7 +247,7 @@ def task_extract_contours(self, diagram_uid: str, ann_ids=None):
             )
             # Ф1-Д.1: снимок «до» и у пустого выхода (весов не звали)
             from app.services import sheet_pairs
-            sheet_pairs.snapshot_before(diagram_uid, "contours", base_path=storage_path)
+            sheet_pairs.snapshot_before(diagram_uid, "contours", base_path=storage_path, db=db)
             return {"status": "empty", "diagram_uid": diagram_uid}
 
         # ===== 8. Run SAM2 inference (model is process-cached) =====
@@ -300,7 +300,7 @@ def task_extract_contours(self, diagram_uid: str, ann_ids=None):
         # Ф1-Д.1: снимок «до» — выход автомата как есть + версия кода и sha весов.
         from app.services import sheet_pairs
         sheet_pairs.snapshot_before(diagram_uid, "contours", base_path=storage_path,
-                                    weights={"sam2": ce_cfg.checkpoint})
+                                    weights={"sam2": ce_cfg.checkpoint}, db=db)
 
         logger.info(
             "[%s] Contour extraction completed: %d auto, %d review, %d skipped",

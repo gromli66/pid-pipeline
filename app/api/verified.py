@@ -84,14 +84,22 @@ async def set_verified(
             raise HTTPException(status_code=409, detail=(
                 f"Слой '{layer}': нет подтверждённых файлов на диске — отмечать нечего."))
         stage = sheet_pairs.LAYERS[layer]["primary"]
-        after_meta = sheet_pairs.stage_dir(uid, stage, sheet_pairs.AFTER) / sheet_pairs.SNAPSHOT_META
-        if not after_meta.is_file():
-            # Лист подтверждён до появления снимков (или снимок не записался):
-            # «после» — с текущих подтверждённых файлов, «до» может не быть.
+        after_meta = sheet_pairs._read_json(
+            sheet_pairs.stage_dir(uid, stage, sheet_pairs.AFTER) / sheet_pairs.SNAPSHOT_META)
+        image = await asyncio.to_thread(sheet_pairs.image_sha256, uid)
+        if after_meta is None or after_meta.get("image_sha256") != image:
+            # Лист подтверждён до появления снимков, снимок не записался или
+            # снят с прежней картинки: «после» — с текущих подтверждённых
+            # файлов; «до» может не быть.
             await sheet_pairs.arecord_after(uid, stage, "verified.backfill", diagram)
         # Пара — на диск ДО коммита, под блокировкой строки: откат ждёт нас и
         # не снимет снимки на середине копии. Коммит упал — копию убираем.
-        await asyncio.to_thread(sheet_pairs.freeze_layer, uid, generation, layer)
+        frozen = await asyncio.to_thread(sheet_pairs.freeze_layer, uid, generation, layer)
+        if stage not in frozen:
+            await asyncio.to_thread(sheet_pairs.unfreeze_layer, uid, generation, layer)
+            raise HTTPException(status_code=409, detail=(
+                f"Слой '{layer}': подтверждённые файлы сняты не с текущей картинки листа — "
+                f"подтвердите этап заново."))
         setattr(diagram, column, True)
         try:
             await db.commit()

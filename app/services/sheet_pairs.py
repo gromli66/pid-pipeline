@@ -200,8 +200,8 @@ def code_version() -> str:
 _WEIGHTS_SHA: Dict[tuple, str] = {}
 
 
-def weights_sha256(path) -> Optional[str]:
-    """sha256 файла весов с кэшем по (путь, размер, mtime) — веса сотни МБ.
+def weights_sha256(path, what: str = "весов") -> Optional[str]:
+    """sha256 большого файла (веса, картинка листа) с кэшем по (путь, размер, mtime).
 
     Тот же приём, что `modules/yolo_detector/raw.py::weights_sha256`; свой —
     потому что импорт того модуля тянет пакет детектора в процессы других этапов.
@@ -214,8 +214,15 @@ def weights_sha256(path) -> Optional[str]:
             _WEIGHTS_SHA[key] = _sha256(p)
         return _WEIGHTS_SHA[key]
     except OSError as exc:
-        logger.warning("sheet_pairs: sha весов недоступен path=%s: %s", p, exc)
+        logger.warning("sheet_pairs: sha %s недоступен path=%s: %s", what, p, exc)
         return None
+
+
+def image_sha256(uid, base_path=None) -> Optional[str]:
+    """sha активной картинки листа `original/image.png` — к ней привязана пара:
+    перезагрузка оригинала или очистка рамки меняют пиксели, и снимки прежней
+    картинки в пару новой не идут."""
+    return weights_sha256(_base(base_path) / str(uid) / "original" / "image.png", "картинки")
 
 
 def _abs_weights(weights: Optional[dict]) -> Dict[str, Path]:
@@ -236,16 +243,49 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _task_generation(uid: str) -> Optional[int]:
-    """Поколение, при котором стартовала задача воркера (сторож поколения)."""
+def _task_binding(uid) -> Tuple[bool, Optional[int]]:
+    """(задача воркера привязана к листу, её поколение) — из сторожа поколения."""
     try:
         from worker.utils import generation_guard
     except ImportError:
-        return None
+        return False, None
     cur = generation_guard.current()
     if cur and cur[0] == str(uid):
-        return cur[1]
-    return None
+        return True, cur[1]
+    return False, None
+
+
+def _task_generation(uid) -> Optional[int]:
+    """Поколение, при котором стартовала задача воркера (сторож поколения)."""
+    return _task_binding(uid)[1]
+
+
+def _stale_task(uid, db) -> bool:
+    """Задача старого поколения: её снимок затёр бы снимки и счётчики нового.
+
+    Сторож поколения охраняет только коммиты БД, а снимок — файл; поэтому
+    перед записью номер задачи сверяется с номером листа в БД. Не смогли
+    прочитать — снимок не пишем (без снимка пара просто неполна, а чужой
+    снимок — ложь)."""
+    bound, gen = _task_binding(uid)
+    if not bound or db is None:
+        return False
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from worker.utils.generation_guard import read_generation
+    try:
+        found, current = read_generation(db, str(uid))
+    except SQLAlchemyError as exc:
+        logger.warning("sheet_pairs %s: поколение листа не прочитано (%s) — снимок не пишу",
+                       uid, exc, extra={"uid": str(uid), "event": "snapshot_skipped"})
+        return True
+    if not found or current != gen:
+        logger.warning("sheet_pairs %s: задача поколения %s, лист — %s: снимок не пишу",
+                       uid, gen, current,
+                       extra={"uid": str(uid), "event": "snapshot_stale_generation",
+                              "task_generation": gen, "sheet_generation": current})
+        return True
+    return False
 
 
 # ── запись файлов ──────────────────────────────────────────────────────────
@@ -310,21 +350,24 @@ def _copy_files(uid, stage: str, side: str, base: Path) -> Tuple[dict, list]:
 # ── «до»: воркер ───────────────────────────────────────────────────────────
 
 def snapshot_before(uid, stage: str, weights: Optional[dict] = None,
-                    extra: Optional[dict] = None, base_path=None) -> Optional[Path]:
+                    extra: Optional[dict] = None, base_path=None, db=None) -> Optional[Path]:
     """Снимок выхода автомата — звать из задачи воркера сразу после записи файлов.
 
     `weights` — {имя: путь к файлу весов}; в метаданные идёт sha256 каждого.
     Относительный путь — от `/app`, как его читают задачи воркера.
     Перезаписывает прошлый снимок этапа: новый прогон автомата — новое «до».
     Счётчики правок этапа (6.6) обнуляются: правки считаются от этого выхода.
+    `db` — сессия задачи: задача старого поколения снимок не пишет (`_stale_task`).
     """
     try:
+        if _stale_task(uid, db):
+            return None
         base = _base(base_path)
         files, missing = _copy_files(uid, stage, BEFORE, base)
         meta = {
             "format": FORMAT_VERSION, "uid": str(uid), "stage": stage, "side": BEFORE,
             "generation": _task_generation(uid), "created_at": _now(),
-            "code_version": code_version(),
+            "code_version": code_version(), "image_sha256": image_sha256(uid, base),
             "weights": {name: {"path": str(p), "sha256": weights_sha256(p)}
                         for name, p in _abs_weights(weights).items()},
             "files": files, "missing": missing,
@@ -377,6 +420,13 @@ async def acount_edit(uid, stage: str, kind: str = "save") -> None:
 
 # ── «после»: одна функция для всех дверей «Подтвердить» ───────────────────
 
+#: Допуск рамки YOLO (доля листа): путь через CVAT (6 знаков → пиксели с
+#: сотыми → обратно) даёт расхождение ~1e-6; 1e-4 — меньше 1.5 px даже на A0.
+YOLO_TOL = 1e-4
+#: Допуск геометрии графа и полигонов контуров, px.
+GEOM_TOL = 1.0
+
+
 def _yolo_rows(path: Path) -> Optional[list]:
     try:
         rows = []
@@ -384,30 +434,158 @@ def _yolo_rows(path: Path) -> Optional[list]:
             parts = line.split()
             if len(parts) < 5:
                 continue
-            rows.append((parts[0], *(round(float(v), 3) for v in parts[1:5])))
-        return sorted(rows)
+            rows.append((int(parts[0]), *(float(v) for v in parts[1:5])))
+        return rows
     except (OSError, ValueError):
         return None
 
 
-def _detection_unchanged(before: Path, after: Path) -> Optional[bool]:
-    """Детекцию правят в CVAT, мимо сервера: сравнить рамки «до» и «после»
-    (класс + центр/размер YOLO с точностью 0.001 доли листа)."""
+def _detection_diff(before: Path, after: Path, class_mapping: Optional[dict]) -> Optional[dict]:
+    """Детекцию правят в CVAT, мимо сервера: сравнить рамки «до» и «после».
+
+    Пространства классов разные: «до» — индексы модели YOLO, «после» — индексы
+    классов проекта (`category_id - 1`, `app/api/cvat.py`). `class_mapping`
+    (YOLO → индекс проекта, тот же, по которому разметка уходит в CVAT)
+    переводит «до» в пространство «после»; классы вне таблицы в CVAT не
+    уходят и в сравнении не участвуют. Без таблицы — сравнения нет (None).
+    Рамки сопоставляются по классу с допуском `YOLO_TOL`, а не округлением.
+    """
+    if not class_mapping:
+        return None
     a = _yolo_rows(before / "yolo_predicted.txt")
     b = _yolo_rows(after / "yolo_validated.txt")
     if a is None or b is None:
         return None
-    return a == b
+    mapped = [(class_mapping[c], *r) for c, *r in a if c in class_mapping]
+    left = list(b)
+    matched = 0
+    for cls, *box in mapped:
+        for i, (c2, *box2) in enumerate(left):
+            if c2 == cls and all(abs(u - v) <= YOLO_TOL for u, v in zip(box, box2)):
+                del left[i]
+                matched += 1
+                break
+    return {"before": len(mapped), "after": len(b), "matched": matched,
+            "unmapped_before": len(a) - len(mapped),
+            "unchanged": matched == len(mapped) == len(b)}
+
+
+def _mask_diff(pairs) -> Optional[dict]:
+    """Маски — по пикселям (бинарно, >0): клиент пересохраняет PNG, байты
+    различаются и без правок. ⚠ Обе маски листа целиком в памяти на время
+    сравнения (A0 — ~2 × 140 МБ, в потоке двери)."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    changed = 0
+    for before, after in pairs:
+        a = cv2.imread(str(before), cv2.IMREAD_GRAYSCALE)
+        b = cv2.imread(str(after), cv2.IMREAD_GRAYSCALE)
+        if a is None or b is None:
+            return None
+        if a.shape != b.shape:
+            return {"changed_pixels": None, "unchanged": False, "shape_changed": True}
+        changed += int(np.count_nonzero((a > 0) != (b > 0)))
+    return {"changed_pixels": changed, "unchanged": changed == 0}
+
+
+def _close(u, v, tol=GEOM_TOL) -> bool:
+    if u is None or v is None:
+        return u is v
+    if isinstance(u, (int, float)) and isinstance(v, (int, float)):
+        return abs(u - v) <= tol
+    if isinstance(u, (list, tuple)) and isinstance(v, (list, tuple)):
+        return len(u) == len(v) and all(_close(x, y, tol) for x, y in zip(u, v))
+    return u == v
+
+
+def _graph_diff(before: dict, after: dict) -> dict:
+    """Граф по смыслу: узлы (id, тип, класс, bbox) и рёбра (пара узлов, конец,
+    излом) с допуском `GEOM_TOL` px. Ревизия, текстовый слой, служебные поля
+    не в счёт — их пишут сервер и OCR, а не правка схемы."""
+    def nodes(g):
+        return {str(n.get("id")): (n.get("type"), n.get("class_name"), n.get("bbox"))
+                for n in g.get("nodes") or []}
+
+    def links(g):
+        out = {}
+        for e in g.get("links") or g.get("edges") or []:
+            key = tuple(sorted((str(e.get("source")), str(e.get("target")))))
+            out.setdefault(key, []).append((bool(e.get("is_terminal")), e.get("waypoints") or []))
+        return out
+
+    na, nb = nodes(before), nodes(after)
+    la, lb = links(before), links(after)
+    nodes_changed = sorted(k for k in set(na) | set(nb)
+                           if k not in na or k not in nb
+                           or na[k][:2] != nb[k][:2] or not _close(na[k][2], nb[k][2]))
+    links_changed = [k for k in set(la) | set(lb)
+                     if len(la.get(k, ())) != len(lb.get(k, ()))
+                     or any(x[0] != y[0] or not _close(x[1], y[1])
+                            for x, y in zip(la.get(k, ()), lb.get(k, ())))]
+    return {"nodes_changed": len(nodes_changed), "links_changed": len(links_changed),
+            "unchanged": not nodes_changed and not links_changed}
+
+
+def _contours_diff(after: dict) -> dict:
+    """Контуры: в `contours_validated.json` у каждого узла лежат и автомат
+    (`polygon_auto`), и подтверждённое (`polygon_validated`)."""
+    changed = sum(1 for n in after.get("nodes") or []
+                  if not _close(n.get("polygon_auto"), n.get("polygon_validated")))
+    return {"nodes_changed": changed, "unchanged": changed == 0}
+
+
+def _binding_diff(graph: dict) -> dict:
+    """Привязка v3 (Ф1-Д.2) сама несёт след оператора: привязки `origin:
+    operator`, правленые (`edited`), ручные (`m_…`) и удалённые оператором блоки."""
+    from modules.graph.core import text_binding as tb
+    ops = sum(1 for b in graph.get("bindings") or [] if tb.binding_origin(b) != "auto")
+    blocks = graph.get("text_blocks") or []
+    edited = sum(1 for b in blocks if tb.is_operator_edited(b))
+    manual = sum(1 for b in blocks if str(b.get("id", "")).startswith("m_"))
+    deleted = sum(1 for b in blocks
+                  if (b.get("deleted") or {}).get("by") == tb.DELETED_BY_OPERATOR)
+    return {"operator_bindings": ops, "edited_blocks": edited, "manual_blocks": manual,
+            "deleted_by_operator": deleted,
+            "unchanged": not (ops or edited or manual or deleted)}
+
+
+def _content_diff(stage: str, before_dir: Path, after_dir: Path,
+                  class_mapping: Optional[dict]) -> Optional[dict]:
+    """6.1: совпадает ли «после» с «до» ПО СМЫСЛУ (None — сравнить нечем).
+    Не число сохранений: клиент сохраняет безусловно перед каждой дверью и
+    автосейвом, счётчик — только статистика 6.6."""
+    if stage == "detection":
+        return _detection_diff(before_dir, after_dir, class_mapping)
+    if stage == "masks":
+        return _mask_diff([(before_dir / "pipe_mask.png", after_dir / "pipe_mask_validated.png")])
+    if stage == "junction":
+        return _mask_diff([(before_dir / "junction_mask.png", after_dir / "junction_mask_validated.png"),
+                           (before_dir / "bridge_mask.png", after_dir / "bridge_mask_validated.png")])
+    if stage == "graph":
+        a, b = _read_json(before_dir / "graph.json"), _read_json(after_dir / "graph_validated.json")
+        return None if a is None or b is None else _graph_diff(a, b)
+    if stage == "contours":
+        b = _read_json(after_dir / "contours_validated.json")
+        return None if b is None else _contours_diff(b)
+    if stage == "binding":
+        b = _read_json(after_dir / "graph_validated.json")
+        return None if b is None else _binding_diff(b)
+    return None
 
 
 def record_after(uid, stage: str, door: str, diagram=None,
-                 extra: Optional[dict] = None, base_path=None) -> Optional[Path]:
+                 extra: Optional[dict] = None, base_path=None,
+                 class_mapping: Optional[dict] = None) -> Optional[Path]:
     """Снимок «после» — ЕДИНСТВЕННАЯ точка для всех дверей «Подтвердить» (RT16-С15).
 
     Копирует подтверждённые файлы этапа, пишет счётчики правок и отметку
     «подтверждено без правок» (6.1). Слой листа уже отмечен «проверен полностью»
     в этом поколении — пара обновляется и в `pairs/` (оператор подтвердил снова).
-    Синхронная: из async-двери — `arecord_after`.
+    Синхронная: из async-двери — `arecord_after`. `class_mapping` — только у
+    детекции: YOLO-индекс модели → индекс класса проекта (`_detection_diff`).
     """
     try:
         base = _base(base_path)
@@ -416,10 +594,11 @@ def record_after(uid, stage: str, door: str, diagram=None,
         saves = int(edits.get("saves", 0))
         before_dir = stage_dir(uid, stage, BEFORE, base)
         before_meta = _read_json(before_dir / SNAPSHOT_META)
-        if stage == "detection":
-            unchanged = _detection_unchanged(before_dir, stage_dir(uid, stage, AFTER, base))
-        else:
-            unchanged = saves == 0 if before_meta is not None else None
+        img = image_sha256(uid, base)
+        diff = None
+        if before_meta is not None and before_meta.get("image_sha256") == img:
+            diff = _content_diff(stage, before_dir, stage_dir(uid, stage, AFTER, base),
+                                 class_mapping)
         generation = getattr(diagram, "generation", None) if diagram is not None else None
         meta = {
             "format": FORMAT_VERSION, "uid": str(uid), "stage": stage, "side": AFTER,
@@ -427,10 +606,14 @@ def record_after(uid, stage: str, door: str, diagram=None,
             "door": door,
             "status_at_confirm": getattr(getattr(diagram, "status", None), "value", None),
             "files": files, "missing": missing,
-            "edits": edits,
+            "image_sha256": img,
+            "edits": edits, "saves": saves,
             # 6.1: «проверил и согласился» отличимо от «не смотрел»: сама дверь —
-            # факт просмотра, `confirmed_without_edits` — что правок не было.
-            "confirmed_without_edits": unchanged,
+            # факт просмотра, `confirmed_without_edits` — содержимое «после»
+            # совпало с «до» по смыслу (None — сравнить нечем: «до» нет, оно с
+            # другой картинки, или формат не читается).
+            "confirmed_without_edits": None if diff is None else diff["unchanged"],
+            "diff": diff,
             "before_generation": (before_meta or {}).get("generation"),
             "before_present": before_meta is not None,
         }
@@ -450,16 +633,20 @@ def record_after(uid, stage: str, door: str, diagram=None,
 
 
 async def arecord_after(uid, stage: str, door: str, diagram=None,
-                        extra: Optional[dict] = None) -> Optional[Path]:
+                        extra: Optional[dict] = None,
+                        class_mapping: Optional[dict] = None) -> Optional[Path]:
     import asyncio
-    return await asyncio.to_thread(record_after, uid, stage, door, diagram, extra)
+    return await asyncio.to_thread(record_after, uid, stage, door, diagram, extra,
+                                   None, class_mapping)
 
 
 def snapshot_fxml(uid, graph_data: dict, diagram=None, extra: Optional[dict] = None,
-                  base_path=None) -> Optional[Path]:
+                  base_path=None, db=None) -> Optional[Path]:
     """6.2: граф, ушедший в FXML, — из памяти задачи экспорта (после подмешивания
     текста и обогащения — ровно то, что получил конвертер). FXML не трогает."""
     try:
+        if _stale_task(uid, db):
+            return None
         base = _base(base_path)
         out = stage_dir(uid, "fxml", AFTER, base)
         _write_json(out / FXML_GRAPH_FILE, graph_data)
@@ -468,6 +655,7 @@ def snapshot_fxml(uid, graph_data: dict, diagram=None, extra: Optional[dict] = N
             "format": FORMAT_VERSION, "uid": str(uid), "stage": "fxml", "side": AFTER,
             "generation": generation if diagram is not None else _task_generation(uid),
             "created_at": _now(), "code_version": code_version(), "door": "worker.task_generate_fxml",
+            "image_sha256": image_sha256(uid, base),
             "files": {FXML_GRAPH_FILE: {"source": "memory", "sha256": _sha256(out / FXML_GRAPH_FILE),
                                         "size": (out / FXML_GRAPH_FILE).stat().st_size}},
         }
@@ -528,11 +716,26 @@ def clear_verified_after(diagram, target) -> List[str]:
     return cleared
 
 
-def _freeze_stage(uid, generation: Optional[int], stage: str, base: Path) -> None:
-    """Скопировать `snapshots/<этап>/` в `pairs/<поколение>/<этап>/` (замена целиком)."""
+def _stage_image_ok(uid, stage: str, base: Path, img: Optional[str]) -> bool:
+    """Все снимки этапа сняты с ТЕКУЩЕЙ картинки листа. Снимок без sha (до
+    этой правки) или с другим — с прежнего листа: в пару не идёт."""
+    metas = [_read_json(stage_dir(uid, stage, side, base) / SNAPSHOT_META)
+             for side in (BEFORE, AFTER)]
+    metas = [m for m in metas if m is not None]
+    return bool(metas) and img is not None and all(m.get("image_sha256") == img for m in metas)
+
+
+def _freeze_stage(uid, generation: Optional[int], stage: str, base: Path) -> bool:
+    """Скопировать `snapshots/<этап>/` в `pairs/<поколение>/<этап>/` (замена
+    целиком). Снимки с другой картинки не копируются — вернуть False."""
     src = stage_dir(uid, stage, base_path=base)
     if not src.is_dir():
-        return
+        return False
+    if not _stage_image_ok(uid, stage, base, image_sha256(uid, base)):
+        logger.warning("sheet_pairs %s: снимки этапа %s сняты с другой картинки листа — "
+                       "в пару не идут", uid, stage,
+                       extra={"uid": str(uid), "event": "pair_image_mismatch", "stage": stage})
+        return False
     dst = pair_dir(uid, generation, base) / stage
     tmp = dst.with_name(f"{stage}.{os.getpid()}.tmp")
     if tmp.exists():
@@ -541,12 +744,16 @@ def _freeze_stage(uid, generation: Optional[int], stage: str, base: Path) -> Non
     if dst.exists():
         shutil.rmtree(dst)
     os.replace(tmp, dst)
+    return True
 
 
 def _write_verified(uid, generation, layer: str, value: bool, base: Path) -> None:
     path = pair_dir(uid, generation, base) / VERIFIED_FILE
     data = _read_json(path) or {"format": FORMAT_VERSION, "uid": str(uid),
                                 "generation": generation, "layers": {}}
+    # Картинка, с которой сняты пары: перезагрузка оригинала после отметки
+    # меняет image.png, а пара остаётся парой ПРЕЖНЕЙ картинки.
+    data["image_sha256"] = image_sha256(uid, base)
     data["layers"][layer] = {"verified": value, "at": _now(),
                              "stages": list(LAYERS[layer]["stages"])}
     _write_json(path, data)
@@ -558,8 +765,7 @@ def freeze_layer(uid, generation: Optional[int], layer: str, base_path=None) -> 
     base = _base(base_path)
     frozen = []
     for stage in LAYERS[layer]["stages"]:
-        if stage_dir(uid, stage, base_path=base).is_dir():
-            _freeze_stage(uid, generation, stage, base)
+        if _freeze_stage(uid, generation, stage, base):
             frozen.append(stage)
     _write_verified(uid, generation, layer, True, base)
     return frozen
@@ -576,6 +782,21 @@ def unfreeze_layer(uid, generation: Optional[int], layer: str, base_path=None) -
         if (pdir / stage).is_dir():
             shutil.rmtree(pdir / stage)
     _write_verified(uid, generation, layer, False, base)
+
+
+def drop_snapshots(uid, base_path=None) -> None:
+    """Сменилась картинка листа (перезагрузка оригинала, откат за рамку): все
+    рабочие снимки — с прежних пикселей, их больше не к чему прикладывать.
+    `pairs/` не трогаются: там пары прежней картинки с её sha в `verified.json`.
+    Звать после коммита."""
+    d = _base(base_path) / str(uid) / SNAPSHOTS_DIR
+    try:
+        if d.is_dir():
+            shutil.rmtree(d)
+            logger.info("sheet_pairs %s: снимки прежней картинки сняты", uid)
+    except OSError as exc:
+        logger.warning("sheet_pairs %s: снимки прежней картинки не сняты: %s", uid, exc,
+                       extra={"uid": str(uid), "event": "snapshots_drop_failed"})
 
 
 # ── таблица отката (п. 25, В9) ─────────────────────────────────────────────

@@ -409,7 +409,7 @@ def task_build_graph(self, diagram_uid: str):
 
         # Ф1-Д.1: снимок «до» — выход автомата как есть + версия кода (весов у сборки нет).
         from app.services import sheet_pairs
-        sheet_pairs.snapshot_before(diagram_uid, "graph", base_path=storage_path)
+        sheet_pairs.snapshot_before(diagram_uid, "graph", base_path=storage_path, db=db)
 
         # ===== 6. Update diagram =====
         diagram.status = DiagramStatus.BUILT
@@ -798,7 +798,7 @@ def task_generate_fxml(self, diagram_uid: str, page_size: str = None, bridge_gap
         sheet_pairs.snapshot_fxml(
             diagram_uid, graph_data, diagram=diagram, base_path=storage_path,
             extra={"input": input_graph_path.name, "page_size": page_size,
-                   "bridge_gap": bridge_gap})
+                   "bridge_gap": bridge_gap}, db=db)
 
         # ===== 8. COMPLETED =====
         diagram.status = DiagramStatus.COMPLETED

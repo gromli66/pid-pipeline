@@ -457,6 +457,10 @@ async def rollback_diagram(
 
     # Диск — только после коммита: строку откатит транзакция, файл не вернуть.
     unlink_artifact_files(uid, art_types)
+    if ArtifactType.ORIGINAL_CLEANED in art_types:
+        # Откат за рамку меняет пиксели: снимки прежней картинки — прочь
+        # (пары `pairs/` живут, их sha картинки — в `verified.json`).
+        _sheet_pairs.drop_snapshots(uid)
 
     # Откат за этап рамки: вернуть сырое изображение в канонический image.png из
     # бэкапа image_raw.png (при очистке мы перезаписали image.png очищенным).

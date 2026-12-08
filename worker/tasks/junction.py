@@ -307,7 +307,7 @@ def task_detect_junctions(
         # Ф1-Д.1: снимок «до» — выход автомата как есть + версия кода и sha весов.
         from app.services import sheet_pairs
         sheet_pairs.snapshot_before(diagram_uid, "junction", base_path=storage_path,
-                                    weights={"junction_segmentation": weights})
+                                    weights={"junction_segmentation": weights}, db=db)
 
         # ===== 9. Обновление статуса =====
         diagram.junction_count = len(junctions)

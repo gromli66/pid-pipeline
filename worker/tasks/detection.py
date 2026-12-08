@@ -410,7 +410,7 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
                 diagram_uid, "detection", base_path=storage_path,
                 weights={f"ensemble_{i}": m.weights
                          for i, m in enumerate(model_cfg.ensemble_models)},
-                extra={"model": effective_model_id})
+                extra={"model": effective_model_id}, db=db)
 
         # ===== 8. Создаём CVAT task (Волна 1: не фатально, но видимо) =====
         cvat_task_id = None

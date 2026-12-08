@@ -32,6 +32,9 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setattr(storage_mod.settings, "STORAGE_PATH", str(tmp_path))
+    img = tmp_path / str(UID) / "original" / "image.png"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"sheet pixels v1")
     return tmp_path
 
 
@@ -56,20 +59,21 @@ def test_before_written_by_worker_and_untouched_by_edit(store, tmp_path):
     sheet_pairs.snapshot_before(UID, "graph", weights={"m": weights})
 
     # оператор правит, сохраняет дважды, подтверждает
-    _put(store, "graph/graph_validated.json", '{"operator": 1}')
+    _put(store, "graph/graph_validated.json", '{"operator": 1, "nodes": [{"id": "n9"}]}')
     sheet_pairs.count_edit(UID, "graph")
     sheet_pairs.count_edit(UID, "graph")
     sheet_pairs.record_after(UID, "graph", "test.door", _diagram("validated_graph"))
 
     snap = store / str(UID) / "snapshots" / "graph"
     assert (snap / "before" / "graph.json").read_text(encoding="utf-8") == '{"auto": 1}'
-    assert (snap / "after" / "graph_validated.json").read_text(encoding="utf-8") == '{"operator": 1}'
+    assert "operator" in (snap / "after" / "graph_validated.json").read_text(encoding="utf-8")
     before = _meta(store, "graph", "before")
     assert before["code_version"]
     assert before["weights"]["m"]["sha256"] == hashlib.sha256(b"weights").hexdigest()
     after = _meta(store, "graph", "after")
     assert after["edits"]["saves"] == 2
-    assert after["confirmed_without_edits"] is False       # 6.1
+    assert after["confirmed_without_edits"] is False       # 6.1: узел добавлен
+    assert before["image_sha256"] == hashlib.sha256(b"sheet pixels v1").hexdigest()
     assert after["door"] == "test.door"
 
 
@@ -91,15 +95,30 @@ def test_new_automaton_run_resets_edit_counters(store):
 
 
 def test_detection_compared_by_boxes(store):
-    """Детекцию правят в CVAT, мимо сервера: «без правок» — по рамкам."""
-    _put(store, "detection/yolo_predicted.txt", "0 0.5 0.5 0.1 0.1\n1 0.2 0.2 0.1 0.1\n")
+    """Детекцию правят в CVAT, мимо сервера: «без правок» — по рамкам с допуском,
+    в одном пространстве классов (таблица YOLO → класс проекта)."""
+    # «до» — индексы модели: 0, 1 и 7 (7 в CVAT не уходит)
+    _put(store, "detection/yolo_predicted.txt",
+         "0 0.5 0.5 0.1 0.1\n1 0.2 0.2 0.1 0.1\n7 0.9 0.9 0.01 0.01\n")
     sheet_pairs.snapshot_before(UID, "detection")
     _put(store, "detection/coco_validated.json", "{}")
-    _put(store, "detection/yolo_validated.txt", "1 0.2000 0.2 0.1 0.1\n0 0.5 0.5 0.1 0.1\n")
+    mapping = {0: 4, 1: 2}       # YOLO → индекс класса проекта (category_id - 1)
+    # путь через CVAT: другой порядок и шум ~1e-6
+    _put(store, "detection/yolo_validated.txt",
+         "2 0.200001 0.2 0.1 0.099999\n4 0.5 0.500002 0.1 0.1\n")
+    sheet_pairs.record_after(UID, "detection", "t", _diagram("validated_bbox"),
+                             class_mapping=mapping)
+    after = _meta(store, "detection", "after")
+    assert after["confirmed_without_edits"] is True
+    assert after["diff"]["unmapped_before"] == 1
+    # без таблицы классов — не «без правок», а «сравнить нечем»
     sheet_pairs.record_after(UID, "detection", "t", _diagram("validated_bbox"))
-    assert _meta(store, "detection", "after")["confirmed_without_edits"] is True
-    _put(store, "detection/yolo_validated.txt", "0 0.5 0.5 0.1 0.1\n")
-    sheet_pairs.record_after(UID, "detection", "t", _diagram("validated_bbox"))
+    assert _meta(store, "detection", "after")["confirmed_without_edits"] is None
+    # рамку сдвинули на 0.001 листа — правка (округление до 3 знаков её съедало)
+    _put(store, "detection/yolo_validated.txt",
+         "2 0.2 0.2 0.1 0.1\n4 0.501 0.5 0.1 0.1\n")
+    sheet_pairs.record_after(UID, "detection", "t", _diagram("validated_bbox"),
+                             class_mapping=mapping)
     assert _meta(store, "detection", "after")["confirmed_without_edits"] is False
 
 
@@ -348,9 +367,14 @@ def test_rollback_clears_flags_after_target(target, left, store, layout):
     assert got == left
 
 
-def test_rollback_keeps_verified_pairs(store, layout):
-    """Откат к загрузке: рабочие снимки уходят (кроме «до» привязки — копии
-    ocr_result, живущей до п. 27а), пара проверенного поколения — живёт."""
+@pytest.mark.parametrize("target,left_snaps", [
+    # «до» привязки — копия ocr_result, живёт с ним до п. 27а
+    ("detected", {"binding/before/ocr_result.json", "binding/before/snapshot.json"}),
+    # откат за рамку меняет пиксели — снимков прежней картинки не остаётся
+    ("uploaded", set()),
+])
+def test_rollback_keeps_verified_pairs(target, left_snaps, store, layout):
+    """Откат: рабочие снимки уходят, пара проверенного поколения — живёт."""
     _confirmed_graph(store)
     _put(store, "ocr/ocr_result.json", "{}")
     sheet_pairs.snapshot_before(UID, "binding")
@@ -359,14 +383,14 @@ def test_rollback_keeps_verified_pairs(store, layout):
     pair = store / str(UID) / "pairs" / "0"
     kept = {p.relative_to(pair).as_posix() for p in pair.rglob("*") if p.is_file()}
 
-    _rollback(d, "uploaded")
+    _rollback(d, target)
 
     assert d.verified_graph is None
     left_pair = {p.relative_to(pair).as_posix() for p in pair.rglob("*") if p.is_file()}
     assert left_pair == kept, "откат тронул пару проверенного поколения"
     snaps = store / str(UID) / "snapshots"
-    left = {p.relative_to(snaps).as_posix() for p in snaps.rglob("*") if p.is_file()}
-    assert left == {"binding/before/ocr_result.json", "binding/before/snapshot.json"}
+    left = {p.relative_to(snaps).as_posix() for p in snaps.rglob("*") if p.is_file()}         if snaps.exists() else set()
+    assert left == left_snaps
 
 
 def test_rollback_without_flag_takes_pair_with_generation(store, layout):
@@ -393,3 +417,194 @@ def test_rollback_table_has_no_pairs():
     for paths in rb._ARTIFACT_FILES.values():
         assert all(not sub.startswith("pairs") for sub, _ in paths)
     assert "pairs" in rb._DIRS_KEPT_ON_ROLLBACK
+
+
+# ── red-team 08.12 ─────────────────────────────────────────────────────────
+
+GRAPH = {"nodes": [{"id": "n1", "type": "equipment", "class_name": "valve",
+                    "bbox": [10, 20, 30, 40]},
+                   {"id": "j1", "type": "junction", "bbox": [50, 50, 52, 52]}],
+         "links": [{"id": "e1", "source": "n1", "target": "j1", "is_terminal": False,
+                    "waypoints": [[25, 51]]}]}
+
+
+def test_unconditional_saves_are_not_edits(store):
+    """🟡4: клиент сохраняет безусловно перед каждой дверью и автосейвом —
+    «без правок» судится по содержимому, а не по числу сохранений."""
+    _put(store, "graph/graph.json", json.dumps(GRAPH))
+    sheet_pairs.snapshot_before(UID, "graph")
+    same = json.loads(json.dumps(GRAPH))
+    same["graph"] = {"revision": 7}                     # служебное — сервер
+    same["text_blocks"] = [{"id": "t1"}]                 # текстовый слой — OCR
+    same["nodes"][0]["bbox"] = [10.4, 20, 30, 39.6]      # пересчёт float
+    _put(store, "graph/graph_validated.json", json.dumps(same, indent=4))
+    for _ in range(3):                                   # «Сохранить», автосейв, «Подтвердить»
+        sheet_pairs.count_edit(UID, "graph")
+    sheet_pairs.record_after(UID, "graph", "t", _diagram("validated_graph"))
+    after = _meta(store, "graph", "after")
+    assert after["saves"] == 3 and after["confirmed_without_edits"] is True
+
+    moved = json.loads(json.dumps(same))
+    moved["links"][0]["waypoints"] = [[25, 60]]          # оператор переложил излом
+    _put(store, "graph/graph_validated.json", json.dumps(moved))
+    sheet_pairs.record_after(UID, "graph", "t", _diagram("validated_graph"))
+    assert _meta(store, "graph", "after")["diff"]["links_changed"] == 1
+
+
+def test_masks_compared_by_pixels(store):
+    """Маска, пересохранённая клиентом (другие байты PNG), — не правка."""
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    mask = np.zeros((40, 60), np.uint8)
+    mask[10:20, 5:50] = 255
+    d = store / str(UID) / "segmentation"
+    d.mkdir(parents=True)
+    cv2.imwrite(str(d / "pipe_mask.png"), mask, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    sheet_pairs.snapshot_before(UID, "masks")
+    cv2.imwrite(str(d / "pipe_mask_validated.png"), (mask > 0).astype(np.uint8),
+                [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    sheet_pairs.record_after(UID, "masks", "t", _diagram("validated_masks"))
+    assert _meta(store, "masks", "after")["confirmed_without_edits"] is True
+    mask[30, 30] = 255
+    cv2.imwrite(str(d / "pipe_mask_validated.png"), mask)
+    sheet_pairs.record_after(UID, "masks", "t", _diagram("validated_masks"))
+    after = _meta(store, "masks", "after")
+    assert after["confirmed_without_edits"] is False and after["diff"]["changed_pixels"] == 1
+
+
+def test_contours_and_binding_by_content(store):
+    _put(store, "contours/contours_auto.json", "{}")
+    sheet_pairs.snapshot_before(UID, "contours")
+    _put(store, "contours/contours_validated.json", json.dumps({"nodes": [
+        {"polygon_auto": [[1, 1], [5, 5]], "polygon_validated": [[1, 1], [5, 5]]},
+        {"polygon_auto": None, "polygon_validated": None}]}))
+    sheet_pairs.record_after(UID, "contours", "t", _diagram("contours_validated"))
+    assert _meta(store, "contours", "after")["confirmed_without_edits"] is True
+
+    _put(store, "ocr/ocr_result.json", "{}")
+    sheet_pairs.snapshot_before(UID, "binding")
+    _put(store, "ocr_binding/ocr_binding.json", "{}")
+    graph = {"bindings": [{"block_id": "b1", "node_id": "n1", "origin": "auto"}],
+             "text_blocks": [{"id": "b1"}]}
+    _put(store, "graph/graph_validated.json", json.dumps(graph))
+    sheet_pairs.record_after(UID, "binding", "t", _diagram("ocr_bound"))
+    assert _meta(store, "binding", "after")["confirmed_without_edits"] is True
+    graph["bindings"].append({"block_id": "m_1_1_2_2", "node_id": "n2", "origin": "operator"})
+    _put(store, "graph/graph_validated.json", json.dumps(graph))
+    sheet_pairs.record_after(UID, "binding", "t", _diagram("ocr_bound"))
+    assert _meta(store, "binding", "after")["confirmed_without_edits"] is False
+
+
+def test_ocr_before_snapshot_only_after_successful_merge():
+    """🟡2: упавшее слияние OCR не затирает «до» и счётчики невлитым результатом."""
+    src = ast.unparse(ast.parse((REPO / "worker/tasks/ocr.py").read_text(encoding="utf-8")))
+    body = src[src.index("def task_run_ocr"):]
+    assert body.index("merge_ocr_result_into_graph(") < body.index("snapshot_before(")
+
+
+class _GenDB:
+    def __init__(self, gen):
+        self.gen = gen
+
+
+def test_stale_task_does_not_overwrite_snapshot(store, monkeypatch):
+    """🟡3: запоздавшая задача прошлого поколения не трогает снимки и счётчики."""
+    from worker.utils import generation_guard
+    monkeypatch.setattr(generation_guard, "read_generation",
+                        lambda db, uid, lock=False: (True, db.gen))
+    _put(store, "graph/graph.json", '{"new": 1}')
+    token = generation_guard.bind(str(UID), 2)
+    try:
+        assert sheet_pairs.snapshot_before(UID, "graph", db=_GenDB(2)) is not None
+        sheet_pairs.count_edit(UID, "graph")
+        _put(store, "graph/graph.json", '{"late": 1}')
+        generation_guard.release(token)
+        token = generation_guard.bind(str(UID), 1)          # задача поколения 1
+        assert sheet_pairs.snapshot_before(UID, "graph", db=_GenDB(2)) is None
+        assert sheet_pairs.snapshot_fxml(UID, {"x": 1}, db=_GenDB(2)) is None
+    finally:
+        generation_guard.release(token)
+    snap = store / str(UID) / "snapshots" / "graph"
+    assert (snap / "before" / "graph.json").read_text(encoding="utf-8") == '{"new": 1}'
+    assert (snap / "edits.json").exists(), "счётчики нового поколения целы"
+
+
+def test_worker_snapshots_pass_task_session():
+    for path in [*WORKER_BEFORE, "worker/tasks/graph.py"]:
+        tree = ast.parse((REPO / path).read_text(encoding="utf-8"))
+        for n in ast.walk(tree):
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and n.func.attr in ("snapshot_before", "snapshot_fxml")):
+                assert any(k.arg == "db" for k in n.keywords), f"{path}:{n.lineno} без db="
+
+
+def test_reupload_then_confirm_then_verify_pairs_only_new_pixels(tmp_path, monkeypatch):
+    """🟡5: reupload → подтвердить graph → отметить: в пару идут только снимки
+    новой картинки; пара прежнего поколения живёт со своей sha картинки."""
+    import tests.test_reupload_original as ro
+    monkeypatch.setattr(storage_mod.settings, "STORAGE_PATH", str(tmp_path))
+    from app.config import settings
+    monkeypatch.setattr(settings, "STORAGE_PATH", str(tmp_path))
+    uid = ro.UID
+    sheet = tmp_path / str(uid)
+    (sheet / "original").mkdir(parents=True)
+    (sheet / "original" / "image.png").write_bytes(ro._png((10, 20, 30)))
+
+    def put(rel, text):
+        p = sheet / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    from app.models import Diagram
+    d = Diagram()
+    d.uid, d.status, d.project_code = uid, DiagramStatus.COMPLETED, "thermohydraulics"
+    d.original_filename = "sheet.png"
+    put("graph/graph.json", "{}")
+    put("contours/contours_auto.json", "{}")
+    sheet_pairs.snapshot_before(uid, "graph")
+    sheet_pairs.snapshot_before(uid, "contours")
+    put("graph/graph_validated.json", "{}")
+    put("contours/contours_validated.json", "{}")
+    sheet_pairs.record_after(uid, "graph", "t", d)
+    sheet_pairs.record_after(uid, "contours", "t", d)
+    from app.api.verified import set_verified
+    asyncio.run(set_verified(uid, "graph", value=True, db=ro.FakeDB(d)))
+    old_pair = sheet / "pairs" / "0"
+    old_sha = json.loads((old_pair / "verified.json").read_text(encoding="utf-8"))["image_sha256"]
+    assert (old_pair / "contours").is_dir()
+
+    db = ro.FakeDB(d)
+    ro._reupload(db, ro._png((200, 10, 10)), "new.png")
+    assert d.verified_graph is None
+    assert not (sheet / "snapshots").exists(), "снимки прежней картинки сняты"
+    assert (old_pair / "contours").is_dir(), "пара прежнего поколения жива"
+    assert json.loads((old_pair / "verified.json").read_text(encoding="utf-8"))[
+        "image_sha256"] == old_sha
+
+    # новый лист: подтверждён только граф; контуров новой картинки нет,
+    # а старый contours_validated.json на диске (его снимет откат) — не в паре
+    d.status = DiagramStatus.COMPLETED
+    put("graph/graph.json", '{"v": 2}')
+    sheet_pairs.snapshot_before(uid, "graph")
+    put("graph/graph_validated.json", '{"v": 2}')
+    sheet_pairs.record_after(uid, "graph", "t", d)
+    asyncio.run(set_verified(uid, "graph", value=True, db=ro.FakeDB(d)))
+    new_pair = sheet / "pairs" / str(d.generation)
+    assert (new_pair / "graph" / "after" / "graph_validated.json").read_text(
+        encoding="utf-8") == '{"v": 2}'
+    assert not (new_pair / "contours").exists()
+    assert json.loads((new_pair / "verified.json").read_text(encoding="utf-8"))[
+        "image_sha256"] != old_sha
+
+
+def test_freeze_skips_snapshots_of_other_pixels(store):
+    """Снимок этапа, снятый с другой картинки, в пару не идёт."""
+    _confirmed_graph(store)
+    _put(store, "contours/contours_auto.json", "{}")
+    sheet_pairs.snapshot_before(UID, "contours")
+    (store / str(UID) / "original" / "image.png").write_bytes(b"sheet pixels v2")
+    sheet_pairs.record_after(UID, "graph", "t", None)        # «после» графа — уже с v2
+    _put(store, "graph/graph.json", "{}")
+    sheet_pairs.snapshot_before(UID, "graph")
+    frozen = sheet_pairs.freeze_layer(UID, 0, "graph")
+    assert "graph" in frozen and "contours" not in frozen

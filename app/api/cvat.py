@@ -469,7 +469,13 @@ async def fetch_cvat_annotations(
     # Ф1-Д.1: снимок «после» — одна точка для всех дверей «Подтвердить». Здесь,
     # ДО постановки сегментации (она ставит задачу направлений): `direction.py`
     # переписывает coco_validated, и правки автомата попали бы в «после» (6.4).
-    await sheet_pairs.arecord_after(uid, "detection", "cvat.fetch_cvat_annotations", diagram)
+    # Классы «до» (индексы модели YOLO) — в пространство «после» (индекс класса
+    # проекта): та же таблица, по которой разметка уходила в CVAT.
+    await sheet_pairs.arecord_after(
+        uid, "detection", "cvat.fetch_cvat_annotations", diagram,
+        class_mapping={int(k): int(v) - 1 for k, v in
+                       (getattr(getattr(project_config, "yolo", None), "class_mapping", None)
+                        or {}).items()})
 
     # Б8: конвейер после подтверждения разметки двигает СЕРВЕР, а не десктоп.
     # До правки следующее звено ставил только клиент (`_on_cvat_confirmed` →
