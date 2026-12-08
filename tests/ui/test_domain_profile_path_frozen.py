@@ -73,3 +73,71 @@ def test_missing_profile_is_none(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert OcrBindingTab._try_load_domain_binding_config(_tab(d / "p.yaml")) is None
     assert os.getcwd() == str(tmp_path)
+
+
+def _link_dir(link, target):
+    """configs → каталог с другим именем: junction на Windows, symlink иначе."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+@pytest.fixture
+def linked_layout(tmp_path, monkeypatch):
+    """<exe>/configs — junction/symlink на <tmp>/shared_cfg, cwd = <exe>/_internal.
+
+    resolve() раскрыл бы ссылку, и предка `configs` в пути project YAML не стало бы.
+    """
+    shared = tmp_path / "shared_cfg"
+    shutil.copytree(SRC, shared / "projects" / "thermohydraulics")
+    exe = tmp_path / "PID_Client"
+    exe.mkdir()
+    try:
+        _link_dir(exe / "configs", shared)
+    except OSError as e:
+        pytest.skip(f"не удалось создать junction/symlink: {e}")
+    internal = exe / "_internal"
+    internal.mkdir()
+    monkeypatch.chdir(internal)
+    yield exe
+    os.rmdir(exe / "configs") if os.name == "nt" else os.unlink(exe / "configs")
+
+
+def test_profile_found_via_linked_configs(linked_layout):
+    y = linked_layout / "configs" / "projects" / "thermohydraulics" / "thermohydraulics.yaml"
+    assert y.resolve().parts[-4] == "shared_cfg"  # ссылка действительно раскрывается
+    tab = _tab(y)
+    cfg = OcrBindingTab._try_load_domain_binding_config(tab)
+    assert cfg is not None, "профиль не найден за junction/symlink configs"
+    assert "equipment_code" in cfg.code_types
+    p = OcrBindingTab._resolve_profile_path(
+        tab, "configs/projects/thermohydraulics/domain_profile_kks.yaml")
+    assert p == linked_layout / "configs" / "projects" / "thermohydraulics" / "domain_profile_kks.yaml"
+
+
+def test_profile_found_from_exe_dir_when_frozen(linked_layout, monkeypatch, tmp_path):
+    """Project YAML вне configs/ (нет предка `configs`) — ищется от каталога exe."""
+    import sys
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    shutil.copy(SRC / "thermohydraulics.yaml", other / "thermohydraulics.yaml")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(linked_layout / "PID_Client.exe"))
+    p = OcrBindingTab._resolve_profile_path(
+        _tab(other / "thermohydraulics.yaml"),
+        "configs/projects/thermohydraulics/domain_profile_kks.yaml")
+    assert p == linked_layout / "configs" / "projects" / "thermohydraulics" / "domain_profile_kks.yaml"
+
+
+def test_missing_profile_warns_with_candidates(tmp_path, monkeypatch, caplog):
+    d = tmp_path / "configs" / "projects" / "p"
+    d.mkdir(parents=True)
+    (d / "p.yaml").write_text(
+        "ocr:\n  domain_profile_path: configs/projects/p/nope.yaml\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    with caplog.at_level("WARNING", logger="ui.tabs.ocr_binding_tab"):
+        assert OcrBindingTab._try_load_domain_binding_config(_tab(d / "p.yaml")) is None
+    msg = " ".join(r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+    assert "nope.yaml" in msg and "пробовал" in msg and str(tmp_path) in msg

@@ -1509,7 +1509,13 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 return None
             p = self._resolve_profile_path(dp_path)
             if p is None:
-                logger.warning("ocr.domain_profile_path не найден: %s", dp_path)
+                tried = OcrBindingTab._profile_candidates(self, dp_path)
+                logger.warning(
+                    "ocr.domain_profile_path=%r из %s не найден (пробовал: %s) — "
+                    "привязка уйдёт на legacy kks_config.yaml",
+                    dp_path, self._project_config_path,
+                    "; ".join(str(c) for c in tried),
+                )
                 return None
             cfg = DomainBindingConfig.from_yaml(str(p))
             if cfg.code_types:
@@ -1524,20 +1530,40 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
     def _resolve_profile_path(self, dp_path):
         """Путь профиля из project YAML → существующий файл или None.
 
-        Порядок: абсолютный как есть; от корня с `configs/` (предок каталога
-        `configs` в пути project YAML); от каталога project YAML; от cwd.
+        Кандидаты — `_profile_candidates`; первый существующий.
         """
-        from pathlib import Path as _Path
-        p = _Path(dp_path)
-        if p.is_absolute():
-            return p if p.exists() else None
-        proj = _Path(self._project_config_path).resolve()
-        candidates = [a.parent / p for a in proj.parents if a.name == "configs"][:1]
-        candidates += [proj.parent / p, p]
-        for c in candidates:
+        for c in OcrBindingTab._profile_candidates(self, dp_path):
             if c.exists():
                 return c
         return None
+
+    def _profile_candidates(self, dp_path):
+        """Где искать профиль из project YAML (по порядку, без повторов).
+
+        Абсолютный — только он. Иначе от корня, где лежит `configs/`: предок
+        каталога `configs` в пути project YAML, каталог exe (собранный клиент,
+        configs рядом с exe), cwd, корень репо; затем от каталога project YAML.
+        Пути — через abspath, а не resolve(): `configs` рядом с exe может быть
+        junction/symlink на каталог с другим именем, и resolve() стёр бы предка
+        `configs` из пути.
+        """
+        import os
+        import sys
+        from pathlib import Path as _Path
+        p = _Path(dp_path)
+        if p.is_absolute():
+            return [p]
+        proj = _Path(os.path.abspath(self._project_config_path))
+        roots = [a.parent for a in proj.parents if a.name == "configs"][:1]
+        if getattr(sys, "frozen", False):
+            roots.append(_Path(os.path.abspath(sys.executable)).parent)
+        roots.append(_Path(os.path.abspath(os.getcwd())))
+        roots.append(_Path(os.path.abspath(__file__)).parents[2])
+        out = []
+        for c in [r / p for r in roots] + [proj.parent / p]:
+            if c not in out:
+                out.append(c)
+        return out
 
     def _domain_binding_to_cls_config(self, bcfg):
         """Адаптер: DomainBindingConfig → ClassToKksConfig для legacy KksBinder."""
