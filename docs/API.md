@@ -140,7 +140,7 @@ curl -X POST http://localhost:8000/api/diagrams/upload \
 | `sheet_type` | `scan` \| `raster` \| `vector` | NULL |
 | `designation_type` | `kks` \| `station_tags` \| `isa` | NULL |
 
-Значение не из списка — `400` до любых записей (лист не создаётся). Версия профиля станции (`station_profile_version`) в фазе 1 всегда NULL. Ответ загрузки и `GET /{uid}` возвращают эти три поля.
+Значение не из списка — `400` до любых записей (лист не создаётся). Версия профиля станции (`station_profile_version`) в фазе 1 всегда NULL. Ответ загрузки возвращает эти три поля; `GET /{uid}` и список — нет (ответ для старого клиента не меняется).
 
 ```bash
 curl -X POST http://localhost:8000/api/diagrams/upload   -F "file=@diagram_001.png" -F "project_code=thermohydraulics"   -F "station=station_a" -F "sheet_type=scan" -F "designation_type=kks"

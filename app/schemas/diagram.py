@@ -75,10 +75,8 @@ class DiagramResponse(BaseModel):
     node_count: Optional[int] = None
     edge_count: Optional[int] = None
 
-    # Метаданные листа (0014): None у станции — «станция неизвестна».
-    station: Optional[str] = None
-    sheet_type: Optional[str] = None
-    designation_type: Optional[str] = None
+    # Колонки 0014 сюда намеренно не входят: ответ `GET /{uid}` и списка для
+    # старого клиента не меняется (`tests/test_sheet_generation.py`).
     
     created_at: datetime
     updated_at: datetime

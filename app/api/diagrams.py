@@ -9,7 +9,7 @@ import threading
 from collections import OrderedDict
 from uuid import UUID
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, Form, Header
@@ -143,13 +143,15 @@ async def upload_diagram(
     file: UploadFile = File(...),
     project_code: str = Form(..., description="Код проекта"),
     page: int = Form(1, description="Страница PDF (1-based); игнорируется для изображений"),
-    station: Optional[str] = Form(
-        None, description="Станция из списка сервера (`/upload-options`); "
-                          "нет поля / пусто — «станция неизвестна» (NULL)"),
-    sheet_type: Optional[str] = Form(
-        None, description="Тип листа: scan | raster | vector; нет — NULL"),
-    designation_type: Optional[str] = Form(
-        None, description="Тип обозначений: kks | station_tags | isa; нет — NULL"),
+    # Annotated + `= None`: при прямом вызове функции (тесты, старые
+    # вызывающие без этих полей) значение — None, а не объект `Form`.
+    station: Annotated[Optional[str], Form(
+        description="Станция из списка сервера (`/upload-options`); "
+                    "нет поля / пусто — «станция неизвестна» (NULL)")] = None,
+    sheet_type: Annotated[Optional[str], Form(
+        description="Тип листа: scan | raster | vector; нет — NULL")] = None,
+    designation_type: Annotated[Optional[str], Form(
+        description="Тип обозначений: kks | station_tags | isa; нет — NULL")] = None,
     db: AsyncSession = Depends(get_async_db),
     loader: ProjectLoader = Depends(get_project_loader),
 ):

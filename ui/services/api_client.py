@@ -438,7 +438,9 @@ class APIClient:
         """
         empty = {"stations": [], "sheet_types": [], "designation_types": []}
         try:
-            result = self._request("GET", "/api/diagrams/upload-options", retries=0)
+            # Обычная политика повторов: отказ от повторов — только у /health
+            # (`tests/test_post_retry_policy.py`); GET идемпотентен.
+            result = self._request("GET", "/api/diagrams/upload-options")
         except (APIError, ValueError) as exc:
             # ValueError — не-JSON ответ (чужой прокси, старый сервер).
             logger.warning("upload-options недоступны (%s) — выбор станции скрыт", exc)
