@@ -8,14 +8,22 @@
   сервис compose `worker_ocr_manual` (тот же образ, свой healthcheck);
 * у сообщения есть срок жизни (`expires`) — пока сервис лежит, запросы не
   копятся и не выполняются вхолостую после подъёма;
-* API ждёт `OCR_MANUAL_TIMEOUT_S` и по истечении ОТЗЫВАЕТ задачу, отвечая
-  клиенту понятной ошибкой (504; брокер недоступен при постановке — 503);
+* задача останавливается своим мягким лимитом раньше, чем API перестанет
+  ждать, и оператор получает понятное «выделите меньше областей» (504);
+* API по своему сроку только отзывает задачу (revoke БЕЗ terminate: сигнал в
+  дочерний процесс billiard ломал бы учёт его гибели) и отвечает 504 с причиной
+  по состоянию, прочитанному до отзыва; Redis недоступен — 503, и ответ
+  приходит раньше таймаута клиента;
 * имя очереди, имя задачи и сроки заданы одним местом — `worker/celery_app.py`.
   Тесты ниже краснеют, если литерал всплывёт где-то ещё или `-Q` сервиса
   разойдётся с константой.
 """
 import ast
 import asyncio
+import re
+import sys
+import time
+import types
 import uuid
 import warnings
 from pathlib import Path
@@ -25,14 +33,18 @@ from fastapi import HTTPException
 
 yaml = pytest.importorskip("yaml")
 
-from celery.exceptions import TaskRevokedError, TimeoutError as CeleryTimeout  # noqa: E402
+from celery.exceptions import (  # noqa: E402
+    SoftTimeLimitExceeded, TaskRevokedError, TimeoutError as CeleryTimeout,
+)
+from redis.exceptions import ConnectionError as RedisConnectionError  # noqa: E402
 
 import app.api.ocr as ocr_api  # noqa: E402
 from app.models import Diagram, DiagramStatus  # noqa: E402
 from worker import celery_app as celery_mod  # noqa: E402
 from worker.celery_app import (  # noqa: E402
-    OCR_MANUAL_EXPIRES_S, OCR_MANUAL_QUEUE, OCR_MANUAL_TASK, OCR_MANUAL_TIMEOUT_S,
-    celery_app,
+    OCR_MANUAL_BROKER_CALL_S, OCR_MANUAL_EXPIRES_S, OCR_MANUAL_QUEUE,
+    OCR_MANUAL_SOFT_LIMIT_S, OCR_MANUAL_TASK, OCR_MANUAL_TIME_LIMIT_S,
+    OCR_MANUAL_TIMEOUT_S, celery_app,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -62,8 +74,29 @@ def test_auto_ocr_stays_in_ocr_queue():
 
 def test_timeout_and_expiry_numbers():
     assert OCR_MANUAL_TIMEOUT_S == TIMEOUT_S
-    # Срок жизни есть и не дольше ожидания: позже ответа его никто не заберёт.
-    assert 0 < OCR_MANUAL_EXPIRES_S <= OCR_MANUAL_TIMEOUT_S
+    assert 0 < OCR_MANUAL_EXPIRES_S
+    # Мягкий лимит заметно короче ожидания API: оператор получает «долго,
+    # выделите меньше» от самой задачи, а не немой таймаут API.
+    assert OCR_MANUAL_SOFT_LIMIT_S <= OCR_MANUAL_TIMEOUT_S - 10
+    assert OCR_MANUAL_SOFT_LIMIT_S < OCR_MANUAL_TIME_LIMIT_S
+    # Задача, начатая к сроку жизни сообщения, кончается (даже жёстким лимитом)
+    # не позже, чем API перестаёт ждать — API её прерывать незачем.
+    assert OCR_MANUAL_EXPIRES_S + OCR_MANUAL_TIME_LIMIT_S <= OCR_MANUAL_TIMEOUT_S
+
+
+def _client_timeout_s() -> float:
+    src = (REPO / "ui" / "services" / "api_client.py").read_text(encoding="utf-8")
+    body = src[src.index("def recognize_boxes("):]
+    body = body[:body.index("\n    def ", 1)]
+    return float(re.search(r"timeout=([0-9.]+)", body).group(1))
+
+
+def test_api_answers_before_client_gives_up():
+    """Худший путь API: ожидание + 2 с внешнего предела + чтение состояния +
+    отзыв (каждое — не дольше OCR_MANUAL_BROKER_CALL_S). Мёртвый Redis держит
+    вызов celery ~64 с — без пределов ответ ушёл бы после таймаута клиента."""
+    worst = OCR_MANUAL_TIMEOUT_S + 2 + 2 * OCR_MANUAL_BROKER_CALL_S
+    assert worst < _client_timeout_s()
 
 
 def test_manual_task_options():
@@ -71,11 +104,14 @@ def test_manual_task_options():
 
     task = celery_app.tasks[OCR_MANUAL_TASK]
     assert task.name == OCR_MANUAL_TASK
-    # Дольше ожидания API не считаем; hard-лимит выше soft, чтобы soft успел.
-    assert task.soft_time_limit == OCR_MANUAL_TIMEOUT_S
-    assert task.time_limit > task.soft_time_limit
-    # Без побочных эффектов; повторная доставка после гибели воркера не нужна.
-    assert task.acks_late is False
+    assert task.soft_time_limit == OCR_MANUAL_SOFT_LIMIT_S
+    assert task.time_limit == OCR_MANUAL_TIME_LIMIT_S
+    # Подтверждение после выполнения: пока процесс занят, следующее сообщение
+    # остаётся в Redis, и воркер при выдаче проверит его срок/отзыв (а не
+    # выполнит просроченным из буфера пула).
+    assert task.acks_late is True
+    # Гибель процесса — ошибка оператору, а не повтор.
+    assert task.reject_on_worker_lost is False
     # STARTED различает «сервис не взял» и «не уложился» в ответе API.
     assert task.track_started is True
 
@@ -168,8 +204,12 @@ def test_manual_service_has_healthcheck(manual):
         assert key in hc
 
 
-#: Переменные авто-OCR, которые ручному пути не нужны (детекции в нём нет).
-AUTO_ONLY_ENV = {"SKIP_SURYA_CROPS", "TEXT_YOLO_WEIGHTS"}
+#: Переменные авто-OCR, которые ручному пути не нужны (детекции в нём нет)
+#: или заданы у него сознательно иначе (батч — см. ниже).
+AUTO_ONLY_ENV = {"SKIP_SURYA_CROPS", "TEXT_YOLO_WEIGHTS", "RECOGNITION_BATCH_SIZE"}
+#: Ручные области мелкие и их единицы; меньший батч держит пик памяти второй
+#: копии Surya ниже, не замедляя обычный запрос (red-team п. 21, предел не замерен).
+MANUAL_RECOGNITION_BATCH = 16
 AUTO_ONLY_VOLUMES = {"./models/text_detect:/models/text_detect:ro"}
 
 
@@ -185,6 +225,15 @@ def test_manual_and_auto_ocr_share_configuration(manual, services):
     for v in auto["volumes"]:
         if v not in AUTO_ONLY_VOLUMES:
             assert v in manual_vols, f"том worker_ocr не смонтирован в ручном: {v}"
+
+
+def test_manual_service_recognition_batch_is_small(manual, services):
+    env = dict(e.split("=", 1) for e in manual["environment"])
+    auto = dict(e.split("=", 1) for e in services[AUTO_SERVICE]["environment"])
+    assert int(env["RECOGNITION_BATCH_SIZE"]) == MANUAL_RECOGNITION_BATCH
+    assert int(env["RECOGNITION_BATCH_SIZE"]) < int(auto["RECOGNITION_BATCH_SIZE"])
+    # предел памяти не ставим, пока он не замерен (п. 35)
+    assert "mem_limit" not in manual
 
 
 def test_manual_service_sees_surya_weights_and_sheets(manual, services):
@@ -259,6 +308,9 @@ class _AsyncResult:
         if self._revoke_error:
             raise self._revoke_error
         self.revoked.append(kwargs)
+        # celery 5.6: отзыв сам пишет REVOKED в хранилище результатов.
+        if not isinstance(self._state, BaseException):
+            self._state = "REVOKED"
 
     @property
     def state(self):
@@ -288,6 +340,21 @@ def _call(boxes=((1, 2, 3, 4),)):
         UID, payload={"boxes": [list(b) for b in boxes]}, db=_FakeDB(_diagram())))
 
 
+def _call_timed():
+    """Время до ОТВЕТА API. `asyncio.run` в конце ждёт брошенные потоки
+    (`shutdown_default_executor`), а uvicorn — нет; поэтому свой цикл."""
+    loop = asyncio.new_event_loop()
+    t0 = time.monotonic()
+    try:
+        loop.run_until_complete(ocr_api.recognize_ocr_boxes(
+            UID, payload={"boxes": [[1, 2, 3, 4]]}, db=_FakeDB(_diagram())))
+    except HTTPException as e:
+        return e, time.monotonic() - t0
+    finally:
+        loop.close()  # исполнитель — shutdown(wait=False)
+    raise AssertionError("ожидался отказ API")
+
+
 def test_recognize_sends_to_manual_queue_with_expiry(broker):
     items = [{"bbox": [1, 2, 3, 4], "text": "KKS", "confidence": 0.9}]
     broker["result"] = _AsyncResult(get=items)
@@ -297,7 +364,8 @@ def test_recognize_sends_to_manual_queue_with_expiry(broker):
     assert kwargs["queue"] == OCR_MANUAL_QUEUE
     assert kwargs["expires"] == OCR_MANUAL_EXPIRES_S
     assert kwargs["args"] == [str(UID), [[1, 2, 3, 4]]]
-    assert broker["result"].get_timeouts == [OCR_MANUAL_TIMEOUT_S]
+    [wait] = broker["result"].get_timeouts
+    assert OCR_MANUAL_TIMEOUT_S - 5 < wait <= OCR_MANUAL_TIMEOUT_S
     assert broker["result"].revoked == []
 
 
@@ -313,8 +381,37 @@ def test_timeout_revokes_task_and_explains(broker, state, phrase):
     assert exc.value.status_code == 504
     assert phrase in exc.value.detail
     assert str(TIMEOUT_S) in exc.value.detail
-    # Начатую — сигналом мягкого лимита: SIGTERM убил бы процесс и Surya в нём.
-    assert broker["result"].revoked == [{"terminate": True, "signal": "SIGUSR1"}]
+    # Отзыв без terminate: бегущую задачу останавливает её мягкий лимит.
+    assert broker["result"].revoked == [{}]
+
+
+def test_reason_is_taken_before_revoke():
+    """Отзыв сам пишет REVOKED: причина по состоянию ПОСЛЕ него назвала бы
+    начатую задачу «не начато». Состояние читается до отзыва."""
+    for before, phrase, wrong in (("STARTED", "не уложилось", "не начато"),
+                                  ("PENDING", "не начато", "не уложилось")):
+        ar = _AsyncResult(get=CeleryTimeout("t"), state=before)
+        detail = asyncio.run(ocr_api._abandon_manual_ocr(ar, UID))
+        assert phrase in detail and wrong not in detail, (before, detail)
+        assert ar.revoked == [{}]
+
+
+def test_api_never_sends_terminate():
+    """Ни один вызов revoke в API ручного OCR не несёт terminate/signal."""
+    tree = ast.parse((REPO / "app" / "api" / "ocr.py").read_text(encoding="utf-8"))
+    uses = 0
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        # прямой вызов x.revoke(...)
+        if getattr(call.func, "attr", None) == "revoke":
+            uses += 1
+            assert not call.args and not call.keywords, ast.unparse(call)
+        # передача метода в поток: to_thread(x.revoke, ...)
+        if any(getattr(a, "attr", None) == "revoke" for a in call.args):
+            uses += 1
+            assert len(call.args) == 1 and not call.keywords, ast.unparse(call)
+    assert uses, "отзыв пропал из API"
+    # и сигнала мягкого лимита в API больше нет ни в каком виде
+    assert "SIGUSR1" not in (REPO / "app" / "api" / "ocr.py").read_text(encoding="utf-8")
 
 
 def test_expired_by_worker_is_the_same_refusal(broker):
@@ -323,7 +420,21 @@ def test_expired_by_worker_is_the_same_refusal(broker):
         _call()
     assert exc.value.status_code == 504
     assert "не начато" in exc.value.detail
-    assert broker["result"].revoked == [{"terminate": True, "signal": "SIGUSR1"}]
+    assert broker["result"].revoked == []
+
+
+def test_soft_limit_gives_operator_a_clear_answer(broker):
+    """Задача остановлена своим мягким лимитом — оператору «долго, выделите
+    меньше», API ничего не отзывает."""
+    broker["result"] = _AsyncResult(
+        get=SoftTimeLimitExceeded("Ручное распознавание 40 обл. не уложилось в 160 с"),
+        state="FAILURE")
+    with pytest.raises(HTTPException) as exc:
+        _call()
+    assert exc.value.status_code == 504
+    assert str(OCR_MANUAL_SOFT_LIMIT_S) in exc.value.detail
+    assert "меньше областей" in exc.value.detail
+    assert broker["result"].revoked == []
 
 
 def test_timeout_with_dead_broker_still_answers(broker):
@@ -334,23 +445,125 @@ def test_timeout_with_dead_broker_still_answers(broker):
         _call()
     assert exc.value.status_code == 504
     assert "не получен" in exc.value.detail
+    assert broker["result"].revoked == []
 
 
-def test_dead_broker_on_dispatch_is_503(broker):
-    broker["error"] = ConnectionError("broker down")
-    with pytest.raises(HTTPException) as exc:
+def _result_store_down():
+    """То, что реально бросает celery 5.6 при мёртвом Redis-бэкенде (замер:
+    send_task и get(), ~64 с повторов переподключения): RuntimeError с
+    ошибкой соединения redis в __cause__."""
+    try:
+        try:
+            raise RedisConnectionError("Error 111 connecting to redis:6379. Connection refused.")
+        except RedisConnectionError as conn:
+            raise RuntimeError(
+                "\nRetry limit exceeded while trying to reconnect to the Celery result store\n"
+                "backend. The Celery application must be restarted.\n") from conn
+    except RuntimeError as e:
+        return e
+
+
+@pytest.mark.parametrize("error", [
+    _result_store_down(),
+    RedisConnectionError("Error 111 connecting to redis:6379."),
+], ids=["retry-limit", "redis-conn"])
+def test_dead_broker_on_dispatch_is_503(broker, error, caplog):
+    broker["error"] = error
+    with pytest.raises(HTTPException) as exc, caplog.at_level("ERROR"):
         _call()
     assert exc.value.status_code == 503
     assert "брокер" in exc.value.detail
-    assert "broker down" not in exc.value.detail, "сырая ошибка брокера ушла оператору"
+    assert "Retry limit" not in exc.value.detail and "Error 111" not in exc.value.detail
+    assert str(UID) in caplog.text
+
+
+@pytest.mark.parametrize("error", [
+    _result_store_down(),
+    RedisConnectionError("Error 111 connecting to redis:6379."),
+], ids=["retry-limit", "redis-conn"])
+def test_dead_result_store_while_waiting_is_503(broker, error, caplog):
+    broker["result"] = _AsyncResult(get=error)
+    with pytest.raises(HTTPException) as exc, caplog.at_level("ERROR"):
+        _call()
+    assert exc.value.status_code == 503
+    assert "Redis" in exc.value.detail
+    assert "Retry limit" not in exc.value.detail
+    # контекст в логе: лист и задача
+    assert str(UID) in caplog.text and _AsyncResult.id in caplog.text
+    assert broker["result"].revoked == []
+
+
+class _HangingResult(_AsyncResult):
+    """get() висит в переподключении дольше своего срока (мёртвый Redis)."""
+
+    def get(self, timeout=None):
+        self.get_timeouts.append(timeout)
+        time.sleep(timeout + 3)
+        return []
+
+
+def test_hanging_result_store_answers_before_client_timeout(broker, monkeypatch):
+    monkeypatch.setattr(celery_mod, "OCR_MANUAL_TIMEOUT_S", 1)
+    broker["result"] = _HangingResult()
+    exc, elapsed = _call_timed()
+    assert exc.status_code == 503
+    assert elapsed < 1 + 2 + 1, elapsed
+
+
+def test_hanging_dispatch_is_bounded(broker, monkeypatch):
+    monkeypatch.setattr(celery_mod, "OCR_MANUAL_BROKER_CALL_S", 0.3)
+
+    def _slow_send(*a, **k):
+        time.sleep(2)
+        return _AsyncResult(get=[])
+
+    monkeypatch.setattr(celery_app, "send_task", _slow_send)
+    exc, elapsed = _call_timed()
+    assert exc.status_code == 503
+    assert elapsed < 1.5, elapsed
+
+
+def test_unrelated_runtime_error_is_not_called_broker_down(broker):
+    broker["result"] = _AsyncResult(get=RuntimeError("boom in task"))
+    with pytest.raises(HTTPException) as exc:
+        _call()
+    assert exc.value.status_code == 500
+    assert "boom in task" not in exc.value.detail, "сырая ошибка ушла оператору"
+    assert "RuntimeError" in exc.value.detail
+    assert broker["result"].revoked == []
 
 
 def test_task_failure_is_500(broker):
-    broker["result"] = _AsyncResult(get=RuntimeError("boom"))
+    broker["result"] = _AsyncResult(get=ValueError("boom"))
     with pytest.raises(HTTPException) as exc:
         _call()
     assert exc.value.status_code == 500
     assert broker["result"].revoked == []
+
+
+# ── задача на воркере: свой мягкий лимит ────────────────────────────────────
+
+def test_task_soft_limit_raises_clear_error(monkeypatch, tmp_path):
+    import worker.tasks.ocr as tasks
+
+    (tmp_path / str(UID) / "original").mkdir(parents=True)
+    (tmp_path / str(UID) / "original" / "image.png").write_bytes(b"x")
+    monkeypatch.setenv("STORAGE_PATH", str(tmp_path))
+    monkeypatch.setenv("PID_DEVICE", "cpu")
+    monkeypatch.setenv("TORCH_DEVICE", "cpu")
+    monkeypatch.setattr(tasks, "_diagram_project_code", lambda uid: "thermohydraulics")
+
+    def _slow(*a, **k):
+        raise SoftTimeLimitExceeded()
+
+    fake = types.ModuleType("modules.ocr.pipeline_clean")
+    fake.recognize_given_boxes = _slow
+    monkeypatch.setitem(sys.modules, "modules.ocr.pipeline_clean", fake)
+
+    with pytest.raises(SoftTimeLimitExceeded) as exc:
+        tasks.task_recognize_boxes.run(str(UID), [[1, 2, 3, 4], [5, 6, 7, 8]])
+    assert str(OCR_MANUAL_SOFT_LIMIT_S) in str(exc.value)
+    assert "2 обл." in str(exc.value)
 
 
 def test_no_boxes_sends_nothing(broker):

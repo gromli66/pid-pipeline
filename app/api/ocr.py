@@ -713,76 +713,152 @@ async def recognize_ocr_boxes(
     if not boxes:
         return {"results": []}
 
-    from celery.exceptions import TaskRevokedError, TimeoutError as CeleryTimeout
+    from celery.exceptions import (
+        SoftTimeLimitExceeded, TaskRevokedError, TimeLimitExceeded,
+        TimeoutError as CeleryTimeout,
+    )
     from worker.celery_app import (
-        OCR_MANUAL_EXPIRES_S, OCR_MANUAL_QUEUE, OCR_MANUAL_TASK,
-        OCR_MANUAL_TIMEOUT_S, celery_app,
+        OCR_MANUAL_BROKER_CALL_S, OCR_MANUAL_EXPIRES_S, OCR_MANUAL_QUEUE,
+        OCR_MANUAL_SOFT_LIMIT_S, OCR_MANUAL_TASK, OCR_MANUAL_TIMEOUT_S, celery_app,
     )
 
     # П. 21: своя очередь (отдельный сервис worker_ocr_manual, не ждёт
     # автоматический OCR листа) и срок жизни сообщения — пока сервис лежит,
     # запросы не копятся и не выполняются вхолостую после его подъёма.
+    # Каждое обращение к Redis ограничено по времени: мёртвый Redis держит вызов
+    # celery ~64 с, а ответ API обязан прийти раньше таймаута клиента (200 с).
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + OCR_MANUAL_TIMEOUT_S
     try:
-        async_result = await asyncio.to_thread(
+        async_result = await asyncio.wait_for(asyncio.to_thread(
             celery_app.send_task,
             OCR_MANUAL_TASK,
             args=[str(uid), boxes],
             queue=OCR_MANUAL_QUEUE,
             expires=OCR_MANUAL_EXPIRES_S,
-        )
-    except Exception as e:
-        logger.error("[%s] manual OCR dispatch failed: %s", uid, e, exc_info=True)
+        ), timeout=OCR_MANUAL_BROKER_CALL_S)
+    except (*_REDIS_DOWN_ERRORS, RuntimeError) as e:
+        if not _redis_down(e):
+            raise
+        logger.error("[%s] manual OCR dispatch failed, broker/result store down: %r",
+                     uid, e, exc_info=True)
         raise HTTPException(status_code=503, detail=(
             "Не удалось поставить ручное распознавание в очередь: брокер задач "
             "недоступен. Повторите позже или сообщите администратору."))
 
+    task_id = async_result.id
+    # Своё ожидание — по сроку celery; внешний предел на 2 с длиннее ловит только
+    # зависание в переподключении к мёртвому Redis.
+    wait_s = max(1.0, deadline - loop.time())
     try:
-        items = await asyncio.to_thread(
-            async_result.get, timeout=OCR_MANUAL_TIMEOUT_S)
-    except (CeleryTimeout, TaskRevokedError):
-        # TaskRevokedError — воркер снял сообщение по `expires` на секунду
-        # раньше, чем истекло ожидание здесь: для оператора это тот же отказ.
-        detail = await asyncio.to_thread(_revoke_manual_ocr, async_result, uid)
+        items = await asyncio.wait_for(
+            asyncio.to_thread(async_result.get, timeout=wait_s),
+            timeout=wait_s + 2)
+    except CeleryTimeout:
+        detail = await _abandon_manual_ocr(async_result, uid)
         raise HTTPException(status_code=504, detail=detail)
+    except TaskRevokedError:
+        # Воркер снял сообщение по `expires` (или по отзыву): задача не начиналась.
+        logger.warning("[%s] manual OCR task %s expired before start", uid, task_id)
+        raise HTTPException(status_code=504, detail=_not_started_detail())
+    except (SoftTimeLimitExceeded, TimeLimitExceeded) as e:
+        logger.warning("[%s] manual OCR task %s stopped by its time limit: %s",
+                       uid, task_id, e)
+        raise HTTPException(status_code=504, detail=(
+            f"Ручное распознавание идёт дольше {OCR_MANUAL_SOFT_LIMIT_S} с и остановлено: "
+            f"выделено слишком много областей. Выделите меньше областей и повторите."))
     except Exception as e:
-        logger.error("[%s] manual OCR failed: %s", uid, e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Recognition failed: {e}")
+        if _redis_down(e):
+            logger.error("[%s] manual OCR task %s: result store (Redis) down: %r",
+                         uid, task_id, e, exc_info=True)
+            raise HTTPException(status_code=503, detail=(
+                "Ручное распознавание недоступно: хранилище результатов задач (Redis) "
+                "не отвечает. Повторите позже или сообщите администратору."))
+        # Задача упала на воркере (исключение пересоздано celery) — в лог целиком,
+        # оператору понятный текст с типом ошибки, без сырого сообщения.
+        logger.error("[%s] manual OCR task %s failed: %r", uid, task_id, e, exc_info=True)
+        raise HTTPException(status_code=500, detail=(
+            f"Ручное распознавание завершилось ошибкой ({type(e).__name__}). "
+            f"Повторите; если ошибка повторится — сообщите администратору."))
 
     return {"results": items}
 
 
-def _revoke_manual_ocr(async_result, uid) -> str:
-    """Отозвать просроченную ручную задачу (п. 21) и сказать оператору, почему.
+def _redis_errors() -> tuple:
+    from kombu.exceptions import OperationalError
+    from redis.exceptions import ConnectionError as RedisConnectionError
+    from redis.exceptions import TimeoutError as RedisTimeoutError
 
-    Начатую — останавливаем сигналом мягкого лимита (SIGUSR1): billiard
-    поднимает в ней `SoftTimeLimitExceeded`, дочерний процесс и Surya в его
-    памяти (п. 45) живы. SIGTERM (дефолт `terminate`) убил бы процесс и кэш.
-    Иначе досчитывающая впустую задача держит единственный слот сервиса, и
-    следующие запросы получают отказ каскадом (ревью п. 21). Повторной доставки
-    нет: у задачи `acks_late=False`. Не начатую воркер снимет при выдаче —
-    по отзыву или по сроку `expires`, что наступит раньше.
+    # TimeoutError (встроенный, он же asyncio) — наш предел обращения к Redis.
+    return (OperationalError, RedisConnectionError, RedisTimeoutError,
+            ConnectionError, TimeoutError)
+
+
+_REDIS_DOWN_ERRORS = _redis_errors()
+
+
+def _redis_down(exc: BaseException) -> bool:
+    """Брокер или хранилище результатов (Redis) недоступны.
+
+    Celery при мёртвом хранилище результатов после ~64 с повторов бросает
+    `RuntimeError("Retry limit exceeded while trying to reconnect to the Celery
+    result store backend...")` с ошибкой соединения в `__cause__`; kombu — свой
+    `OperationalError`; redis-py — `ConnectionError`/`TimeoutError`. Прочий
+    `RuntimeError` — не наш случай.
     """
+    if isinstance(exc, _REDIS_DOWN_ERRORS):
+        return True
+    return (isinstance(exc, RuntimeError) and exc.__cause__ is not None
+            and isinstance(exc.__cause__, _REDIS_DOWN_ERRORS))
+
+
+def _not_started_detail() -> str:
     from worker.celery_app import OCR_MANUAL_TIMEOUT_S
 
+    return (f"Ручное распознавание не начато за {OCR_MANUAL_TIMEOUT_S} с и отменено: "
+            f"сервис ручного OCR (worker_ocr_manual) не запущен или занят. "
+            f"Повторите позже или сообщите администратору.")
+
+
+async def _abandon_manual_ocr(async_result, uid) -> str:
+    """API перестал ждать ручную задачу (п. 21): отозвать и сказать оператору, почему.
+
+    Причина — по состоянию, прочитанному ДО отзыва: отзыв сам пишет в хранилище
+    результатов REVOKED (celery 5.6, `worker/control.py:_revoke`), и чтение после
+    него путало бы «не начато» с «не уложилось».
+
+    Отзыв — без terminate: начатую задачу останавливает её собственный мягкий
+    лимит (worker/celery_app.py), а сигнал из API в дочерний процесс billiard
+    оставлял бы в нём флаги «завершение под контролем» — его последующая гибель
+    (OOM) не логировалась бы. Не начатую воркер снимет при выдаче — по отзыву
+    или по сроку `expires`.
+    """
+    from worker.celery_app import OCR_MANUAL_BROKER_CALL_S, OCR_MANUAL_TIMEOUT_S
+
+    task_id = async_result.id
     try:
-        async_result.revoke(terminate=True, signal="SIGUSR1")
-    except Exception:  # брокер умер — сообщение всё равно истечёт по expires
-        logger.warning("[%s] manual OCR revoke failed, task %s", uid,
-                       async_result.id, exc_info=True)
-    try:
-        state = async_result.state
-    except Exception:
-        logger.debug("[%s] manual OCR state unavailable", uid, exc_info=True)
+        state = await asyncio.wait_for(
+            asyncio.to_thread(lambda: async_result.state),
+            timeout=OCR_MANUAL_BROKER_CALL_S)
+    except (*_REDIS_DOWN_ERRORS, RuntimeError) as e:
+        if not _redis_down(e):
+            raise
+        logger.warning("[%s] manual OCR task %s: state unavailable: %r", uid, task_id, e)
         state = None
-    logger.warning("[%s] manual OCR timed out after %ss, task %s state=%s revoked",
-                   uid, OCR_MANUAL_TIMEOUT_S, async_result.id, state)
-    if state in ("PENDING", "REVOKED"):
-        return (f"Ручное распознавание не начато за {OCR_MANUAL_TIMEOUT_S} с и отменено: "
-                f"сервис ручного OCR (worker_ocr_manual) не запущен или занят. "
-                f"Повторите позже или сообщите администратору.")
+    try:
+        await asyncio.wait_for(asyncio.to_thread(async_result.revoke),
+                               timeout=OCR_MANUAL_BROKER_CALL_S)
+    except (*_REDIS_DOWN_ERRORS, RuntimeError) as e:
+        if not _redis_down(e):
+            raise
+        # Брокер умер — не начатое сообщение всё равно истечёт по expires.
+        logger.warning("[%s] manual OCR task %s: revoke failed: %r", uid, task_id, e)
+    logger.warning("[%s] manual OCR timed out after %ss, task %s state=%s, revoked",
+                   uid, OCR_MANUAL_TIMEOUT_S, task_id, state)
+    if state in ("PENDING", "RECEIVED", "REVOKED"):
+        return _not_started_detail()
     if state == "STARTED":
-        return (f"Ручное распознавание не уложилось в {OCR_MANUAL_TIMEOUT_S} с (очередь и распознавание) "
-                f"и остановлено. "
-                f"Выделите меньше областей и повторите.")
+        return (f"Ручное распознавание не уложилось в {OCR_MANUAL_TIMEOUT_S} с и брошено "
+                f"(сервис остановит его сам). Выделите меньше областей и повторите.")
     return (f"Ответ ручного распознавания не получен за {OCR_MANUAL_TIMEOUT_S} с, "
             f"задача отменена. Повторите позже или сообщите администратору.")

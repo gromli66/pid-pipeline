@@ -257,6 +257,10 @@ services:
   # tests/test_ocr_manual_queue.py. Модели Surya держатся в памяти процесса
   # (п. 45; без --max-tasks-per-child, иначе кэш терялся бы) — вторая копия
   # Surya в RAM, её объём не замерен (п. 35).
+  # TODO(п. 35): замерить пик RSS этого контейнера (простой + запрос на ~16
+  # областей) рядом с worker_ocr на CPU-сервере и по замеру поставить mem_limit.
+  # Без замера предел не ставим: угаданный убьёт рабочий запрос по OOM, а без
+  # предела прожорливый запрос давит соседей — это и есть открытый риск.
   worker_ocr_manual:
     build:
       context: .
@@ -273,7 +277,13 @@ services:
       - STORAGE_PATH=/storage/diagrams
       - PROJECTS_CONFIG_DIR=/app/configs/projects
       - HF_HOME=/models/ocr/hf_cache
-      - RECOGNITION_BATCH_SIZE=64
+      # Батч распознавания меньше, чем у worker_ocr (64): ручной запрос — единицы
+      # областей (длинная строка режется на куски ~250 px), 16 кусков покрывают
+      # обычный запрос одним проходом, а пик активаций Surya растёт с батчем
+      # линейно — у второй копии Surya на сервере он вчетверо ниже. Текст от
+      # батча зависеть не должен (кропы распознаются независимо), но побайтно
+      # с батчем 64 не сверено.
+      - RECOGNITION_BATCH_SIZE=16
       - DETECTOR_BATCH_SIZE=4
       - PID_DEVICE=${PID_DEVICE:-auto}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}

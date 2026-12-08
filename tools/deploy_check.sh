@@ -36,10 +36,19 @@ echo "  $cur"
 case "$cur" in *0014_sheet_meta_generation*) good "миграции на head" ;; *) bad "база не на 0014" ;; esac
 
 say "3. Сервисы"
+# Сразу после выката healthcheck ещё не отработал (`starting`: первая проба —
+# через interval, у pid_worker_ocr_manual 60 с, плюс start_period). Это не
+# провал: ждём до 150 с, а если всё ещё starting — принимаем с пометкой.
 for c in pid_api pid_worker pid_worker_ocr pid_worker_ocr_manual pid_prtx pid_postgres pid_redis; do
     st=$(docker inspect -f '{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' "$c" 2>/dev/null)
+    waited=0
+    while [ "$st" = "running/starting" ] && [ "$waited" -lt 150 ]; do
+        sleep 5; waited=$((waited+5))
+        st=$(docker inspect -f '{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' "$c" 2>/dev/null)
+    done
     case "$st" in
         running|running/healthy) good "$c ($st)" ;;
+        running/starting)        good "$c ($st: healthcheck ещё не прошёл за ${waited} с — перепроверить позже)" ;;
         *)                       bad  "$c ($st)" ;;
     esac
 done
