@@ -72,6 +72,10 @@ def test_visibility_timeout_outlives_every_guarded_task():
 
     vt = celery_app.conf.broker_transport_options["visibility_timeout"]
     assert celery_app.conf.task_reject_on_worker_lost is True
+    # Третий путь повторной доставки — обрыв связи с брокером: без этого флага
+    # прежний исполнитель продолжает считать, а сообщение с тем же id уходит
+    # второму процессу (red-team шага 3, круг 3).
+    assert celery_app.conf.worker_cancel_long_running_tasks_on_connection_loss is True
     assert max(live_window_s(t) for t in TASK_TIME_LIMITS.values()) < vt
 
 

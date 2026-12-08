@@ -115,9 +115,11 @@ def claim_stage(session_factory, task_name: str, task_id: Optional[str],
         #   id быть не может, потому что брокер переоткрывает неподтверждённое
         #   сообщение только (а) по смерти процесса (`task_reject_on_worker_lost`)
         #   или (б) по `visibility_timeout`=7200 с, а он больше срока жизни любой
-        #   охраняемой задачи (`time_limit`+600 <= 4200 с; инвариант —
-        #   `tests/test_redteam_step3_r2.py`), то есть к нему исполнитель уже
-        #   убит жёстким лимитом. Тот же случай — `self.retry` после попытки,
+        #   охраняемой задачи (`time_limit`+600 <= 4200 с), то есть к нему
+        #   исполнитель уже убит жёстким лимитом, или (в) по обрыву связи с
+        #   Redis — тогда Celery сам снимает незавершённую задачу
+        #   (`worker_cancel_long_running_tasks_on_connection_loss`). Все три
+        #   посылки заперты тестом `tests/test_redteam_step3_r2.py`. Тот же случай — `self.retry` после попытки,
         #   чей FAILED не записался (`persist_failed_attempt` глотает сбой).
         #   Строка закрывается FAILED «исполнитель потерян», задача — в работу;
         # * FAILED/SKIPPED — повтор `self.retry`: в работу.
