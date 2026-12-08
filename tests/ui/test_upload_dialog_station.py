@@ -102,9 +102,46 @@ def test_chosen_station_goes_into_the_form(tmp_path):
     _Spy(error=ValueError("not json")),
     _Spy(reply=["unexpected"]),
 ], ids=["old-server-404", "not-json", "not-a-dict"])
-def test_options_failure_gives_empty_lists_not_an_error(spy):
+def test_options_failure_is_none_not_an_empty_list(spy):
+    """Сбой — None («неизвестно»), а не пустые списки: честно пустой список
+    сервера и сбой связи диалог обрабатывает по-разному (red-team, круг 2)."""
+    assert spy.get_upload_options() is None
+
+
+def test_honest_empty_list_is_lists_not_none():
+    spy = _Spy(reply={"stations": [], "sheet_types": [], "designation_types": []})
     assert spy.get_upload_options() == {"stations": [], "sheet_types": [],
                                         "designation_types": []}
+
+
+def test_station_removed_from_server_list_is_reset_loudly(qapp):
+    dlg = UploadDialog(PROJECTS, options=OPTIONS)
+    try:
+        dlg.station_combo.setCurrentIndex(2)            # station_b
+        dlg.set_options({"stations": ["station_a"], "sheet_types": OPTIONS["sheet_types"],
+                         "designation_types": OPTIONS["designation_types"]})
+        assert dlg.get_sheet_meta()["station"] is None
+        assert "station_b" in dlg.meta_warn_label.text()
+        assert not dlg.meta_warn_label.isHidden()
+        # Строка станции не прячется, пока висит предупреждение.
+        dlg.set_options({"stations": [], "sheet_types": [], "designation_types": []})
+        assert not dlg.meta_warn_label.isHidden()
+        # Оператор выбрал заново — предупреждение снято.
+        dlg.station_combo.activated.emit(0)
+        assert dlg.meta_warn_label.isHidden()
+    finally:
+        dlg.deleteLater()
+
+
+def test_still_listed_choice_gives_no_warning(qapp):
+    dlg = UploadDialog(PROJECTS, options=OPTIONS)
+    try:
+        dlg.station_combo.setCurrentIndex(2)
+        dlg.set_options(OPTIONS)
+        assert dlg.get_sheet_meta()["station"] == "station_b"
+        assert dlg.meta_warn_label.isHidden()
+    finally:
+        dlg.deleteLater()
 
 
 # ── Списки станций — вне GUI-потока (red-team Fable, шаг 3, круг 1) ─────────
@@ -260,5 +297,35 @@ def test_options_failure_leaves_the_dialog_usable_without_station(qapp, monkeypa
         assert seen["meta"] == {"station": None, "sheet_type": None,
                                 "designation_type": None}
         assert _NoMsgBox.calls == []                   # без модалки об ошибке
+    finally:
+        _close(win, api)
+
+
+def test_failed_refresh_keeps_cache_and_the_operator_choice(qapp, monkeypatch):
+    """Вторая загрузка: диалог с прошлым списком, оператор выбрал станцию,
+    свежий запрос не удался (None) — выбор и кэш не трогаются (круг 2)."""
+    api, seen = _FakeAPI(), {}
+    win = _window(monkeypatch, api, seen)
+    try:
+        win._on_upload_clicked()                         # 1-й раз: списки в кэше
+        assert seen["stations"] == [None, "station_a", "station_b"]
+
+        api.release.clear()
+        api.get_upload_options = lambda: (api.release.wait(HANG_S), None)[1]
+        second = {}
+
+        def exec_choose(dialog):
+            dialog.station_combo.setCurrentIndex(1)      # station_a из прошлого списка
+            api.release.set()
+            _spin(2.0, until=lambda: not win._upload_options_fetch.busy())
+            second["meta"] = dialog.get_sheet_meta()
+            second["warn"] = dialog.meta_warn_label.text()
+            return mw.QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(mw.UploadDialog, "exec", exec_choose)
+        win._on_upload_clicked()
+        assert second["meta"]["station"] == "station_a"
+        assert second["warn"] == ""
+        assert win._upload_options["stations"] == ["station_a", "station_b"]
     finally:
         _close(win, api)

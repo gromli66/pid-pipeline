@@ -75,7 +75,17 @@ class UploadDialog(QDialog):
                              ("Тип листа:", self.sheet_type_combo),
                              ("Тип обозначений:", self.designation_combo)):
             layout.addRow(label, combo)
+        # Выбор оператора пропал из свежего списка сервера — сказать, а не
+        # молча сбросить на «не указано» (red-team, круг 2).
+        self.meta_warn_label = QLabel("")
+        self.meta_warn_label.setStyleSheet("color: #E65100;")
+        self.meta_warn_label.setWordWrap(True)
+        layout.addRow("", self.meta_warn_label)
+        self._lost: dict = {}
         self.set_options(options)
+        for combo in (self.station_combo, self.sheet_type_combo, self.designation_combo):
+            # Оператор выбрал заново — предупреждение по этой строке снято.
+            combo.activated.connect(lambda _i, c=combo: self._forget_lost(c))
 
         # Страница PDF (скрыто по умолчанию, показывается при выборе PDF)
         self.page_spin = QSpinBox()
@@ -100,29 +110,48 @@ class UploadDialog(QDialog):
         layout.addRow(buttons)
 
     def set_options(self, options: Optional[dict]) -> None:
-        """Заполнить списки станций и типов; выбор оператора сохраняется.
+        """Заполнить списки станций и типов честным ответом сервера.
 
-        Пустой список (старый сервер, нет файла станций, сбой) — строка
-        скрыта, остаётся «не указано».
+        Выбор, который есть в новом списке, сохраняется; пропавший —
+        сбрасывается на «не указано» с предупреждением в диалоге. Пустой
+        список — строка скрыта (если нет предупреждения по ней). Сбой
+        запроса сюда не приходит: при сбое списки остаются прежними.
         """
         options = options or {}
         stations = [(name, name) for name in options.get("stations") or []]
-        self._fill(self.station_combo, STATION_UNKNOWN_LABEL, stations)
-        for combo, key in ((self.sheet_type_combo, "sheet_types"),
-                           (self.designation_combo, "designation_types")):
+        self._fill(self.station_combo, STATION_UNKNOWN_LABEL, stations, "Станция")
+        for combo, key, what in ((self.sheet_type_combo, "sheet_types", "Тип листа"),
+                                 (self.designation_combo, "designation_types",
+                                  "Тип обозначений")):
             items = [(item.get("name") or item["code"], item["code"])
                      for item in options.get(key) or []]
-            self._fill(combo, TYPE_UNKNOWN_LABEL, items)
+            self._fill(combo, TYPE_UNKNOWN_LABEL, items, what)
+        self._show_lost()
 
-    def _fill(self, combo: QComboBox, unknown_label: str, items) -> None:
-        chosen = combo.currentData()
+    def _forget_lost(self, combo: QComboBox) -> None:
+        if self._lost.pop(id(combo), None) is not None:
+            self._show_lost()
+
+    def _show_lost(self) -> None:
+        self.meta_warn_label.setText(
+            "\n".join(f"⚠ {what} «{label}» больше нет в списке сервера — "
+                      f"выберите заново." for what, label in self._lost.values()))
+        self.meta_warn_label.setVisible(bool(self._lost))
+
+    def _fill(self, combo: QComboBox, unknown_label: str, items, what: str) -> None:
+        chosen, chosen_label = combo.currentData(), combo.currentText()
         combo.clear()
         combo.addItem(unknown_label, None)
         for label, code in items:
             combo.addItem(label, code)
         index = combo.findData(chosen) if chosen is not None else 0
-        combo.setCurrentIndex(max(index, 0))
-        self._form.setRowVisible(combo, combo.count() > 1)
+        if index < 0:
+            self._lost[id(combo)] = (what, chosen_label)
+            index = 0
+        elif chosen is not None:
+            self._lost.pop(id(combo), None)
+        combo.setCurrentIndex(index)
+        self._form.setRowVisible(combo, combo.count() > 1 or id(combo) in self._lost)
 
     def get_sheet_meta(self) -> dict:
         """{station, sheet_type, designation_type}; None — «не указано»."""

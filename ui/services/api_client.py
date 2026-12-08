@@ -430,26 +430,27 @@ class APIClient:
             filename=result["filename"],
         )
 
-    def get_upload_options(self) -> Dict[str, Any]:
+    def get_upload_options(self) -> Optional[Dict[str, Any]]:
         """Станции и типы листа/обозначений для диалога загрузки (В10).
 
-        Старый сервер (нет `/upload-options`) или сбой связи — пустые списки:
-        диалог покажет только «не указано», загрузка идёт как раньше.
+        Сбой (старый сервер без `/upload-options`, связь, не-JSON, не словарь)
+        — None, «неизвестно»: вызывающий оставляет прежние списки и выбор
+        оператора. Честно пустой список сервера — словарь с пустыми списками.
         """
-        empty = {"stations": [], "sheet_types": [], "designation_types": []}
+        keys = ("stations", "sheet_types", "designation_types")
         try:
             # Обычная политика повторов: отказ от повторов — только у /health
             # (`tests/test_post_retry_policy.py`); GET идемпотентен.
             result = self._request("GET", "/api/diagrams/upload-options")
         except (APIError, ValueError) as exc:
             # ValueError — не-JSON ответ (чужой прокси, старый сервер).
-            logger.warning("upload-options недоступны (%s) — выбор станции скрыт", exc)
-            return empty
+            logger.warning("upload-options недоступны (%s) — списки прежние", exc)
+            return None
         if not isinstance(result, dict):
-            logger.warning("upload-options: ответ не словарь (%r) — выбор станции скрыт",
+            logger.warning("upload-options: ответ не словарь (%r) — списки прежние",
                            type(result).__name__)
-            return empty
-        return {key: list(result.get(key) or []) for key in empty}
+            return None
+        return {key: list(result.get(key) or []) for key in keys}
 
     def list_diagrams(
         self,

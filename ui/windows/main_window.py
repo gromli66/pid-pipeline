@@ -445,13 +445,17 @@ class MainWindow(QMainWindow):
     def _on_upload_options_loaded(self, options, error):
         if error is not None:
             # `get_upload_options` сам глотает APIError и не-JSON; здесь —
-            # дефект клиента: след с трассой, списки пустые, загрузка живёт.
-            logger.error("upload-options: отказ вне APIError, выбор станции скрыт",
+            # дефект клиента: след с трассой, дальше — как при сбое.
+            logger.error("upload-options: отказ вне APIError, списки прежние",
                          exc_info=(type(error), error, error.__traceback__))
-            options = {}
-        self._upload_options = options or {}
+            options = None
+        if options is None:
+            # Сбой ≠ «сервер честно вернул пусто»: кэш и сделанный в открытом
+            # диалоге выбор не трогаем (red-team, круг 2).
+            return
+        self._upload_options = options
         if self._upload_dialog is not None:
-            self._upload_dialog.set_options(self._upload_options)
+            self._upload_dialog.set_options(options)
 
     # === Refresh ===
 
