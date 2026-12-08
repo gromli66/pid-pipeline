@@ -20,6 +20,7 @@ from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QColor, QCursor
 
 from ui.services.api_client import APIClient, DiagramInfo, DiagramStatus, APIError
+from ui.services.off_gui import OffGuiFetch
 from ui.services.status_provider import StatusProvider
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,9 @@ class DiagramListWidget(QWidget):
     status_message = Signal(str, int)
     show_progress = Signal(str)
     hide_progress = Signal()
+    #: Загрузка списка кончилась: ``None`` — успех, иначе исключение отказа
+    #: (по нему окно решает, отказ ли это связи — значок «API»).
+    list_loaded = Signal(object)
 
     COL_FILE = 0
     COL_PROJECT = 1
@@ -130,6 +134,15 @@ class DiagramListWidget(QWidget):
 
         self._sort_column = self.COL_DATE
         self._sort_ascending = False
+
+        # Загрузка списка — вне GUI-потока, не больше одной в полёте.
+        self._reload_pending = False
+        # Лямбда, а не связанный метод: клиент читается в момент запроса
+        # (тесты подменяют его поверхность), а сам виджет нить не трогает.
+        api = self.api_client
+        self._list_fetch = OffGuiFetch(
+            lambda: api.list_diagrams(), name="diagram-list", parent=self)
+        self._list_fetch.finished.connect(self._on_list_loaded)
 
         self._setup_ui()
 
@@ -249,18 +262,65 @@ class DiagramListWidget(QWidget):
 
     @Slot()
     def load_diagrams(self):
-        """Загрузить список диаграмм из API."""
-        try:
-            self._diagrams = self.api_client.list_diagrams()
+        """Загрузить список диаграмм из API — вне GUI-потока.
+
+        Раньше `list_diagrams()` звался прямо здесь: без API окно стояло
+        ~14 с (4 попытки связи с паузами 1/2/4 с), потом модальное окно.
+        Теперь запрос уходит в фон (`OffGuiFetch`, механизм опроса п. 42),
+        ответ применяется в `_on_list_loaded`.
+
+        Пока загрузка в полёте, новая не начинается: просьба запоминается,
+        и после ответа — ЛЮБОГО исхода — список грузится ровно ещё один раз:
+        ответ, снятый до удаления/загрузки/смены статуса, иначе остался бы на
+        экране. Отказ просьбу не сбрасывает (ревью ветки 08.12): API лежал,
+        запрос висел, API поднялся и окно попросило перезагрузку, а старый
+        запрос упал следом — без догрузки на экране оставался старый список
+        при зелёном значке. Цепочки к упавшему API нет: догрузка одна, и
+        пока она в полёте, новая просьба снова только запоминается.
+        """
+        if self._list_fetch.start():
+            self._reload_pending = False
+            self.status_message.emit("Загрузка списка…", 0)
+        else:
+            self._reload_pending = True
+            self.status_message.emit(
+                "Список уже загружается — обновлю после ответа", 3000)
+
+    def shutdown(self) -> None:
+        """Закрытие окна: загрузка «в полёте» ответа не применит, новые
+        не начнутся."""
+        self._reload_pending = False
+        self._list_fetch.shutdown()
+
+    def is_loading(self) -> bool:
+        """Загрузка списка в полёте."""
+        return self._list_fetch.busy()
+
+    @Slot(object, object)
+    def _on_list_loaded(self, diagrams, error) -> None:
+        """GUI-поток: применить ответ загрузки списка."""
+        if error is None:
+            self._diagrams = diagrams
             self._apply_filters()
             self.status_message.emit(
                 f"Загружено {len(self._diagrams)} диаграмм", 3000,
             )
-        except APIError as exc:
-            QMessageBox.warning(
-                self, "Ошибка",
-                f"Не удалось загрузить список:\n{exc.message}",
+        else:
+            # Немодально: строка статуса, прежний список остаётся на экране.
+            if isinstance(error, APIError):
+                message = error.message
+                logger.warning("Список диаграмм не загружен: %s", message)
+            else:
+                logger.error("Список диаграмм: отказ вне APIError",
+                             exc_info=(type(error), error, error.__traceback__))
+                message = f"{type(error).__name__}: {error}"
+            self.status_message.emit(
+                f"Не удалось загрузить список: {message}", 8000,
             )
+        self.list_loaded.emit(error)
+        if self._reload_pending:
+            self._reload_pending = False
+            self.load_diagrams()
 
     # === Фильтры и сортировка ===
 

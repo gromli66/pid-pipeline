@@ -360,12 +360,21 @@ class APIClient:
 
     # === Health ===
 
+    #: Таймаут `GET /health`: значок «API» проверяется периодически в фоне,
+    #: и чёрная дыра в сети не должна держать проверку общие 60 с.
+    HEALTH_TIMEOUT_S = 5.0
+
     def health_check(self) -> bool:
         """Проверить доступность API."""
         try:
-            result = self._request("GET", "/health", retries=0)
+            result = self._request("GET", "/health", retries=0,
+                                   timeout=self.HEALTH_TIMEOUT_S)
             return result.get("status") in ("healthy", "degraded")
-        except (APIError, Exception):
+        except (APIError, ValueError) as exc:
+            # Отказ сети/сервера или не-JSON ответ — «недоступен». Остальное
+            # (дефект клиента) уходит вызывающему: фоновая проверка значка
+            # пишет его в лог, а не прячет в красный значок.
+            logger.debug("health_check: API недоступен: %s", exc)
             return False
 
     # === Diagrams ===
