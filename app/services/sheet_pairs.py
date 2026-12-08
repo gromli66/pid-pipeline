@@ -500,7 +500,19 @@ def _mask_diff(pairs) -> Optional[dict]:
     return {"changed_pixels": changed, "unchanged": changed == 0}
 
 
+def _empty_as_none(v):
+    """«Поля нет» = пусто: автомат не пишет `waypoints`, клиент после
+    сохранения пишет `waypoints: []`; `is_terminal` нет = False. Числа (в т.ч.
+    координата 0) не трогаются; `bool` проверяется раньше `int`."""
+    if v is False or v is None:
+        return None
+    if isinstance(v, (list, tuple, dict, str)) and len(v) == 0:
+        return None
+    return v
+
+
 def _close(u, v, tol=GEOM_TOL) -> bool:
+    u, v = _empty_as_none(u), _empty_as_none(v)
     if u is None or v is None:
         return u is v
     if isinstance(u, (int, float)) and isinstance(v, (int, float)):

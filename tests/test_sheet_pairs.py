@@ -683,3 +683,20 @@ def test_rollback_drops_snapshots_off_the_event_loop():
     assert "to_thread(_sheet_pairs.drop_snapshots" in src
     # и не между коммитом и восстановлением image.png (п. 41)
     assert src.index("os.replace(raw, canon)") < src.index("drop_snapshots")
+
+
+def test_graph_diff_absent_field_equals_empty_value():
+    """Red-team шага 3, круг 3: автомат не пишет `waypoints`/`is_terminal`,
+    клиент после сохранения пишет `waypoints: []`, `is_terminal: false` — это не
+    правка (на 2 из 30 живых листов было единственным отличием)."""
+    from app.services.sheet_pairs import _graph_diff
+    before = {"nodes": [{"id": 1, "centroid": [0, 5]}], "links": [{"source": 1, "target": 2}]}
+    after = {"nodes": [{"id": 1, "centroid": [0, 5]}],
+             "links": [{"source": 1, "target": 2, "waypoints": [], "is_terminal": False}]}
+    assert _graph_diff(before, after)["unchanged"] is True
+    moved = {"nodes": [{"id": 1, "centroid": [0, 5]}],
+             "links": [{"source": 1, "target": 2, "waypoints": [[3, 4]]}]}
+    assert _graph_diff(before, moved)["unchanged"] is False
+    terminal = {"nodes": [{"id": 1, "centroid": [0, 5]}],
+                "links": [{"source": 1, "target": 2, "is_terminal": True}]}
+    assert _graph_diff(before, terminal)["unchanged"] is False
