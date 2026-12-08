@@ -215,7 +215,8 @@ celery -A worker.celery_app worker --loglevel=debug --concurrency=1 --pool=prefo
 celery -A worker.celery_app worker --loglevel=debug --concurrency=1 --pool=prefork -Q ocr
 
 # Ручной OCR (п. 21): распознавание областей, выделенных оператором. Без него
-# кнопка распознавания в клиенте через 180 с отвечает «не начато».
+# кнопка распознавания в клиенте через ~12 с отвечает «не начато: сервис
+# ручного OCR занят другим запросом или не запущен».
 celery -A worker.celery_app worker --loglevel=debug --concurrency=1 --pool=prefork -Q ocr_manual -n ocr_manual@%h
 ```
 

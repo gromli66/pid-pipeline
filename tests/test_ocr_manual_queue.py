@@ -10,10 +10,13 @@
   копятся и не выполняются вхолостую после подъёма;
 * задача останавливается своим мягким лимитом раньше, чем API перестанет
   ждать, и оператор получает понятное «выделите меньше областей» (504);
-* API по своему сроку только отзывает задачу (revoke БЕЗ terminate: сигнал в
-  дочерний процесс billiard ломал бы учёт его гибели) и отвечает 504 с причиной
-  по состоянию, прочитанному до отзыва; Redis недоступен — 503, и ответ
-  приходит раньше таймаута клиента;
+* не начатую к сроку жизни сообщения (+2 с) задачу API отзывает сразу и
+  отвечает «сервис занят» — воркер сам проверил бы срок лишь после чужой задачи;
+* начатую API ждёт до общего срока; не дождался — сервис умер (живую
+  остановил бы её лимит): отзыв (revoke БЕЗ terminate: сигнал в дочерний
+  процесс billiard ломал бы учёт его гибели) и 504 с причиной по состоянию,
+  прочитанному до отзыва; Redis недоступен — 503, и ответ приходит раньше
+  таймаута клиента;
 * имя очереди, имя задачи и сроки заданы одним местом — `worker/celery_app.py`.
   Тесты ниже краснеют, если литерал всплывёт где-то ещё или `-Q` сервиса
   разойдётся с константой.
@@ -34,7 +37,8 @@ from fastapi import HTTPException
 yaml = pytest.importorskip("yaml")
 
 from celery.exceptions import (  # noqa: E402
-    SoftTimeLimitExceeded, TaskRevokedError, TimeoutError as CeleryTimeout,
+    SoftTimeLimitExceeded, TaskRevokedError, TimeLimitExceeded,
+    TimeoutError as CeleryTimeout,
 )
 from redis.exceptions import ConnectionError as RedisConnectionError  # noqa: E402
 
@@ -92,10 +96,12 @@ def _client_timeout_s() -> float:
 
 
 def test_api_answers_before_client_gives_up():
-    """Худший путь API: ожидание + 2 с внешнего предела + чтение состояния +
-    отзыв (каждое — не дольше OCR_MANUAL_BROKER_CALL_S). Мёртвый Redis держит
-    вызов celery ~64 с — без пределов ответ ушёл бы после таймаута клиента."""
-    worst = OCR_MANUAL_TIMEOUT_S + 2 + 2 * OCR_MANUAL_BROKER_CALL_S
+    """Худший путь API: общий срок (постановка, первое ожидание и чтение
+    состояния — внутри него) + до 1 с минимального второго ожидания + 2 с
+    внешнего предела + чтение состояния и отзыв (каждое — не дольше
+    OCR_MANUAL_BROKER_CALL_S). Мёртвый Redis держит вызов celery ~64 с — без
+    пределов ответ ушёл бы после таймаута клиента."""
+    worst = OCR_MANUAL_TIMEOUT_S + 1 + 2 + 2 * OCR_MANUAL_BROKER_CALL_S
     assert worst < _client_timeout_s()
 
 
@@ -288,23 +294,45 @@ def _diagram():
     return d
 
 
+class _Fail:
+    """Задача упала на воркере: `get(propagate=False)` возвращает исключение
+    значением (а с propagate=True бросил бы его)."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+
 class _AsyncResult:
+    """Подделка AsyncResult. `gets` — исходы вызовов get по порядку (последний
+    повторяется): значение, `_Fail(exc)` или исключение инфраструктуры (бросается)."""
     id = "manual-task"
 
-    def __init__(self, *, get=None, state="PENDING", revoke_error=None):
-        self._get = get
+    def __init__(self, *gets, state="PENDING", revoke_error=None,
+                 state_delay=0.0, revoke_delay=0.0, sleep_on_timeout=False):
+        self._gets = list(gets) or [[]]
         self._state = state
         self._revoke_error = revoke_error
+        self._state_delay = state_delay
+        self._revoke_delay = revoke_delay
+        self._sleep_on_timeout = sleep_on_timeout
         self.revoked = []
         self.get_timeouts = []
 
-    def get(self, timeout=None):
+    def get(self, timeout=None, propagate=True):
         self.get_timeouts.append(timeout)
-        if isinstance(self._get, BaseException):
-            raise self._get
-        return self._get
+        out = self._gets.pop(0) if len(self._gets) > 1 else self._gets[0]
+        if isinstance(out, _Fail):
+            if propagate:
+                raise out.exc
+            return out.exc
+        if isinstance(out, CeleryTimeout) and self._sleep_on_timeout:
+            time.sleep(timeout)
+        if isinstance(out, BaseException):
+            raise out
+        return out
 
     def revoke(self, **kwargs):
+        time.sleep(self._revoke_delay)
         if self._revoke_error:
             raise self._revoke_error
         self.revoked.append(kwargs)
@@ -314,17 +342,22 @@ class _AsyncResult:
 
     @property
     def state(self):
+        time.sleep(self._state_delay)
         if isinstance(self._state, BaseException):
             raise self._state
         return self._state
 
 
+ITEMS = [{"bbox": [1, 2, 3, 4], "text": "KKS", "confidence": 0.9}]
+
+
 @pytest.fixture
 def broker(monkeypatch):
     sent = []
-    holder = {"result": _AsyncResult(get=[]), "error": None}
+    holder = {"result": _AsyncResult([]), "error": None, "delay": 0.0}
 
     def _send_task(name, *args, **kwargs):
+        time.sleep(holder["delay"])
         if holder["error"]:
             raise holder["error"]
         sent.append((name, kwargs))
@@ -340,60 +373,109 @@ def _call(boxes=((1, 2, 3, 4),)):
         UID, payload={"boxes": [list(b) for b in boxes]}, db=_FakeDB(_diagram())))
 
 
-def _call_timed():
-    """Время до ОТВЕТА API. `asyncio.run` в конце ждёт брошенные потоки
+def _run_timed(coro):
+    """Время до ОТВЕТА. `asyncio.run` в конце ждёт брошенные потоки
     (`shutdown_default_executor`), а uvicorn — нет; поэтому свой цикл."""
     loop = asyncio.new_event_loop()
     t0 = time.monotonic()
     try:
-        loop.run_until_complete(ocr_api.recognize_ocr_boxes(
-            UID, payload={"boxes": [[1, 2, 3, 4]]}, db=_FakeDB(_diagram())))
+        return loop.run_until_complete(coro), time.monotonic() - t0
     except HTTPException as e:
         return e, time.monotonic() - t0
     finally:
         loop.close()  # исполнитель — shutdown(wait=False)
-    raise AssertionError("ожидался отказ API")
+
+
+def _call_timed():
+    out, elapsed = _run_timed(ocr_api.recognize_ocr_boxes(
+        UID, payload={"boxes": [[1, 2, 3, 4]]}, db=_FakeDB(_diagram())))
+    assert isinstance(out, HTTPException), "ожидался отказ API"
+    return out, elapsed
 
 
 def test_recognize_sends_to_manual_queue_with_expiry(broker):
-    items = [{"bbox": [1, 2, 3, 4], "text": "KKS", "confidence": 0.9}]
-    broker["result"] = _AsyncResult(get=items)
-    assert _call() == {"results": items}
+    broker["result"] = _AsyncResult(ITEMS)
+    assert _call() == {"results": ITEMS}
     [(name, kwargs)] = broker["sent"]
     assert name == OCR_MANUAL_TASK
     assert kwargs["queue"] == OCR_MANUAL_QUEUE
     assert kwargs["expires"] == OCR_MANUAL_EXPIRES_S
     assert kwargs["args"] == [str(UID), [[1, 2, 3, 4]]]
-    [wait] = broker["result"].get_timeouts
-    assert OCR_MANUAL_TIMEOUT_S - 5 < wait <= OCR_MANUAL_TIMEOUT_S
     assert broker["result"].revoked == []
 
 
+# ── 🟡1: не начато к сроку жизни сообщения — отказ сразу ─────────────────────
+
+def test_not_started_by_expiry_is_refused_fast(broker, monkeypatch):
+    """Воркер занят чужой задачей: сообщение в PENDING дольше срока жизни. API
+    не ждёт 180 с (воркер снимет просроченное лишь после чужой задачи), а
+    отзывает его и сразу отвечает «занят»."""
+    monkeypatch.setattr(celery_mod, "OCR_MANUAL_EXPIRES_S", 0.2)
+    broker["result"] = ar = _AsyncResult(CeleryTimeout("t"), state="PENDING",
+                                         sleep_on_timeout=True)
+    exc, elapsed = _call_timed()
+    assert exc.status_code == 504
+    assert "не начато" in exc.detail and "занят" in exc.detail
+    assert str(TIMEOUT_S) not in exc.detail, "ложное «180 с»: ждали ~срок жизни"
+    assert elapsed < 0.2 + 2 + 1, elapsed
+    assert ar.revoked == [{}]
+    assert len(ar.get_timeouts) == 1
+
+
+def test_started_task_is_waited_for_until_deadline(broker):
+    """Задача начата к сроку жизни — ждём до общего срока, не отзываем."""
+    broker["result"] = ar = _AsyncResult(CeleryTimeout("t"), ITEMS, state="STARTED")
+    assert _call() == {"results": ITEMS}
+    first, second = ar.get_timeouts
+    assert first == pytest.approx(OCR_MANUAL_EXPIRES_S + 2)
+    assert second > OCR_MANUAL_TIMEOUT_S - OCR_MANUAL_EXPIRES_S - 5
+    assert ar.revoked == []
+
+
+def test_second_wait_counts_from_dispatch(broker):
+    """Общий срок — от постановки: медленная постановка и первое ожидание
+    вычитаются, иначе ответ уйдёт позже таймаута клиента."""
+    broker["delay"] = 0.5
+    broker["result"] = ar = _AsyncResult(CeleryTimeout("t"), ITEMS, state="STARTED")
+    assert _call() == {"results": ITEMS}
+    assert ar.get_timeouts[1] <= OCR_MANUAL_TIMEOUT_S - 0.4
+
+
+# ── 🟡2: начатая и без ответа к общему сроку — сервис умер ───────────────────
+
 @pytest.mark.parametrize("state, phrase", [
-    ("PENDING", "не начато"),
-    ("STARTED", "не уложилось"),
+    ("STARTED", "перестал отвечать"),
     ("SUCCESS", "не получен"),
 ])
-def test_timeout_revokes_task_and_explains(broker, state, phrase):
-    broker["result"] = _AsyncResult(get=CeleryTimeout("t"), state=state)
-    with pytest.raises(HTTPException) as exc:
+def test_deadline_after_start_revokes_and_explains(broker, state, phrase, caplog):
+    broker["result"] = ar = _AsyncResult(CeleryTimeout("t"), state=state)
+    with pytest.raises(HTTPException) as exc, caplog.at_level("WARNING"):
         _call()
     assert exc.value.status_code == 504
     assert phrase in exc.value.detail
-    assert str(TIMEOUT_S) in exc.value.detail
-    # Отзыв без terminate: бегущую задачу останавливает её мягкий лимит.
-    assert broker["result"].revoked == [{}]
+    assert "меньше областей" not in exc.value.detail
+    # Отзыв без terminate: живую задачу останавливает её лимит.
+    assert ar.revoked == [{}]
+    assert len(ar.get_timeouts) == 2
+    if state == "STARTED":
+        rec = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert rec and str(UID) in rec[0].getMessage() and ar.id in rec[0].getMessage()
 
 
 def test_reason_is_taken_before_revoke():
     """Отзыв сам пишет REVOKED: причина по состоянию ПОСЛЕ него назвала бы
     начатую задачу «не начато». Состояние читается до отзыва."""
-    for before, phrase, wrong in (("STARTED", "не уложилось", "не начато"),
-                                  ("PENDING", "не начато", "не уложилось")):
-        ar = _AsyncResult(get=CeleryTimeout("t"), state=before)
+    for before, phrase, wrong in (("STARTED", "перестал отвечать", "не начато"),
+                                  ("PENDING", "не начато", "перестал отвечать")):
+        ar = _AsyncResult(CeleryTimeout("t"), state=before)
         detail = asyncio.run(ocr_api._abandon_manual_ocr(ar, UID))
         assert phrase in detail and wrong not in detail, (before, detail)
         assert ar.revoked == [{}]
+
+
+def test_received_is_not_a_known_state():
+    """RECEIVED без событий воркера не пишется — в причинах ему не место."""
+    assert '"RECEIVED"' not in (REPO / "app" / "api" / "ocr.py").read_text(encoding="utf-8")
 
 
 def test_api_never_sends_terminate():
@@ -415,37 +497,39 @@ def test_api_never_sends_terminate():
 
 
 def test_expired_by_worker_is_the_same_refusal(broker):
-    broker["result"] = _AsyncResult(get=TaskRevokedError("expired"), state="REVOKED")
+    broker["result"] = ar = _AsyncResult(_Fail(TaskRevokedError("expired")), state="REVOKED")
     with pytest.raises(HTTPException) as exc:
         _call()
     assert exc.value.status_code == 504
     assert "не начато" in exc.value.detail
-    assert broker["result"].revoked == []
+    assert ar.revoked == []
 
 
-def test_soft_limit_gives_operator_a_clear_answer(broker):
-    """Задача остановлена своим мягким лимитом — оператору «долго, выделите
-    меньше», API ничего не отзывает."""
-    broker["result"] = _AsyncResult(
-        get=SoftTimeLimitExceeded("Ручное распознавание 40 обл. не уложилось в 160 с"),
-        state="FAILURE")
+@pytest.mark.parametrize("error", [
+    SoftTimeLimitExceeded("Ручное распознавание 40 обл. не уложилось в 160 с"),
+    TimeLimitExceeded(170),
+], ids=["soft", "hard"])
+def test_time_limit_gives_operator_a_clear_answer(broker, error):
+    """Задача остановлена своим лимитом — оператору «долго, выделите меньше»,
+    API ничего не отзывает."""
+    broker["result"] = ar = _AsyncResult(_Fail(error), state="FAILURE")
     with pytest.raises(HTTPException) as exc:
         _call()
     assert exc.value.status_code == 504
     assert str(OCR_MANUAL_SOFT_LIMIT_S) in exc.value.detail
     assert "меньше областей" in exc.value.detail
-    assert broker["result"].revoked == []
+    assert ar.revoked == []
 
 
 def test_timeout_with_dead_broker_still_answers(broker):
-    broker["result"] = _AsyncResult(get=CeleryTimeout("t"),
-                                    state=ConnectionError("backend down"),
-                                    revoke_error=ConnectionError("broker down"))
+    broker["result"] = ar = _AsyncResult(CeleryTimeout("t"),
+                                         state=ConnectionError("backend down"),
+                                         revoke_error=ConnectionError("broker down"))
     with pytest.raises(HTTPException) as exc:
         _call()
     assert exc.value.status_code == 504
     assert "не получен" in exc.value.detail
-    assert broker["result"].revoked == []
+    assert ar.revoked == []
 
 
 def _result_store_down():
@@ -477,26 +561,33 @@ def test_dead_broker_on_dispatch_is_503(broker, error, caplog):
     assert str(UID) in caplog.text
 
 
+def test_unrelated_error_on_dispatch_is_not_called_broker_down(broker):
+    """Чужой RuntimeError при постановке — не «брокер недоступен»."""
+    broker["error"] = RuntimeError("boom in send")
+    with pytest.raises(RuntimeError, match="boom in send"):
+        _call()
+
+
 @pytest.mark.parametrize("error", [
     _result_store_down(),
     RedisConnectionError("Error 111 connecting to redis:6379."),
 ], ids=["retry-limit", "redis-conn"])
 def test_dead_result_store_while_waiting_is_503(broker, error, caplog):
-    broker["result"] = _AsyncResult(get=error)
+    broker["result"] = ar = _AsyncResult(error)
     with pytest.raises(HTTPException) as exc, caplog.at_level("ERROR"):
         _call()
     assert exc.value.status_code == 503
     assert "Redis" in exc.value.detail
     assert "Retry limit" not in exc.value.detail
     # контекст в логе: лист и задача
-    assert str(UID) in caplog.text and _AsyncResult.id in caplog.text
-    assert broker["result"].revoked == []
+    assert str(UID) in caplog.text and ar.id in caplog.text
+    assert ar.revoked == []
 
 
 class _HangingResult(_AsyncResult):
     """get() висит в переподключении дольше своего срока (мёртвый Redis)."""
 
-    def get(self, timeout=None):
+    def get(self, timeout=None, propagate=True):
         self.get_timeouts.append(timeout)
         time.sleep(timeout + 3)
         return []
@@ -512,33 +603,51 @@ def test_hanging_result_store_answers_before_client_timeout(broker, monkeypatch)
 
 def test_hanging_dispatch_is_bounded(broker, monkeypatch):
     monkeypatch.setattr(celery_mod, "OCR_MANUAL_BROKER_CALL_S", 0.3)
-
-    def _slow_send(*a, **k):
-        time.sleep(2)
-        return _AsyncResult(get=[])
-
-    monkeypatch.setattr(celery_app, "send_task", _slow_send)
+    broker["delay"] = 2
     exc, elapsed = _call_timed()
     assert exc.status_code == 503
     assert elapsed < 1.5, elapsed
 
 
+@pytest.mark.parametrize("hang", ["state", "revoke"])
+def test_hanging_state_or_revoke_is_bounded(monkeypatch, hang):
+    """Зависший Redis на чтении состояния или отзыве держит API не дольше
+    OCR_MANUAL_BROKER_CALL_S на вызов."""
+    monkeypatch.setattr(celery_mod, "OCR_MANUAL_BROKER_CALL_S", 0.3)
+    ar = _AsyncResult(CeleryTimeout("t"), state="STARTED",
+                      **{f"{hang}_delay": 3.0})
+    detail, elapsed = _run_timed(ocr_api._abandon_manual_ocr(ar, UID))
+    assert isinstance(detail, str)
+    assert elapsed < 1.5, elapsed
+
+
+def test_task_error_is_not_called_redis_down(broker):
+    """Задача упала со встроенным ConnectionError (её исключение пересоздано
+    celery) — это 500 «ошибка задачи», а не 503 «Redis не отвечает»."""
+    broker["result"] = ar = _AsyncResult(_Fail(ConnectionError("db refused")))
+    with pytest.raises(HTTPException) as exc:
+        _call()
+    assert exc.value.status_code == 500
+    assert "Redis" not in exc.value.detail
+    assert ar.revoked == []
+
+
 def test_unrelated_runtime_error_is_not_called_broker_down(broker):
-    broker["result"] = _AsyncResult(get=RuntimeError("boom in task"))
+    broker["result"] = ar = _AsyncResult(_Fail(RuntimeError("boom in task")))
     with pytest.raises(HTTPException) as exc:
         _call()
     assert exc.value.status_code == 500
     assert "boom in task" not in exc.value.detail, "сырая ошибка ушла оператору"
     assert "RuntimeError" in exc.value.detail
-    assert broker["result"].revoked == []
+    assert ar.revoked == []
 
 
 def test_task_failure_is_500(broker):
-    broker["result"] = _AsyncResult(get=ValueError("boom"))
+    broker["result"] = ar = _AsyncResult(_Fail(ValueError("boom")))
     with pytest.raises(HTTPException) as exc:
         _call()
     assert exc.value.status_code == 500
-    assert broker["result"].revoked == []
+    assert ar.revoked == []
 
 
 # ── задача на воркере: свой мягкий лимит ────────────────────────────────────
