@@ -770,7 +770,9 @@ def verdict(rows: dict, base: dict, inputs: dict) -> tuple[int, list]:
 log = logging.getLogger("pair_bench")
 
 EXPORT_KIND = "pair_bench_export"
-EXPORT_VERSION = 1
+# 2 — поле `designation_type` вместо `notation_type`, флаги `verified` из
+# колонок `verified_*` (0014), отпечаток всегда по пикселям загрузки.
+EXPORT_VERSION = 2
 
 ORIGINAL = "original/image.png"
 # Резервная копия загрузки до очистки рамки (`app/api/frame.py`): отпечаток
@@ -803,22 +805,20 @@ LAYER_NAMES = (["original"] + [x[0] for x in COPY_LAYERS]
 
 OCR_SOURCES = ("surya", "portal")
 
-# Поля листа, которых в схеме БД сегодня нет (`app/models/diagram.py`).
-# Читаются из строки `diagrams`, если колонка появится; иначе null.
-SHEET_FIELDS = ("station", "album", "sheet_type", "notation_type")
+# Поля листа из строки `diagrams` (колонки миграции 0014, `app/models/diagram.py`).
+# Альбома колонкой нет (решение 08.12) — null, пока не появится; БД до 0014 —
+# тоже null: `SELECT d.*` подхватывает колонки сами.
+SHEET_FIELDS = ("station", "station_profile_version", "album", "sheet_type",
+                "designation_type")
 
-# «Проверен полностью»: этап считается проверенным, если основная ветка
-# статуса (`docs/STATUS_MACHINE.md`: статус отражает ветку графа) дошла до
-# этого статуса. Контуры и OCR идут параллельно — см. `verified_flags`.
-VERIFIED_AT = {
-    "detection": "validated_bbox",
-    "segmentation": "validated_masks",
-    "junction": "validated_junctions",
-    "graph": "validated_graph",
-    "ocr": "ocr_bound",
+# «Проверен полностью» по этапам — колонки 0014, которые ставит оператор
+# (Ф1-Д.3). Из статуса не выводится: дошедший до этапа статус не значит, что
+# лист проверен полностью (частично проверенный лист дал бы ложные «нет связи»).
+VERIFIED_COLUMNS = {
+    "detection": "verified_detection",
+    "graph": "verified_graph",
+    "binding": "verified_binding",
 }
-CONTOUR_STATUSES = ("extracting_contours", "contours_extracted",
-                    "contours_validated")
 
 # Ключи весов в конфиге проекта (`configs/projects/<код>/<код>.yaml`).
 WEIGHT_KEYS = ("weights", "checkpoint", "base_weights")
@@ -963,35 +963,14 @@ def load_db_meta(db_url: str) -> dict[str, dict]:
 def verified_flags(db_row: dict | None) -> dict:
     """«Проверен полностью» по этапам: true / false / null (неизвестно).
 
-    Без строки в БД — всё null: о проверке судить нечем. Статус `error` —
-    тоже null (до какого этапа дошли, статус уже не говорит). Контуры
-    отслеживаются не основным статусом (`STATUS_MACHINE`, примечание к
-    параллельным веткам): true только при статусе `contours_validated`,
-    иначе null.
+    Прямо из колонок `verified_*`: NULL, нет колонки (БД до 0014) или нет
+    строки в БД — null. Целое 0/1 (SQLite) приводится к bool.
     """
-    from app.models.diagram import DiagramStatus
-
-    flags: dict = {k: None for k in (*VERIFIED_AT, "contours")}
-    status = (db_row or {}).get("status")
-    if not status or status == DiagramStatus.ERROR.value:
-        return flags
-    order = [s.value for s in DiagramStatus
-             if s.value not in CONTOUR_STATUSES and s != DiagramStatus.ERROR]
-    if status in CONTOUR_STATUSES:
-        # Ветка контуров стартует после `validated_junctions`; где при этом
-        # граф и OCR, статус не помнит.
-        rank = order.index("validated_junctions")
-        for stage in ("detection", "segmentation", "junction"):
-            flags[stage] = rank >= order.index(VERIFIED_AT[stage])
-        flags["contours"] = True if status == "contours_validated" else None
-        return flags
-    if status not in order:
-        log.warning("неизвестный статус диаграммы %r — флаги проверки null",
-                    status)
-        return flags
-    rank = order.index(status)
-    for stage, need in VERIFIED_AT.items():
-        flags[stage] = rank >= order.index(need)
+    row = db_row or {}
+    flags: dict = {}
+    for stage, column in VERIFIED_COLUMNS.items():
+        value = row.get(column)
+        flags[stage] = None if value is None else bool(value)
     return flags
 
 
@@ -1273,9 +1252,14 @@ def build_sheet(diagram: Path) -> dict:
             fail("original", original, exc)
         raw = diagram / ORIGINAL_RAW
         if layers["original"] and raw.is_file():
-            # Отпечаток — по загрузке до очистки рамки; размер — у листа,
-            # который едет в набор. Битый raw не снимает исправный лист:
-            # отпечаток остаётся по image.png.
+            # Отпечаток — всегда по пикселям ЗАГРУЗКИ: есть `image_raw.png` —
+            # загрузка в нём (`image.png` очищен от рамки), нет — загрузка и
+            # есть `image.png`. Размер — у листа, который едет в набор.
+            # Битый raw не снимает исправный лист, но и отпечаток по очищенному
+            # `image.png` не подставляется: он из другого пространства и с
+            # загрузкой двойника не совпадёт — лист без отпечатка, причина в
+            # `broken["original.raw"]`, отсев двойников его не трогает.
+            fingerprint = fp_source = None
             try:
                 fingerprint = image_fingerprint(raw)[0]
                 fp_source = ORIGINAL_RAW
