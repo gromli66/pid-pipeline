@@ -156,7 +156,19 @@ class FakeDB:
             return _FakeResult(self.build_stage)
         raise AssertionError(f"неожиданная сущность в запросе: {entity!r}")
 
+    def add(self, obj):
+        if type(obj).__name__ == "ProcessingStage":
+            self._stage_row = True
+        # Строка стадии на постановке (`stage_busy.note_dispatched`).
+        self.added = getattr(self, "added", []) + [obj]
+
     async def commit(self):
+        if getattr(self, "_stage_row", False):
+            # Коммит строки стадии на постановке (`stage_busy.note_dispatched`)
+            # — не переход состояния; считается отдельно.
+            self._stage_row = False
+            self.stage_commits = getattr(self, "stage_commits", 0) + 1
+            return
         self.commits += 1
 
 
@@ -590,10 +602,14 @@ def test_running_build_blocks_the_second_dispatch(entry, dispatched):
     diagram = _diagram(DiagramStatus(entry), stage, message)
     db = FakeDB(diagram, _skeleton(), build_stage=_build_stage(FRESH_AGE))
 
-    result = asyncio.run(start_graph_building(UID, db=db))
+    # Решение Максима 08.12: занятый этап по кнопке — 409 с текстом для
+    # оператора, а не молчаливое 200 «already in progress».
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(start_graph_building(UID, db=db))
 
-    assert result["message"] == "Graph building already in progress"
-    assert result["status"] == value, "заслон соврал про статус диаграммы"
+    assert exc.value.status_code == 409
+    assert "Сборка схемы" in exc.value.detail
+    assert "откатите этап" in exc.value.detail
     assert _state(diagram) == (value, stage, message), "заслон сдвинул состояние"
     assert db.commits == 0, "заслон закоммитил транзакцию"
     assert dispatched == [], "заслон всё-таки отправил вторую сборку"
@@ -660,7 +676,8 @@ def test_blocked_build_keeps_the_button_alive(dispatched):
 
     diagram = _diagram(DiagramStatus.BUILT)
     db = FakeDB(diagram, _skeleton(), build_stage=_build_stage(FRESH_AGE))
-    asyncio.run(start_graph_building(UID, db=db))
+    with pytest.raises(HTTPException):
+        asyncio.run(start_graph_building(UID, db=db))
 
     available, completed, processing = _buttons_for_status(diagram.status)
     assert "graph" not in processing

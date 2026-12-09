@@ -74,6 +74,13 @@ MainWindow (QMainWindow)
   окно живое и без API; отказ — немодальная строка статуса, прежний список остаётся;
   пока загрузка в полёте, новая не начинается (одна догрузка после ответа любого исхода);
   закрытие окна и выход клиента гасят ответ «в полёте» (`OffGuiFetch.shutdown`).
+- **Запрет повторного OCR** (`rerun_blocked` из `/ocr/status`) для раскраски кнопки «Распознавание
+  текста» спрашивается тем же `OffGuiFetch` (кеш 10 с): ответ перезажигает кнопку, если изменился и
+  статус листа тот же. Клик по кнопке ждёт свежий ответ через `run_off_gui` (окно перерисовывается).
+  Опрос готовности OCR (`_check_ocr_artifact`, ветка `_apply_status`) пока синхронный — открыто.
+- **«Ручная правка» не показывает привязки на надгробиях** (блок помечен `deleted`): модель
+  (`GraphDataModel.bindings`) держит только живые (`text_binding.live_bindings`, как FXML), надгробные
+  лежат отдельно и возвращаются в граф при сохранении (`all_bindings()`); удаление узла/ребра снимает и их.
 
 **Shared services** создаются в MainWindow и передаются в дочерние виджеты:
 - `APIClient` — HTTP клиент к backend.
@@ -899,6 +906,8 @@ HTTP клиент к backend на `httpx`. Persistent connection + retry при 
 Основные методы: `health_check()`, `list_diagrams()`, `get_status()`, `upload_diagram()`, `download_artifact()`, `upload_validated_graph()`, `rollback_diagram()`, `complete_*()` (mask, junction, graph, contour, ocr_binding validation), `start_detection()`, `start_segmentation()`, `build_graph()`, `start_ocr()`, `generate_fxml()`.
 
 **`error_stage` несут ОБА ответа о состоянии.** `get_status()` → `DiagramStatusInfo` (путь полинга) и `get_diagram()` → `DiagramInfo` (путь открытия диаграммы и `_refresh_status`). У второго поля не было, и воркспейс, читающий его через `getattr(diagram, 'error_stage', None)`, молча получал `None` при любом значении на сервере; для диаграммы, открытой уже сломанной, это единственный источник — слежение `load_diagram` не включает, а полинг у стоящей диаграммы молчит (пункт 1.x11 дороги).
+
+**Этап уже идёт (Ф9, решение 08.12).** Кнопка запуска на занятом этапе получает 409 с готовым русским текстом сервера (этап, с какого времени, когда повторить или «откатите этап»); воркспейс показывает его общим образцом ошибок API — `QMessageBox.warning(..., exc.message)`, бусина «в процессе» не зажигается. Ответы подтверждений (`complete_mask_validation`, `complete_junction_validation`, `complete_simple_graph_validation`) несут поле `stage_busy` — `DiagramWorkspace._show_stage_busy` показывает его тексты окном «Этап уже идёт»; запрет повторного OCR (`reason: rerun_blocked`) — своим заголовком «Распознавание текста не запущено» (`_STAGE_SKIP_TITLES`; в том числе ответ подтверждения CVAT и запрет авто-OCR на старом листе с правками оператора). Тест — `tests/ui/test_stage_busy_notice.py`. Undo удаления узла/ребра в простом редакторе возвращает и надгробные привязки (`GraphDataModel.hidden_bindings_touching` / `restore_hidden_bindings`).
 
 `DiagramStatus` enum — зеркало backend (29 статусов, от `UPLOADED` до `COMPLETED` + `ERROR`).
 

@@ -64,7 +64,7 @@ def world(tmp_path, monkeypatch):
 
     dispatched = []
 
-    async def _dispatch(name, args):
+    async def _dispatch(name, args, headers=None):
         dispatched.append((name, args))
         return f"task-new-{len(dispatched)}"
 

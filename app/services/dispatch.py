@@ -44,9 +44,14 @@ async def async_safe_dispatch(
     args: list,
     queue: Optional[str] = None,
     task_kwargs: Optional[dict] = None,
+    headers: Optional[dict] = None,
 ) -> Optional[str]:
     """
     Send a Celery task from an async API endpoint.
+
+    `headers` — заголовки сообщения; из API это номер поколения листа
+    (`sheet_generation.dispatch_headers`): задача, дождавшаяся очереди после
+    отката, снимается сторожем до начала работы (В4, шаг 2).
 
     On success returns task_id.
     On failure logs warning and returns None — исход решает вызывающий,
@@ -59,6 +64,8 @@ async def async_safe_dispatch(
         kwargs["queue"] = queue
     if task_kwargs:
         kwargs["kwargs"] = task_kwargs
+    if headers:
+        kwargs["headers"] = headers
 
     try:
         result = await asyncio.to_thread(

@@ -21,9 +21,12 @@ OCR). Сторож:
 Пока номер листа NULL и его никто не увеличивал, сторож ничего не меняет:
 NULL == NULL — поколение то же.
 
-Остаётся (шаг 2 потока): номер при ПОСТАНОВКЕ задачи из API (сейчас для задачи из
-API номер берётся при её старте — задача, дождавшаяся очереди после отката, считается
-новой); файлы задач через временный файл + `os.replace` при совпадении номера.
+Шаг 2 (дорожка A 08.12): номер ставится заголовком уже при ПОСТАНОВКЕ задачи из API
+(`sheet_generation.dispatch_headers`, сторож `tests/test_generation_dispatch.py`) —
+задача, дождавшаяся очереди после отката, снимается до начала работы; файлы задач —
+черновик + `os.replace` при совпадении номера (`worker/utils/task_files.py`). БД
+недоступна на старте — повтор задачи (`GUARD_DB_MAX_RETRIES` × `GUARD_DB_RETRY_S`),
+затем `GenerationUnavailable` с uid в логе.
 """
 
 import logging
@@ -392,6 +395,61 @@ class GenerationGuardedTask(Task):
     # задачу процесса.
 
     def before_start(self, task_id, args, kwargs):
+        from sqlalchemy.exc import OperationalError
+
         from app.db.session import SessionLocal
 
-        capture_for_task(self.request, args, kwargs, SessionLocal)
+        try:
+            capture_for_task(self.request, args, kwargs, SessionLocal)
+            # Ф9: одна задача этапа на лист и поколение — после номера
+            # поколения (задача прошлого поколения снята раньше и заявку не кладёт).
+            from worker.utils import stage_claim
+            stage_claim.claim_stage(SessionLocal, self.name, task_id,
+                                    _diagram_uid(args, kwargs),
+                                    ttl_s=self.time_limit)
+        except OperationalError as exc:
+            # БД недоступна (перезапуск, сеть) — номер листа не прочесть. Без
+            # номера задача либо писала бы вслепую, либо падала голым
+            # исключением до тела без следа, какой лист и почему. Повтор с
+            # паузой; кончились попытки — внятный отказ (дорожка A 08.12).
+            uid = _diagram_uid(args, kwargs)
+            attempt = getattr(self.request, "retries", 0) or 0
+            if attempt < GUARD_DB_MAX_RETRIES:
+                logger.warning(
+                    "generation: номер листа не прочитан (uid=%s, задача %s, "
+                    "попытка %s из %s), повтор через %s с: %s",
+                    uid, self.name, attempt + 1, GUARD_DB_MAX_RETRIES + 1,
+                    GUARD_DB_RETRY_S, exc,
+                    extra={"uid": uid, "event": "generation_db_retry",
+                           "task_id": task_id})
+                raise self.retry(exc=exc, countdown=GUARD_DB_RETRY_S,
+                                 max_retries=GUARD_DB_MAX_RETRIES)
+            logger.error(
+                "generation: номер листа не прочитан за %s попыток (uid=%s, "
+                "задача %s) — задача не выполняется: %s",
+                attempt + 1, uid, self.name, exc,
+                extra={"uid": uid, "event": "generation_db_unavailable",
+                       "task_id": task_id})
+            refusal = GenerationUnavailable(uid, self.name, exc)
+            # Строка стадии этой задачи (заявка API/воркера) не должна висеть
+            # «в работе» до срока: закрыть FAILED с причиной (red-team 08.12).
+            from worker.utils import stage_claim
+            stage_claim.fail_task_stage(SessionLocal, uid, task_id, str(refusal))
+            raise refusal from exc
+
+
+#: Повторы задачи, когда сторож не смог прочесть номер листа из-за БД.
+GUARD_DB_MAX_RETRIES = 3
+GUARD_DB_RETRY_S = 10
+
+
+class GenerationUnavailable(RuntimeError):
+    """Номер поколения листа не прочитан (БД недоступна) — задача не начата."""
+
+    code = "generation_unavailable"
+
+    def __init__(self, uid, task_name, cause):
+        super().__init__(
+            f"sheet {uid}: задача {task_name} не начата — БД недоступна, номер "
+            f"поколения листа не прочитан ({cause})")
+        self.uid = uid

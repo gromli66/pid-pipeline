@@ -475,7 +475,12 @@ async def fetch_cvat_annotations(
     from app.api.segmentation import dispatch_segmentation  # локально: app/api/__init__ тянет весь пакет
 
     sent = await dispatch_segmentation(db, diagram)
-    if sent["task_id"] is None:
+    # Этап уже шёл (`sent["busy"]`) — warning с uid/этапом уже написал
+    # `stage_busy.skip_if_busy`, а оператору текст уходит полем `stage_busy`.
+    if sent.get("busy"):
+        logger.info("Автозапуск сегментации пропущен: этап уже идёт",
+                    extra={"event": "dispatch_skipped"})
+    elif sent["task_id"] is None:
         logger.warning(
             "Автозапуск сегментации не удался (%s) — диаграмма осталась в "
             "'%s', оператор запускает кнопкой «Выделение труб»",
@@ -494,6 +499,8 @@ async def fetch_cvat_annotations(
         "coco_path": str(coco_path.relative_to(storage_path)),
         "yolo_path": str(yolo_path.relative_to(storage_path)),
         "segmentation_task_id": sent["task_id"],
+        # Этап уже шёл — автозапуск не поставлен; текст для оператора.
+        "stage_busy": [sent["busy"]] if sent.get("busy") else [],
     }
 
 

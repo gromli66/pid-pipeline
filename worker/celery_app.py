@@ -107,6 +107,15 @@ celery_app.conf.update(
     # Retry
     task_acks_late=True,  # Подтверждение после выполнения
     task_reject_on_worker_lost=True,
+    # Обрыв связи воркера с Redis (перезапуск контейнера redis, сеть): kombu
+    # возвращает неподтверждённые сообщения в очередь, а дочерний процесс по
+    # умолчанию продолжает считать — после переподключения тот же id берёт
+    # второй процесс, и этап считается дважды. С этим флагом Celery снимает
+    # (SIGTERM) свои незавершённые acks_late-задачи при обрыве, поэтому
+    # повторная доставка с тем же id значит «прежний исполнитель мёртв» —
+    # на этом стоит `worker/utils/stage_claim.py` («своя RUNNING-строка =
+    # исполнитель потерян»). Red-team шага 3, круг 3; инвариант заперт тестом.
+    worker_cancel_long_running_tasks_on_connection_loss=True,
 
     # Очереди
     task_default_queue="default",
@@ -207,8 +216,9 @@ def _reset_obs_context(**_kwargs) -> None:
     """
     obs.reset()
     # Поколение листа — тоже с чистого листа (контекст процесса переживает задачу).
-    from worker.utils import generation_guard
+    from worker.utils import generation_guard, stage_claim
     generation_guard.release()
+    stage_claim._claim.set(None)
 
 
 @task_postrun.connect
@@ -216,9 +226,12 @@ def _release_generation(**_kwargs) -> None:
     """Номер поколения задачи — только на время задачи (В4, 0014).
 
     `after_return` для Retry/Ignore не зовётся — поэтому сигнал, он в `finally`.
+    Заявка этапа (Ф9), не ставшая стадией, снимается ПОСЛЕ номера: удаление
+    своей PENDING-строки — не запись результата, сторож её не судит.
     """
-    from worker.utils import generation_guard
+    from worker.utils import generation_guard, stage_claim
     generation_guard.release()
+    stage_claim.release()
 
 
 @before_task_publish.connect

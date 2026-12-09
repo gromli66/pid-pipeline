@@ -14,6 +14,8 @@ from app.core import obs
 from app.core.logging import get_logger
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus
+from app.services.sheet_generation import dispatch_headers
+from app.services.stage_busy import ensure_stage_free, note_dispatched
 
 router = APIRouter()
 
@@ -63,6 +65,9 @@ async def start_skeletonization(
     # всё, что переход записал, а не один статус — иначе диаграмма останется
     # в ERROR с пустым error_stage, и клиент погасит ВСЕ кнопки
     # (ui/widgets/diagram_workspace.py: _error_key).
+    # Этап уже идёт (живая стадия) — 409 с текстом, до перехода статуса.
+    await ensure_stage_free(db, uid, "worker.tasks.skeleton.task_skeletonize")
+
     obs.bind(uid=str(uid), phase="skeleton")
     previous_state = (diagram.status, diagram.error_stage, diagram.error_message)
     diagram.status = DiagramStatus.SKELETONIZING
@@ -77,6 +82,7 @@ async def start_skeletonization(
         async_result = celery_app.send_task(
             "worker.tasks.skeleton.task_skeletonize",
             args=[str(uid), diagram.project_code],
+            headers=dispatch_headers(diagram, uid),
         )
     except Exception as exc:
         # Брокер недоступен — возвращаем состояние, каким оно было до вызова.
@@ -93,6 +99,8 @@ async def start_skeletonization(
             detail=f"Worker unavailable: {exc}",
         )
 
+    await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize",
+                          async_result.id, generation=getattr(diagram, "generation", None))
     return {
         "status": "skeletonizing",
         "task_id": async_result.id,

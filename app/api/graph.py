@@ -26,6 +26,8 @@ from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.models.stage import ProcessingStage, StageStatus, StageType
 from app.services.storage import StorageService
+from app.services.sheet_generation import dispatch_headers
+from app.services.stage_busy import ensure_stage_free, note_dispatched
 
 router = APIRouter()
 
@@ -39,53 +41,10 @@ logger = get_logger(__name__)
 # предела — `app/services/layout_dispatch.py` (`_ACTIVE`), копировать слепо
 # нельзя.
 GRAPH_BUILD_TIME_LIMIT_SECONDS = 1800
-
-
-async def running_graph_build(uid: UUID, db: AsyncSession) -> Optional[ProcessingStage]:
-    """Живая строка сборки графа этой диаграммы, иначе None.
-
-    «Живая» = RUNNING И моложе `GRAPH_BUILD_TIME_LIMIT_SECONDS` по `started_at`
-    (сравнивается наивным UTC — ровно таким его пишет `ProcessingStage.start`).
-    Берётся САМАЯ СВЕЖАЯ строка: `worker/utils/db_helpers.start_stage` заводит
-    и стартует её одним действием, поэтому порядок по `id` совпадает с порядком
-    по `started_at`, и если новейшая просрочена — просрочены и все прежние.
-
-    Зачем это, если статус уже проверен. Статус и стадия расходятся: задача
-    может БЕЖАТЬ, когда диаграмма уже `built` (первая досчитала), или откачена
-    оператором назад. Замер 1-23: 7 пар ОДНОВРЕМЕННОГО `graph_building` на
-    3 uid, 344.5 с CPU впустую; гард самой задачи обе копии пропускает.
-
-    ⚠ Заслон ЧАСТИЧНЫЙ. PENDING-строк при диспатче никто не создаёт — строка
-    появляется, когда воркер БЕРЁТ задачу, — поэтому всё окно очереди (на CPU
-    это десятки минут; замеренные пары родились именно там) заслон не видит.
-    Полное закрытие — PENDING-строка при диспатче плюс `stage_id` в задаче,
-    паттерн `layout_dispatch` — за пунктом 6-9 дороги.
-    """
-    result = await db.execute(
-        select(ProcessingStage)
-        .where(
-            ProcessingStage.diagram_uid == uid,
-            ProcessingStage.stage_type == StageType.GRAPH_BUILDING,
-            ProcessingStage.status == StageStatus.RUNNING,
-        )
-        .order_by(ProcessingStage.id.desc())
-        .limit(1)
-    )
-    stage = result.scalar_one_or_none()
-    if stage is None or stage.started_at is None:
-        # Пустой `started_at` у RUNNING-строки судить нечем: по возрасту она
-        # неотличима от вечной, а вечная блокировать не имеет права.
-        return None
-
-    age = (datetime.utcnow() - stage.started_at).total_seconds()
-    if age >= GRAPH_BUILD_TIME_LIMIT_SECONDS:
-        logger.info(
-            "Строка сборки %s старше %s с (%.0f) — сиротой не блокирует",
-            stage.id, GRAPH_BUILD_TIME_LIMIT_SECONDS, age,
-            extra={"event": "stale_stage"},
-        )
-        return None
-    return stage
+# Заслон живой сборки теперь общий для всех охраняемых этапов
+# (`app/services/stage_busy.py`, решение Максима 08.12): срок жизни строки —
+# этот `time_limit` плюс запас воркера (`stage_claim.live_window_s`), а занятый
+# этап по кнопке — 409 с текстом, не молчаливое «already in progress».
 
 
 @router.post("/{uid}/build")
@@ -156,12 +115,14 @@ async def start_graph_building(
         # «📊 Построение графа запущено» и уходил ждать того, чего не будет.
         # Статус здесь не менялся, поэтому возвращать нечего: чинится только
         # правда ответа.
+        await ensure_stage_free(db, uid, "worker.tasks.skeleton.task_skeletonize_simple")
         try:
             from worker.celery_app import celery_app
 
-            celery_app.send_task(
+            skel = celery_app.send_task(
                 "worker.tasks.skeleton.task_skeletonize_simple",
                 args=[str(uid)],
+                headers=dispatch_headers(diagram, uid),
             )
         except Exception as exc:  # noqa: BLE001 — на бою это RuntimeError
             # (мёртвый result-бэкенд), а не OperationalError брокера:
@@ -174,6 +135,8 @@ async def start_graph_building(
                 status_code=503,
                 detail=f"Worker unavailable: скелетизация не поставлена ({exc})",
             )
+        await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize_simple",
+                              getattr(skel, "id", None), generation=getattr(diagram, "generation", None))
 
         return {
             "status": "skeletonizing",
@@ -187,18 +150,9 @@ async def start_graph_building(
     # Б13: сборка уже БЕЖИТ — второй задачи не ставим. Идемпотентный выход
     # выше судит по СТАТУСУ, а он с бегущей задачей расходится (первая копия
     # досчитала и поставила `built`; оператор откатился назад), — поэтому
-    # заслон смотрит на строку стадии, а не на статус.
-    running = await running_graph_build(uid, db)
-    if running is not None:
-        logger.info(
-            "Сборка графа уже бежит (стадия %s) — вторую не ставлю",
-            running.id, extra={"event": "dispatch_skipped"},
-        )
-        return {
-            "status": diagram.status.value,
-            "message": "Graph building already in progress",
-            "uid": str(uid),
-        }
+    # заслон смотрит на строку стадии, а не на статус. Оператору — 409 с
+    # текстом (решение Максима 08.12), а не молчаливое «already in progress».
+    await ensure_stage_free(db, uid, "worker.tasks.graph.task_build_graph")
 
     # Переводим в BUILDING_GRAPH. Состояние до перехода держим целиком: если
     # отправка задачи упадёт, вернуть надо всё, что переход записал, а не один
@@ -218,6 +172,7 @@ async def start_graph_building(
         async_result = celery_app.send_task(
             "worker.tasks.graph.task_build_graph",
             args=[str(uid)],
+            headers=dispatch_headers(diagram, uid),
         )
         task_id = async_result.id
     except Exception as exc:
@@ -238,6 +193,7 @@ async def start_graph_building(
             detail=f"Worker unavailable: {exc}",
         )
 
+    await note_dispatched(db, uid, "worker.tasks.graph.task_build_graph", task_id, generation=getattr(diagram, "generation", None))
     return {
         "status": "building_graph",
         "message": "Graph building started",
@@ -356,6 +312,7 @@ async def generate_fxml(
             "worker.tasks.graph.task_generate_fxml",
             args=[str(uid)],
             kwargs=task_kwargs,
+            headers=dispatch_headers(diagram, uid),
         )
         task_id = async_result.id
     except Exception as exc:

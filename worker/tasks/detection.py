@@ -382,7 +382,8 @@ def task_detect_yolo(self, diagram_uid: str, project_code: str = "thermohydrauli
             yolo_txt = detections_to_yolo(detections, include_confidence=False)
 
             try:
-                yolo_path.write_text(yolo_txt)
+                from worker.utils import task_files
+                task_files.write_text(yolo_path, yolo_txt)
             except OSError as exc:
                 raise ArtifactWriteError(
                     f"failed to write {yolo_path}", stage="detecting", cause=exc

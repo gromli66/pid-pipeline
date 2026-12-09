@@ -49,6 +49,8 @@ curl http://localhost:8000/health
 | 400 | Невалидный запрос / недопустимый статус |
 | 404 | Ресурс не найден |
 | 409 | Конфликт (дубликат имени файла) |
+
+**Этап уже идёт (409, Ф9, решение 08.12).** Двери запуска охраняемых этапов — `/ocr/{uid}/start`, `/graph/{uid}/build` (и её авто-скелетизация), `/junction/{uid}/detect-junctions`, `/skeleton/{uid}/skeletonize`, `/segmentation/{uid}/segment` — до `send_task` и до перехода статуса проверяют живую стадию (PENDING/RUNNING) того же этапа листа (`app/services/stage_busy.py`). Есть — **409**, `detail` по-русски: какой этап, с какого времени (UTC) идёт, когда можно повторить (срок = `time_limit` задачи + 10 мин — тот же, после которого воркер `stage_claim` перестаёт считать стадию живой) или «откатите этап». Автоцепочки (`/validation/{uid}/masks/complete`, `junctions/complete`, `graph/complete-simple`, подтверждение CVAT) занятый этап не ставят и не падают: warning в логе (`event=stage_busy`) и поле ответа `stage_busy: [{stage, message, since, until}]` (пусто — занятых нет). Охраняются OCR, сборка графа, перекрёстки, обе скелетизации, сегментация, направления; вторая линия — `Ignore` воркера (`docs/WORKER_TASKS.md`). Окно очереди: после постановки сервер кладёт строку стадии PENDING с celery id задачи (`stage_busy.note_dispatched`), поэтому 409 отвечает и пока первая задача ещё ждёт в очереди; воркер эту строку подхватывает, откат закрывает её вместе с прочими. Строка кладётся под `FOR UPDATE` листа и только если номер поколения не сменился с постановки (откат во время `send_task` — строки нет); у цепочки «направление → сегментация» — только первому звену. Авто-OCR подтверждений (`junctions/complete`, `graph/complete-simple`) на старом листе с правками оператора не ставится (тот же запрет, что у `/ocr/start`): запись `stage_busy` с `reason: "rerun_blocked"` и `forceable`; выход — `/ocr/start?force=true`, где запрет снимается подтверждением, иначе «Привязка подписей» по имеющемуся тексту или откат.
 | 413 | Файл слишком большой (>200MB) |
 | 503 | Worker недоступен |
 
@@ -296,7 +298,7 @@ curl -X POST "http://localhost:8000/api/detection/{uid}/detect?model_id=yolov8m_
 | Метод | Путь | Описание |
 |-------|------|----------|
 | POST | `/{uid}/graph/start` | `built → validating_graph` |
-| POST | `/{uid}/graph/save` | Загрузить `graph_validated.json`. Заголовок `If-Match: "<graph_revision>"` — ревизия, от которой строилась правка: граф на сервере изменился → **409**, файл не тронут; без заголовка — безусловная запись. `?keep_text_layer=true` — вкладка текстовый слой не правит («Контуры», простой редактор): `If-Match` сверяется с `graph_struct_revision`, а `text_blocks`/`bindings`/`text_binding` сервер берёт с диска (привязки к удалённым узлам и рёбрам снимаются). Ответ: `revision`. Замок занят дольше 30 с → 503 |
+| POST | `/{uid}/graph/save` | Загрузить `graph_validated.json`. Заголовок `If-Match: "<graph_revision>"` — ревизия, от которой строилась правка: граф на сервере изменился → **409**, файл не тронут; без заголовка — безусловная запись с warning в логе (`event=graph_save_without_if_match`, uid и ревизия; 428 — после обновления клиентов). Пока `graph_validated.json` нет, `If-Match` обязан равняться ревизии `graph.json` (на нём вкладка открылась; номера ревизий уникальны на папку листа), иначе 409 — так отбивается вкладка прошлого поколения после отката и пересборки. `?keep_text_layer=true` — вкладка текстовый слой не правит («Контуры», простой редактор): `If-Match` сверяется с `graph_struct_revision`, а `text_blocks`/`bindings`/`text_binding` сервер берёт с диска (привязки к удалённым узлам и рёбрам снимаются). Ответ: `revision`. Замок занят дольше 30 с → 503 |
 | POST | `/{uid}/graph/complete-simple` | Завершить simple-валидацию → `validated_graph`, auto-dispatch OCR |
 | POST | `/{uid}/graph/complete` | Завершить полную валидацию → auto-dispatch FXML |
 
@@ -356,6 +358,7 @@ curl -X POST "http://localhost:8000/api/detection/{uid}/detect?model_id=yolov8m_
 | исход | ответ | что со статусом |
 |-------|-------|-----------------|
 | `status == building_graph` | 200, `already in progress` | не меняется, задача не отправляется повторно |
+| сборка уже идёт (живая стадия при другом статусе) | **409** с текстом для оператора (см. §1) | не меняется |
 | нет артефакта `SKELETON_FINAL` | 200, `skeletonizing` | не меняется; автоматически запускается `task_skeletonize_simple` |
 | отправка задачи не удалась (брокер лёг) | 503 | **возвращается таким, каким был до вызова** — вместе с `error_message`/`error_stage` |
 
@@ -402,7 +405,7 @@ curl -X POST "http://localhost:8000/api/graph/{uid}/generate-fxml?page_size=A3"
 | PUT | `/{uid}/result` | Обновить `ocr_result.json` |
 | POST | `/{uid}/binding/save` | Сохранить `ocr_binding.json` |
 | GET | `/{uid}/binding` | Скачать `ocr_binding.json` |
-| POST | `/{uid}/binding/apply` | Применить binding к графу (записать kks/diameter в graph_validated; через ту же точку записи с замком). Ответ: `revision`, `base_revision` |
+| POST | `/{uid}/binding/apply` | Применить binding к графу (записать kks/diameter в graph_validated; через ту же точку записи с замком). Ответ: `revision`, `base_revision`. Битый JSON привязки или графа → **422** с причиной (граф не тронут), сбой диска → 500 с причиной |
 | POST | `/{uid}/validation/save` | Сохранить `ocr_validation.json` |
 | GET | `/{uid}/validation` | Скачать `ocr_validation.json` |
 

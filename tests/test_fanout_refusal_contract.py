@@ -22,13 +22,14 @@
 import ast
 import asyncio
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from app.api.validation import complete_junction_validation
 from app.models import Artifact, ArtifactType, Diagram, DiagramStatus
-from app.models.stage import StageType
+from app.models.stage import ProcessingStage, StageStatus, StageType
 
 ROOT = Path(__file__).resolve().parents[1]
 VALIDATION = ROOT / "app" / "api" / "validation.py"
@@ -70,21 +71,32 @@ ARTIFACTS = {
 
 
 class FakeDB:
-    def __init__(self, diagram):
+    def __init__(self, diagram, live_stage=None):
         self.diagram = diagram
+        self.live_stage = live_stage
         self.commits = 0
 
     async def execute(self, stmt):
         entity = stmt.column_descriptions[0]["entity"]
         if entity is Diagram:
             return _FakeResult(self.diagram)
+        if entity is ProcessingStage:
+            return _FakeResult(self.live_stage)
         params = stmt.compile().params
         return _FakeResult(ARTIFACTS.get(params.get("artifact_type_1")))
 
     async def commit(self):
+        if getattr(self, "_stage_row", False):
+            # Коммит строки стадии на постановке (`stage_busy.note_dispatched`)
+            # — не переход состояния; считается отдельно.
+            self._stage_row = False
+            self.stage_commits = getattr(self, "stage_commits", 0) + 1
+            return
         self.commits += 1
 
     def add(self, obj):
+        if type(obj).__name__ == "ProcessingStage":
+            self._stage_row = True
         pass
 
     async def flush(self):
@@ -137,7 +149,7 @@ def _set_broker(monkeypatch, dead_tasks=()):
 #
 # Четыре клетки — полное множество исходов, которые эндпоинт умеет вернуть с 200.
 # Отказ САМОЙ сборки графа сюда не входит: он отвечает 503 и в ответе не живёт.
-CELLS = ("started", "disabled", "failed", "already_past")
+CELLS = ("started", "disabled", "failed", "already_past", "busy")
 
 
 def _run_cell(cell, monkeypatch):
@@ -146,7 +158,21 @@ def _run_cell(cell, monkeypatch):
     _set_broker(monkeypatch, dead_tasks=(OCR_TASK,) if cell == "failed" else ())
     status = (DiagramStatus.BUILT if cell == "already_past"
               else DiagramStatus.VALIDATING_JUNCTIONS)
-    return asyncio.run(complete_junction_validation(UID, db=FakeDB(_diagram(status))))
+    live = _live_ocr_stage() if cell == "busy" else None
+    return asyncio.run(complete_junction_validation(
+        UID, db=FakeDB(_diagram(status), live_stage=live)))
+
+
+def _live_ocr_stage():
+    """OCR этого листа уже идёт (решение Максима 08.12: не ставить, сказать)."""
+    stage = ProcessingStage()
+    stage.id = 77
+    stage.diagram_uid = UID
+    stage.stage_type = StageType.OCR
+    stage.status = StageStatus.RUNNING
+    stage.celery_task_id = "live-ocr"
+    stage.started_at = datetime.utcnow() - timedelta(seconds=60)
+    return stage
 
 
 def _note(result) -> str:
@@ -193,9 +219,20 @@ def test_the_grid_observes_every_branch_of_the_note(monkeypatch):
 
 
 def test_the_grid_is_exactly_four_cells(monkeypatch):
-    """Абсолютное число: исходов веера с ответом 200 — ЧЕТЫРЕ."""
-    assert len(CELLS) == 4
-    assert len(_note_literals()) == 4
+    """Абсолютное число: исходов веера с ответом 200 — ПЯТЬ (пятый — «OCR уже
+    идёт», решение Максима 08.12)."""
+    assert len(CELLS) == 5
+    assert len(_note_literals()) == 5
+
+
+def test_busy_ocr_is_named_for_the_operator(monkeypatch):
+    """OCR уже идёт — задача не ставится, отказом брокера не числится, а текст
+    для оператора лежит полем `stage_busy`."""
+    result = _run_cell("busy", monkeypatch)
+    assert result["ocr_task_id"] is None
+    assert result["dispatch_failed"] == []
+    assert [b["stage"] for b in result["stage_busy"]] == ["ocr"]
+    assert "откатите этап" in result["stage_busy"][0]["message"]
 
 
 # ── Д1: проза и машинное поле не имеют права разойтись ───────────────────

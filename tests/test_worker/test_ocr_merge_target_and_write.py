@@ -144,12 +144,15 @@ def test_a_crash_mid_write_leaves_the_graph_intact(tmp_path, monkeypatch):
         raise OSError("на диске нет места")
 
     monkeypatch.setattr(merge_mod.json, "dump", _boom)
+    # п. 23 (08.12): провал записи — исключение (стадия OCR FAILED), а не
+    # `0`, неотличимый от «сливать нечего».
+    from app.core.errors import OcrGraphMergeError
     try:
-        n = merge_ocr_result_into_graph(graph_path, ocr_path)
+        with pytest.raises(OcrGraphMergeError):
+            merge_ocr_result_into_graph(graph_path, ocr_path)
     finally:
         monkeypatch.setattr(merge_mod.json, "dump", real_dump)
 
-    assert n == 0, "провал записи объявлен успехом"
     assert graph_path.read_text(encoding="utf-8") == before, (
         "граф оператора усечён падением слияния")
     assert not list(tmp_path.glob("*.tmp")), "мусорный временный файл остался"

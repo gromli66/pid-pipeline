@@ -15,10 +15,10 @@ ROADMAP: «провал OCR-merge неотличим от успеха»).
 артефакт не закоммичен, то есть клиент «готово» не покажет и повтор возможен.
 
 ⚠ Граница проверяемого: здесь судится ЗАДАЧА — что она не глотает исключение и не
-объявляет «готово» до слияния. Сама `merge_ocr_result_into_graph` свои отказы ввода-вывода
-гасит и возвращает `0` (`app/services/ocr_graph_merge.py:59,65,85`), а ноль законен и в
-норме, поэтому тихий провал ЗАПИСИ графа этим набором не ловится и ловиться не может —
-это A7 из ROADMAP, корень в контракте функции (хозяин — дорога).
+объявляет «готово» до слияния. Отказы самой `merge_ocr_result_into_graph` (битый граф,
+провал записи, повторный прогон на старом листе) с п. 23 (08.12) — исключения
+`OcrGraphMergeError`/`OcrRerunBlockedError`, а не `0`; их клетки — в
+`tests/test_p23_rest_tails.py`.
 
 Утверждается ПОРЯДОК наблюдаемых действий, а не текст лога: журнал `calls`
 пишут подменённые `complete_stage`/`merge`/`commit`, поэтому тест краснеет ровно
@@ -164,6 +164,10 @@ def bench(tmp_path, monkeypatch):
     import app.db.session as session_module
     monkeypatch.setattr(session_module, "SessionLocal", lambda: db)
     monkeypatch.setattr(task_module, "check_deleted", lambda *a, **kw: False)
+    # Заявка этапа (Ф9) — своей клеткой (`tests/test_stage_claim.py`), здесь
+    # поддельная сессия не БД.
+    from worker.utils import stage_claim
+    monkeypatch.setattr(stage_claim, "claim_stage", lambda *a, **kw: None)
     monkeypatch.setattr(task_module, "start_stage", lambda *a, **kw: FakeStage())
     monkeypatch.setattr(task_module, "make_step_reporter", lambda *a, **kw: None)
 

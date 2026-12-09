@@ -833,13 +833,19 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 ocr_raw = json.load(f)
 
             secondary_blocks = []
+            # Сырой результат — отдельно от `_ocr_blocks`: туда ниже могут
+            # встать правленые блоки старого файла привязки (`edited_blocks`),
+            # а отпечаток `ocr_sha` сервер считает от сырого (хвост п. 23).
+            raw_target = []
             if isinstance(ocr_raw, dict) and "target" in ocr_raw:
                 self._ocr_blocks = ocr_raw["target"]
+                raw_target = list(ocr_raw["target"] or [])
                 secondary_blocks = ocr_raw.get("secondary", [])
                 logger.info("Loaded new OCR format: %d target, %d secondary",
                             len(self._ocr_blocks), len(secondary_blocks))
             elif isinstance(ocr_raw, list):
                 self._ocr_blocks = ocr_raw
+                raw_target = list(ocr_raw)
                 logger.info("Loaded legacy OCR format: %d blocks", len(self._ocr_blocks))
             else:
                 raise ValueError(f"Unknown OCR format: {type(ocr_raw)}")
@@ -899,7 +905,14 @@ class OcrBindingTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
                 for _blk, _bid in zip(_boxed,
                                       text_binding.assign_ocr_ids(_boxed, 1)):
                     _blk["id"] = _bid
-                self._raw_ocr_sha = text_binding.ocr_fingerprint(_boxed)
+                # Отпечаток — от СЫРОГО OCR, как у сервера
+                # (`ocr_target_blocks` → `ocr_fingerprint`): от правленых
+                # блоков он не совпал бы, и страховочное слияние влило бы
+                # тот же результат ещё раз новым прогоном.
+                self._raw_ocr_sha = text_binding.ocr_fingerprint(
+                    [b for b in raw_target
+                     if isinstance(b, dict) and b.get("bbox")
+                     and len(b["bbox"]) == 4])
             self._edit_baseline = text_binding.edit_baseline(self._ocr_blocks)
 
             # COCO

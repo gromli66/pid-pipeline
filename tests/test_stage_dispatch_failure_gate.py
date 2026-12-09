@@ -240,7 +240,19 @@ class FakeDB:
     async def execute(self, stmt):
         return _FakeResult(self.diagram)
 
+    def add(self, obj):
+        if type(obj).__name__ == "ProcessingStage":
+            self._stage_row = True
+        # Строка стадии на постановке (`stage_busy.note_dispatched`).
+        self.added = getattr(self, "added", []) + [obj]
+
     async def commit(self):
+        if getattr(self, "_stage_row", False):
+            # Коммит строки стадии на постановке (`stage_busy.note_dispatched`)
+            # — не переход состояния; считается отдельно.
+            self._stage_row = False
+            self.stage_commits = getattr(self, "stage_commits", 0) + 1
+            return
         self.commits += 1
 
 

@@ -63,6 +63,13 @@ class GraphDataModel:
         #   bindings    — список dict: {block_id, node_id|edge_key, kind, text, ...}
         self.text_blocks: list[dict] = []
         self.bindings: list[dict] = []
+        # Привязки на надгробиях (блок помечен удалённым — оператором или
+        # прогоном OCR). В файле их хранят ради повторного прогона (`merge_run`
+        # лечит надгробие под привязкой оператора), но показывать их нельзя:
+        # узел светил бы KKS удалённой подписи, хотя FXML её уже не берёт
+        # (`text_binding.live_bindings`, п. 23). Редактор видит только живые
+        # `bindings`; эти возвращаются в граф при сохранении.
+        self._hidden_bindings: list[dict] = []
         self.manual_block_counter: int = 0
         # Холст без метки модели прикрепления (Р1): узлы несут производный
         # ключ `contact.LEGACY_KEY`, жесты — по правилам 238fe6b. Ставит
@@ -146,7 +153,12 @@ class GraphDataModel:
         # 6. OCR текст-блоки и привязки (единый граф-JSON).
         #    Устойчиво к старым файлам без этих ключей.
         self.text_blocks = list(self.graph_data.get('text_blocks', []) or [])
-        self.bindings = list(self.graph_data.get('bindings', []) or [])
+        all_bindings = list(self.graph_data.get('bindings', []) or [])
+        live = text_binding.live_bindings(
+            {"text_blocks": self.text_blocks, "bindings": all_bindings})
+        live_ids = {id(b) for b in live}
+        self.bindings = live
+        self._hidden_bindings = [b for b in all_bindings if id(b) not in live_ids]
         self.manual_block_counter = 0
         for blk in self.text_blocks:
             bid = str(blk.get('id', ''))
@@ -173,7 +185,7 @@ class GraphDataModel:
         self.graph_data['nodes'] = list(self.nodes.values())
         # OCR текст-блоки и привязки — часть единого графа.
         self.graph_data['text_blocks'] = self.text_blocks
-        self.graph_data['bindings'] = self.bindings
+        self.graph_data['bindings'] = self.all_bindings()
 
         # Метаданные
         graph_meta = self.graph_data.setdefault('graph', {})
@@ -208,7 +220,8 @@ class GraphDataModel:
     def snapshot(self) -> tuple:
         """Глубокая копия для undo.
 
-        Формат: (nodes, edges_data, edges, graph_meta, text_blocks, bindings).
+        Формат: (nodes, edges_data, edges, graph_meta, text_blocks, bindings,
+        hidden_bindings) — последние: привязки на надгробиях (не видны).
         """
         return (
             deepcopy(self.nodes),
@@ -217,6 +230,7 @@ class GraphDataModel:
             deepcopy(self.graph_data.get('graph', {})),
             deepcopy(self.text_blocks),
             deepcopy(self.bindings),
+            deepcopy(self._hidden_bindings),
         )
 
     def restore(self, snap: tuple):
@@ -228,7 +242,11 @@ class GraphDataModel:
         задним числом (redo прыгал бы через жест).
         """
         snap = deepcopy(snap)
-        if len(snap) == 6:
+        if len(snap) == 7:
+            (self.nodes, self.edges_data, self.edges, graph_meta,
+             self.text_blocks, self.bindings, self._hidden_bindings) = snap
+            self.graph_data['graph'] = graph_meta
+        elif len(snap) == 6:
             (self.nodes, self.edges_data, self.edges, graph_meta,
              self.text_blocks, self.bindings) = snap
             self.graph_data['graph'] = graph_meta
@@ -241,7 +259,7 @@ class GraphDataModel:
         self.graph_data['nodes'] = list(self.nodes.values())
         self.graph_data['links'] = self.edges_data
         self.graph_data['text_blocks'] = self.text_blocks
-        self.graph_data['bindings'] = self.bindings
+        self.graph_data['bindings'] = self.all_bindings()
         self.rebuild_edge_data_index()
 
     # =================================================================
@@ -369,6 +387,11 @@ class GraphDataModel:
             if b.get('node_id') != node_id
             and self.binding_edge_key(b) not in removed_keys
         ]
+        self._hidden_bindings = [
+            b for b in self._hidden_bindings
+            if b.get('node_id') != node_id
+            and self.binding_edge_key(b) not in removed_keys
+        ]
 
         return node_backup, edges_backup
 
@@ -414,6 +437,10 @@ class GraphDataModel:
             # Привязки текст-блоков к удалённому ребру слетают
             self.bindings = [
                 b for b in self.bindings if self.binding_edge_key(b) != key
+            ]
+            self._hidden_bindings = [
+                b for b in self._hidden_bindings
+                if self.binding_edge_key(b) != key
             ]
         return removed
 
@@ -583,6 +610,28 @@ class GraphDataModel:
             block["id"] = bid
         self.text_blocks.append(block)
         return bid
+
+    def all_bindings(self) -> list[dict]:
+        """Все привязки для записи в граф: живые + на надгробиях."""
+        return list(self.bindings) + list(self._hidden_bindings)
+
+    def hidden_bindings_touching(self, node_id=None, edge_keys=()) -> list[dict]:
+        """Надгробные привязки к узлу/рёбрам — их снимут `remove_node`/`remove_edge`.
+
+        Команды удаления запоминают их для undo вместе с живыми: иначе отмена
+        удаления узла возвращала только живые, а надгробия (след удаления
+        привязки оператором, `deleted={by}`) пропадали из графа насовсем.
+        """
+        keys = set(edge_keys)
+        return [b for b in self._hidden_bindings
+                if (node_id is not None and b.get('node_id') == node_id)
+                or self.binding_edge_key(b) in keys]
+
+    def restore_hidden_bindings(self, items) -> None:
+        """Undo удаления: вернуть надгробные привязки (без дублей)."""
+        for b in items:
+            if not any(b is h or b == h for h in self._hidden_bindings):
+                self._hidden_bindings.append(b)
 
     def find_text_block(self, block_id: str) -> Optional[dict]:
         """O(n) поиск блока по id."""

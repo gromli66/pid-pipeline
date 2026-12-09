@@ -70,7 +70,7 @@ def env(tmp_path, monkeypatch):
 
     sent = []
 
-    async def _dispatch(name, args):
+    async def _dispatch(name, args, headers=None):
         sent.append(args)
         return f"new-{len(sent)}"
 

@@ -114,8 +114,28 @@ def _last_issued(path: Path) -> int:
         return 0
 
 
+def _last_issued_in_dir(path: Path) -> int:
+    """Наибольшая ревизия, выданная ЛЮБОМУ графу этой папки листа.
+
+    `graph.json` и `graph_validated.json` — разные файлы со своими счётчиками,
+    но номер ревизии обязан быть уникален на весь лист (F2, проверка 07.12):
+    иначе вкладка прошлого поколения с ревизией `graph_validated` №N совпала бы
+    с `graph.json` новой сборки, в который OCR влил прогон под тем же №N.
+    """
+    best = _last_issued(path)
+    for counter in path.parent.glob("*.rev"):
+        if counter == _counter_path(path):
+            continue
+        try:
+            best = max(best, int(counter.read_text(encoding="ascii").strip() or 0))
+        except (OSError, ValueError) as exc:
+            logger.warning("graph_store: счётчик ревизий %s не читается (%s)",
+                           counter, exc)
+    return best
+
+
 def _next_revision(path: Path, current: int) -> int:
-    rev = max(current, _last_issued(path)) + 1
+    rev = max(current, _last_issued_in_dir(path)) + 1
     tmp = _tmp_path(_counter_path(path))
     tmp.write_text(str(rev), encoding="ascii")
     os.replace(tmp, _counter_path(path))
@@ -246,19 +266,44 @@ def _drop_bindings_to_missing(graph: dict) -> None:
     graph["bindings"] = [b for b in bindings if _alive(b)]
 
 
+def _source_revision(source_path: Optional[PathLike],
+                     struct: bool) -> Optional[int]:
+    """Ревизия графа, на котором могла открыться вкладка, пока цели нет.
+
+    Источника нет -> 0 (вкладке нечего было скачать, кроме пустоты). Источник
+    не читается -> None: базу не с чем сверить, честнее 409 (вкладка
+    перечитает), чем запись вслепую.
+    """
+    if source_path is None or not Path(source_path).exists():
+        return 0
+    try:
+        src = read_graph(source_path)
+    except (OSError, ValueError) as exc:
+        logger.warning("graph_store: источник %s не читается (%s) — базу "
+                       "вкладки не с чем сверить", source_path, exc)
+        return None
+    return struct_revision_of(src) if struct else revision_of(src)
+
+
 def write_graph(path: PathLike, graph: dict, *,
                 base_revision: Optional[int] = None,
-                keep_text_layer: bool = False) -> int:
+                keep_text_layer: bool = False,
+                source_path: Optional[PathLike] = None) -> int:
     """Записать граф целиком. -> новая ревизия.
 
     `base_revision` — ревизия, от которой писатель строил `graph`. Не совпала
-    с диском -> `RevisionConflict`, файл не тронут. Файла нет -> пишем при
-    любой базе: затирать на этом пути нечего. (Ужесточить «нет файла, а база
-    > 0 -> 409» нельзя: вкладка без сохранённого графа открывается на
-    `graph.json`, у которого своя ревизия — слияние OCR, идущего параллельно
-    сборке, пишет и в него; такая вкладка не сохранилась бы никогда. Откат,
-    удаливший граф, отсекает гейт статуса `/graph/save`, а ревизия после
-    удаления не начинается заново — см. `_counter_path`.)
+    с диском -> `RevisionConflict`, файл не тронут.
+
+    Файла нет (F2, проверка 07.12): вкладка без сохранённого графа открыта на
+    `source_path` (сырой `graph.json` сборки) — база обязана совпасть с ЕГО
+    ревизией (структуры — при `keep_text_layer`); источника нет — с 0. Иначе
+    `RevisionConflict`: базу принесла вкладка прошлого поколения (граф снесён
+    откатом, лист пересобран), и её граф записался бы поверх новой сборки.
+    Номера ревизий уникальны на всю папку листа (`_last_issued_in_dir`),
+    поэтому старая база с ревизией нового `graph.json` не совпадёт.
+    ⚠ Остаётся: граф прошлого поколения без ревизии (0) против свежего
+    `graph.json` сборки (тоже 0, сборка пишет мимо точки) — их не различить
+    без номера поколения у клиента.
 
     `keep_text_layer` — писатель текстовый слой не правит (графовые вкладки
     «Контуры» и простой редактор): `base_revision` сверяется с ревизией
@@ -286,6 +331,11 @@ def write_graph(path: PathLike, graph: dict, *,
             _drop_bindings_to_missing(graph)
         elif exists and base_revision is not None and base_revision != current:
             raise RevisionConflict(current, base_revision)
+        elif not exists and base_revision is not None:
+            opened = _source_revision(source_path, keep_text_layer)
+            if opened is None or base_revision != opened:
+                raise RevisionConflict(-1 if opened is None else opened,
+                                       base_revision)
         # Выше базы писателя: вкладка, открытая на `graph.json` (свой счётчик:
         # в него вливается OCR, пока `graph_validated` нет), иначе получила бы
         # ту же ревизию, что и вторая такая вкладка, и та молча затёрла бы

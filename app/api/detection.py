@@ -19,6 +19,7 @@ from app.core import obs
 from app.core.logging import get_logger
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus
+from app.services.sheet_generation import dispatch_headers
 
 router = APIRouter()
 
@@ -72,6 +73,7 @@ async def dispatch_detection(
                 "project_code": diagram.project_code or "thermohydraulics",
                 "model_id": model_id,
             },
+            headers=dispatch_headers(diagram),
         )
     except Exception as exc:
         # Брокер недоступен — возвращаем состояние, каким оно было до вызова.
@@ -219,6 +221,7 @@ async def retry_detection(
                 "project_code": diagram.project_code or "thermohydraulics",
                 "model_id": effective_model_id,
             },
+            headers=dispatch_headers(diagram, uid),
         )
     except Exception as exc:
         # След — ДО коммита возврата: на бою БД падает вместе с брокером, и тогда

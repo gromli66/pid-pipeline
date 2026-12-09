@@ -31,6 +31,8 @@ from app.services.dispatch import async_safe_dispatch
 from app.services.layout_dispatch import dispatch_layout
 from app.services.storage import StorageService
 from app.services.sheet_locks import sheet_lock
+from app.services.sheet_generation import dispatch_headers
+from app.services.stage_busy import auto_ocr_blocked, note_dispatched, skip_if_busy
 from modules.graph.core import canvas_state
 
 logger = logging.getLogger(__name__)
@@ -683,6 +685,7 @@ async def complete_mask_validation(
     )
 
     task_id = None
+    stage_busy: list[dict] = []
     if not already_past:
         obs.bind(uid=str(uid), phase="validation")
         previous_state = (diagram.status, diagram.error_stage, diagram.error_message)
@@ -691,11 +694,19 @@ async def complete_mask_validation(
         diagram.error_stage = None
         await db.commit()
 
-        task_id = await async_safe_dispatch(
-            "worker.tasks.skeleton.task_skeletonize_simple",
-            args=[str(uid)],
-        )
-        if task_id is None:
+        # Скелетизация уже идёт — второй не ставим, оператору след полем
+        # `stage_busy` (решение Максима 08.12), подтверждение не роняем.
+        busy = await skip_if_busy(db, uid, "worker.tasks.skeleton.task_skeletonize_simple")
+        if busy is not None:
+            stage_busy.append(busy)
+        else:
+            task_id = await async_safe_dispatch(
+                "worker.tasks.skeleton.task_skeletonize_simple",
+                args=[str(uid)],
+                headers=dispatch_headers(diagram, uid),
+            )
+            await note_dispatched(db, uid, "worker.tasks.skeleton.task_skeletonize_simple", task_id, generation=getattr(diagram, "generation", None))
+        if task_id is None and not stage_busy:
             # Молчаливый `None` здесь дороже всего: `validated_masks` не лежит
             # в `_MANUAL_INPROGRESS`, а бусина перекрёстков при нём «в процессе»,
             # то есть доступных кнопок у оператора не остаётся ни одной.
@@ -705,6 +716,7 @@ async def complete_mask_validation(
         "status": "validated_masks",
         "message": "Mask validation completed",
         "task_id": task_id,
+        "stage_busy": stage_busy,
         "uid": str(uid),
     }
 
@@ -859,6 +871,9 @@ async def complete_junction_validation(
     # клиент уже читает `/stages`, поэтому новый этап веера доедет до своей
     # бусины без правки клиента.
     dispatch_failed: list[str] = []
+    # Этапы, уже шедшие на момент подтверждения: задача не поставлена, текст
+    # для оператора (`app/services/stage_busy.py`).
+    stage_busy: list[dict] = []
     # Что именно сделано со сборкой графа — тем же правилом, что и с OCR ниже:
     # `task_id: null` у Б13 и у отказа брокера выглядит одинаково, поэтому исход
     # называется словами.
@@ -874,14 +889,10 @@ async def complete_junction_validation(
         # Б13: тот же заслон, что в `app/api/graph.py`. Точек диспатча сборки
         # ровно две, и гонка между ними дала 7 замеренных пар одновременного
         # `graph_building` (1-23, 344.5 с CPU); гард задачи обе копии пропускает.
-        from app.api.graph import running_graph_build  # локально: app/api/__init__ тянет весь пакет
-
-        running_build = await running_graph_build(uid, db)
+        # Занятый этап — след полем `stage_busy` (решение Максима 08.12).
+        running_build = await skip_if_busy(db, uid, "worker.tasks.graph.task_build_graph")
         if running_build is not None:
-            logger.info(
-                "Сборка графа уже бежит (стадия %s) — вторую не ставлю",
-                running_build.id, extra={"event": "dispatch_skipped"},
-            )
+            stage_busy.append(running_build)
             graph_note = ", graph build already running"
         else:
             # Auto-dispatch graph build + OCR (parallel)
@@ -889,9 +900,11 @@ async def complete_junction_validation(
                 "worker.tasks.graph.task_build_graph",
                 args=[str(uid)],
                 queue="gpu",
+                headers=dispatch_headers(diagram, uid),
             )
             if task_id is None:
                 await _restore_and_fail(db, diagram, previous_state, "сборки графа")
+            await note_dispatched(db, uid, "worker.tasks.graph.task_build_graph", task_id, generation=getattr(diagram, "generation", None))
             graph_note = ", graph build started"
 
         # SAM2 contours are NOT auto-run anymore -- they are triggered on
@@ -903,11 +916,19 @@ async def complete_junction_validation(
         # Skip entirely if disabled in project config (ocr.enabled: false).
         from app.services.project_loader import get_project_loader as _gpl
         _pc_ocr = _gpl().load(diagram.project_code)
+        ocr_busy = None
         if _pc_ocr and getattr(_pc_ocr.ocr, "enabled", True):
+            ocr_busy = (await skip_if_busy(db, uid, "worker.tasks.ocr.task_run_ocr")
+                        or await auto_ocr_blocked(db, uid))
+        if ocr_busy is not None:
+            stage_busy.append(ocr_busy)
+            ocr_note = ", OCR skipped"
+        elif _pc_ocr and getattr(_pc_ocr.ocr, "enabled", True):
             ocr_task_id = await async_safe_dispatch(
                 "worker.tasks.ocr.task_run_ocr",
                 args=[str(uid)],
                 queue="ocr",
+                headers=dispatch_headers(diagram, uid),
             )
             if ocr_task_id is None:
                 # Возвращать состояние ЗДЕСЬ нельзя: сборка графа уже в брокере,
@@ -924,6 +945,7 @@ async def complete_junction_validation(
                 dispatch_failed.append(StageType.OCR.value)
             else:
                 ocr_note = ", OCR started"
+                await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", ocr_task_id, generation=getattr(diagram, "generation", None))
         else:
             ocr_note = ", OCR disabled"
 
@@ -944,6 +966,7 @@ async def complete_junction_validation(
         # Пусто = отказов отправки не было. Не `null`: отсутствие отказа —
         # такой же факт, как отказ, и клиент обязан отличать его от «поля нет».
         "dispatch_failed": dispatch_failed,
+        "stage_busy": stage_busy,
         "uid": str(uid),
     }
 
@@ -1037,6 +1060,7 @@ async def complete_simple_graph_validation(
     _ocr_on = bool(_pc and getattr(_pc.ocr, "enabled", True))
 
     task_id = None
+    stage_busy: list[dict] = []
     if already_past and diagram.status in _SIMPLE_LAYOUT_AFTER:
         # Истина фазы B могла смениться — холст на неё больше не годится.
         # Диспетчер идемпотентен по sha: на неизменённом графе ответит
@@ -1057,13 +1081,24 @@ async def complete_simple_graph_validation(
         diagram.error_stage = None
         await db.commit()
 
-        if _ocr_on:
+        # Занятый OCR или запрет повторного прогона на старом листе с правками
+        # оператора (red-team 08.12: иначе 17 мин CPU -> OcrRerunBlockedError ->
+        # ERROR -> «повтор» в validated_graph -> снова) — не ставить, сказать.
+        busy = ((await skip_if_busy(db, uid, "worker.tasks.ocr.task_run_ocr")
+                 or await auto_ocr_blocked(db, uid))
+                if _ocr_on else None)
+        if busy is not None:
+            # OCR уже идёт — второй не ставим, след полем `stage_busy`.
+            stage_busy.append(busy)
+        elif _ocr_on:
             # Auto-dispatch OCR (NOT FXML!)
             task_id = await async_safe_dispatch(
                 "worker.tasks.ocr.task_run_ocr",
                 args=[str(uid)],
                 queue="ocr",
+                headers=dispatch_headers(diagram, uid),
             )
+            await note_dispatched(db, uid, "worker.tasks.ocr.task_run_ocr", task_id, generation=getattr(diagram, "generation", None))
             if task_id is None:
                 # Здесь OCR — единственная задача шага, и возвращать есть куда:
                 # точка входа `validating_graph` лежит в `_MANUAL_INPROGRESS`,
@@ -1074,6 +1109,7 @@ async def complete_simple_graph_validation(
         "status": diagram.status.value,
         "message": "Simple validation completed" + ("" if _ocr_on else ", OCR disabled (skipped after contours)"),
         "task_id": task_id,
+        "stage_busy": stage_busy,
         "uid": str(uid),
     }
 
@@ -1216,7 +1252,10 @@ async def save_validated_graph(
     try:
         revision = await asyncio.to_thread(
             graph_store.write_graph, graph_path, graph,
-            base_revision=base_revision, keep_text_layer=keep_text_layer)
+            base_revision=base_revision, keep_text_layer=keep_text_layer,
+            # Пока `graph_validated` нет, вкладка открыта на сыром графе
+            # сборки — его ревизию база и обязана повторить (F2).
+            source_path=stage_path / "graph.json")
     except graph_store.RevisionConflict as exc:
         raise HTTPException(status_code=409, detail=(
             "Граф на сервере изменён после того, как вкладка его открыла "
@@ -1227,34 +1266,47 @@ async def save_validated_graph(
     except graph_store.GraphLockTimeout as exc:
         raise HTTPException(status_code=503, detail=(
             f"Граф сейчас записывает другой процесс, повторите сохранение: {exc}"))
+    if if_match is None:
+        # Решение главной сессии 08.12: 428 — после обновления всех клиентов,
+        # пока — след в логе, чтобы видеть, кто ещё пишет вслепую.
+        logger.warning(
+            "graph/save без If-Match: uid=%s, записана ревизия %s "
+            "(keep_text_layer=%s) — запись безусловная",
+            uid, revision, keep_text_layer,
+            extra={"uid": str(uid), "event": "graph_save_without_if_match",
+                   "revision": revision})
     file_path = str(graph_path.relative_to(storage.base_path))
     file_size = graph_path.stat().st_size
+
+    # Строка артефакта — под строкой листа `FOR UPDATE` и правкой на месте
+    # (старое, п. 23): прежнее «удалить + вставить» без замка у двух
+    # одновременных сохранений давало второму 500 (StaleDataError на DELETE
+    # уже снятой строки или нарушение `uq_artifact_diagram_type`), хотя файл
+    # он уже записал. Блокировка — до смены статуса: она перечитывает лист.
+    from app.services.sheet_generation import lock_sheet
+    await lock_sheet(db, uid)
 
     # Автоматически переводим в VALIDATING_GRAPH
     if diagram.status == DiagramStatus.BUILT:
         diagram.status = DiagramStatus.VALIDATING_GRAPH
 
-    # Удаляем старый артефакт если есть
     old_result = await db.execute(
         select(Artifact).where(
             Artifact.diagram_uid == uid,
             Artifact.artifact_type == ArtifactType.GRAPH_VALIDATED,
         )
     )
-    old_artifact = old_result.scalar_one_or_none()
-    if old_artifact:
-        await db.delete(old_artifact)
-        await db.flush()
-
-    # Создаём новый артефакт
-    artifact = Artifact(
-        diagram_uid=uid,
-        artifact_type=ArtifactType.GRAPH_VALIDATED,
-        file_path=file_path,
-        file_size=file_size,
-        mime_type="application/json",
-    )
-    db.add(artifact)
+    artifact = old_result.scalar_one_or_none()
+    if artifact is None:
+        artifact = Artifact(
+            diagram_uid=uid,
+            artifact_type=ArtifactType.GRAPH_VALIDATED,
+            mime_type="application/json",
+        )
+        db.add(artifact)
+    artifact.file_path = file_path
+    artifact.file_size = file_size
+    artifact.mime_type = "application/json"
 
     await db.commit()
 
@@ -1470,6 +1522,7 @@ async def complete_graph_validation(
         "worker.tasks.graph.task_generate_fxml",
         args=[str(uid)],
         task_kwargs=({"bridge_gap": bridge_gap} if bridge_gap is not None else None),
+        headers=dispatch_headers(diagram, uid),
     )
     if task_id is None:
         # Путь «после контуров» — второй тупик пункта: `generating_fxml` не лежит

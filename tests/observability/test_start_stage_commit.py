@@ -19,6 +19,8 @@ def _mock_db() -> MagicMock:
     db = MagicMock()
     # attempt-счётчик: db.query(...).filter(...).count() -> 0  => attempt=1
     db.query.return_value.filter.return_value.count.return_value = 0
+    # заявки этапа (Ф9, `stage_claim.adopt`) нет — стадия заводится заново
+    db.query.return_value.filter.return_value.order_by.return_value.first.return_value = None
     return db
 
 

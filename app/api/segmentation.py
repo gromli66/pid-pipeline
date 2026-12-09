@@ -23,6 +23,8 @@ from app.core import obs
 from app.core.logging import get_logger
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus
+from app.services.sheet_generation import dispatch_headers
+from app.services.stage_busy import note_dispatched, skip_if_busy
 
 router = APIRouter()
 
@@ -84,6 +86,17 @@ async def dispatch_segmentation(db: AsyncSession, diagram: Diagram) -> dict:
     """
     restart_from, target_status, task_name = _resolve_restart(diagram)
 
+    # Этап уже идёт (живая стадия, решение Максима 08.12) — задачу не ставим и
+    # состояние не трогаем; что сказать оператору, решает вызывающий: `/segment`
+    # — 409 с текстом, автозапуск из `cvat.py` — поле `stage_busy` в ответе.
+    chain_tasks = ((_DIRECTION_TASK, _SEGMENT_TASK)
+                   if restart_from in ("segmenting", "direction_classification")
+                   else (task_name,))
+    busy = await skip_if_busy(db, diagram.uid, *chain_tasks)
+    if busy is not None:
+        return {"task_id": None, "error": None, "busy": busy,
+                "restart_from": restart_from, "target_status": target_status}
+
     # Обновляем статус ПЕРЕД запуском task (короткая транзакция).
     # Состояние до перехода держим целиком: если отправка упадёт, вернуть надо
     # всё, что переход записал, а не один статус — иначе диаграмма останется
@@ -100,6 +113,9 @@ async def dispatch_segmentation(db: AsyncSession, diagram: Diagram) -> dict:
 
     uid = str(diagram.uid)
     project_code = diagram.project_code
+    # Номер поколения на постановке (В4, шаг 2): цепочка несёт его первой
+    # задаче, следующей — сторож воркера (`stamp_publish`).
+    headers = dispatch_headers(diagram)
 
     def _send():
         # Обе ветки отправки — под одной защитой: цепочка уходит в брокер тем же
@@ -109,8 +125,9 @@ async def dispatch_segmentation(db: AsyncSession, diagram: Diagram) -> dict:
                 celery_app.signature(_DIRECTION_TASK, args=[uid], immutable=True),
                 celery_app.signature(_SEGMENT_TASK, args=[uid, project_code],
                                      immutable=True),
-            ).apply_async()
-        return celery_app.send_task(task_name, args=[uid, project_code])
+            ).apply_async(headers=headers)
+        return celery_app.send_task(task_name, args=[uid, project_code],
+                                    headers=headers)
 
     try:
         async_result = await asyncio.to_thread(_send)
@@ -125,10 +142,23 @@ async def dispatch_segmentation(db: AsyncSession, diagram: Diagram) -> dict:
         )
         diagram.status, diagram.error_stage, diagram.error_message = previous_state
         await db.commit()
-        return {"task_id": None, "error": exc,
+        return {"task_id": None, "error": exc, "busy": None,
                 "restart_from": restart_from, "target_status": target_status}
 
-    return {"task_id": async_result.id, "error": None,
+    # Строка стадии на постановке (окно очереди) — только ПЕРВОМУ звену: у
+    # цепочки это направление (`parent` ответа, ответ — последняя задача).
+    # Звено после него свою строку заводит само на старте (`claim_stage`):
+    # заранее положенная PENDING осиротела бы, если направление упадёт или
+    # будет снято, и запирала бы сегментацию 409 до срока (red-team 08.12).
+    gen = getattr(diagram, "generation", None)
+    if restart_from in ("segmenting", "direction_classification"):
+        parent = getattr(async_result, "parent", None)
+        await note_dispatched(db, diagram.uid, _DIRECTION_TASK,
+                              getattr(parent, "id", None), generation=gen)
+    else:
+        await note_dispatched(db, diagram.uid, task_name, async_result.id,
+                              generation=gen)
+    return {"task_id": async_result.id, "error": None, "busy": None,
             "restart_from": restart_from, "target_status": target_status}
 
 
@@ -182,6 +212,8 @@ async def start_segmentation(
     obs.bind(uid=str(uid), phase="segmentation")
     sent = await dispatch_segmentation(db, diagram)
 
+    if sent.get("busy"):
+        raise HTTPException(status_code=409, detail=sent["busy"]["message"])
     if sent["task_id"] is None:
         raise HTTPException(
             status_code=503,
