@@ -24,6 +24,7 @@ from app.api.build_gate import require_graph_ready
 from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.services import graph_store
+from app.services import sheet_pairs
 from app.services.storage import StorageService
 from app.services.sheet_generation import dispatch_headers
 from app.services.stage_busy import ensure_stage_free, note_dispatched
@@ -396,6 +397,7 @@ async def update_ocr_result(
         db.add(artifact)
 
     await db.commit()
+    await sheet_pairs.acount_edit(uid, "binding")  # Ф1-Д.6.6: слияние блоков в UI
 
     return {"status": "updated", "file_size": file_size, "uid": str(uid)}
 
@@ -472,6 +474,7 @@ async def save_ocr_binding(
         db.add(artifact)
 
     await db.commit()
+    await sheet_pairs.acount_edit(uid, "binding")  # Ф1-Д.6.6
 
     return {
         "status": "saved",
@@ -552,6 +555,7 @@ async def save_ocr_validation(
         db.add(artifact)
 
     await db.commit()
+    await sheet_pairs.acount_edit(uid, "binding")  # Ф1-Д.6.6: правка текста
     return {"status": "saved", "file_size": file_size, "uid": str(uid)}
 
 
@@ -716,6 +720,9 @@ async def apply_ocr_binding(
     ):
         diagram.status = DiagramStatus.OCR_BOUND
         await db.commit()
+
+    # Ф1-Д.1: снимок «после» — одна точка для всех дверей «Подтвердить».
+    await sheet_pairs.arecord_after(uid, "binding", "ocr.apply_ocr_binding", diagram)
 
     return {
         "status": "applied",

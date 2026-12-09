@@ -771,12 +771,17 @@ async def reupload_original(
         # начатая на прежнем image.png, свои записи уже не закоммитит.
         # Под замком строки и в той же транзакции, что и сброс статуса.
         bump_generation(diagram)
+        # Новый лист — флаги «проверен полностью» прежнего сняты (RT16-С16).
+        from app.services import sheet_pairs
+        sheet_pairs.clear_verified_after(diagram, DiagramStatus.UPLOADED)
         # Стадии задач прежнего листа — закрыть тут же, как при откате и
         # сохранении рамки (sw-gen): их `fail_stage` сторож не пропустит,
         # и строка осталась бы RUNNING навсегда.
         stale_tasks = await close_stale_stages(db, diagram.uid, "stopped: original reuploaded")
 
         await db.commit()
+        # Снимки «до/после» прежней картинки — после коммита (пары `pairs/` живут).
+        await asyncio.to_thread(sheet_pairs.drop_snapshots, diagram.uid)
     # Отзыв — только после коммита (откат транзакции задачи не отзывает).
     await asyncio.to_thread(revoke_stale_tasks, stale_tasks)
 

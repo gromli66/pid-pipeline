@@ -83,6 +83,11 @@ class CvatTab(QWidget):
         btn_refresh.clicked.connect(self._on_refresh)
         toolbar.addWidget(btn_refresh)
 
+        # «Проверен полностью» (Ф1-Д.3): уходит на сервер после «Подтвердить»
+        from ui.widgets.verified_check import VerifiedCheck
+        self.verified_check = VerifiedCheck("detection")
+        toolbar.addWidget(self.verified_check)
+
         from ui.widgets.toolbar_buttons import make_confirm_button
         self.btn_confirm = make_confirm_button(
             self._on_confirm,

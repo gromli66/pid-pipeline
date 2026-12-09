@@ -275,6 +275,8 @@ NOT_STAGE_OUTPUTS = {
     "graph_graph.png": "временное имя оверлея графа, сразу переименовывается в graph_overlay.png",
     "skin_geometry.json": "словарь геометрии скинов из configs/, не файл листа",
     "train.txt": "файл внутри архива выгрузки в CVAT, не файл листа",
+    "verified.json": "отметка пар «проверен полностью» в pairs/ — откат её не трогает "
+                     "(_DIRS_KEPT_ON_ROLLBACK, Ф1-Д.3)",
 }
 # Суффиксы отладочных картинок: пишутся только при `config.debug` и во временную
 # папку ОС (`modules/skeleton_extension/processing.py`, `modules/graph/core/builder.py`).

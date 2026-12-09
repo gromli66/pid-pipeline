@@ -1033,6 +1033,11 @@ class BaseGraphTab(BlindOverwriteGuard, NonInteractiveSaveMixin,
 
         toolbar.addStretch()
 
+        # --- «Проверен полностью» (Ф1-Д.3): уходит на сервер после «Подтвердить» ---
+        from ui.widgets.verified_check import VerifiedCheck
+        self.verified_check = VerifiedCheck("graph")
+        toolbar.addWidget(self.verified_check)
+
         # --- Save (единая) рядом с Подтвердить ---
         self.btn_save = make_save_button(self._save_graph, "Сохранить граф на сервер (Ctrl+S)")
         toolbar.addWidget(self.btn_save)

@@ -278,6 +278,14 @@ def task_run_ocr(self, diagram_uid: str, force_replace: bool = False):
                 if n_merged:
                     logger.info("[%s] merged %d OCR blocks into graph", diagram_uid, n_merged)
 
+            # Ф1-Д.1: снимок «до» привязки — сырой выход OCR (его потом правит
+            # «Слияние блоков» `PUT /ocr/{uid}/result`) + версия кода и sha весов.
+            # ПОСЛЕ слияния: упавшее слияние — этап упал, и прежнее «до» со
+            # счётчиками не должен затирать невлитый результат (red-team 08.12).
+            from app.services import sheet_pairs
+            sheet_pairs.snapshot_before(diagram_uid, "binding", base_path=storage_path,
+                                        extra={"models": loaded_model_info()}, db=db)
+
             # === Регистрация артефакта ===
             rel_path = str(ocr_result_path.relative_to(storage_path))
 

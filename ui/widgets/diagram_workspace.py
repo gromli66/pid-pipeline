@@ -1892,6 +1892,10 @@ class DiagramWorkspace(QWidget):
 
         self._active_tab = tab_widget
         self._active_tab_key = tab_key
+        # Ф1-Д.3: галочка «проверен полностью» вкладки — флаг с сервера
+        check = getattr(tab_widget, "verified_check", None)
+        if check is not None and self._uid:
+            check.load(self.api_client, self._uid)
 
         # Приостановить фоновые таймеры — они вызывают repaints
         # и дёргают WebEngine (мерцание CVAT, просадка FPS)
@@ -2091,6 +2095,16 @@ class DiagramWorkspace(QWidget):
             self._active_tab = None
             self._active_tab_key = ""
             self._btn_back_injected = None
+
+    def _commit_verified(self):
+        """Ф1-Д.3: после прошедшей двери «Подтвердить» — отметка «проверен
+        полностью» открытой вкладки на сервер (если оператор её менял)."""
+        check = getattr(self._active_tab, "verified_check", None)
+        if check is None or not self._uid:
+            return
+        note = check.commit(self.api_client, self._uid)
+        if note:
+            self.status_message.emit(note, 5000)
 
     def _close_tab_and_restore_header(self):
         """Общий метод: убрать вкладку, восстановить header и таймеры."""
@@ -3079,6 +3093,7 @@ class DiagramWorkspace(QWidget):
             self.status_message.emit(
                 f"✅ Получено {count} валидированных аннотаций", 5000,
             )
+            self._commit_verified()
             # Сегментация уже шла — сервер её не поставил и сказал, почему.
             self._show_stage_busy(result)
         except APIError as exc:
@@ -3182,6 +3197,7 @@ class DiagramWorkspace(QWidget):
         try:
             result = self.api_client.complete_simple_graph_validation(self._uid)
             self.status_message.emit("✅ Валидация графа завершена", 5000)
+            self._commit_verified()
             self._show_stage_busy(result)
         except APIError as exc:
             QMessageBox.warning(
@@ -3268,6 +3284,7 @@ class DiagramWorkspace(QWidget):
             self.status_message.emit(
                 "✅ Валидация графа завершена → генерация FXML запущена", 5000,
             )
+            self._commit_verified()
         except APIError as exc:
             QMessageBox.warning(
                 self, "Ошибка",

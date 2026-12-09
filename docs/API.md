@@ -449,6 +449,22 @@ curl -X POST "http://localhost:8000/api/diagrams/{uid}/rollback?target_status=de
 
 Удаляет из БД артефакты всех этапов после target. Устанавливает `status = target`, очищает `error_message` и `error_stage`. Подробнее — см. [STATUS_MACHINE.md §4](STATUS_MACHINE.md#4-rollback-system).
 
+Откат снимает флаги «проверен полностью» слоёв, чья точка подтверждения позже цели (detection —
+`validated_bbox`, graph — `validated_graph`, binding — `ocr_bound`); пары `pairs/` не трогает.
+
+### «Проверен полностью» (Ф1-Д.3)
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| GET | `/{uid}/verified` | `{verified: {detection, graph, binding}, can_verify: {...}, generation}` |
+| PUT | `/{uid}/verified/{layer}?value=true\|false` | Поставить/снять флаг слоя (только оператор) |
+
+`value=true`: 409, если слой не подтверждён (статус раньше точки подтверждения или `error`) или
+нет его подтверждённых файлов (OCR выключен — привязки нет). Иначе пара «до/после» слоя
+копируется в `pairs/<поколение>/` под блокировкой строки листа, затем коммит флага (сбой коммита —
+копия убирается). `value=false`: коммит, затем копии слоя убираются. Формат — [DATA_FORMATS.md
+«Пары «до/после»](DATA_FORMATS.md#пары-допосле-и-проверен-полностью-ф1-д1-ф1-д3).
+
 ⚠ `preserve_ocr` бережёт `OCR_CLEANED`, `OCR_RESULT` и `OCR_VALIDATION`, но **не** `OCR_BINDING`: привязка держит `node_id`, а `id` узлов между сборками графа не выживают. Что гибнет и что живёт при пересборке — [STATUS_MACHINE.md §4а](STATUS_MACHINE.md#4а-пересборка-графа-против-фазы-b).
 
 ---

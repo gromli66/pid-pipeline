@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.logging import setup_logging, get_logger
 from app.db import async_engine, get_async_db
-from app.api import projects, diagrams, detection, cvat, segmentation, skeleton, junction, graph, validation, ocr, rollback, contours, frame, stats
+from app.api import projects, diagrams, detection, cvat, segmentation, skeleton, junction, graph, validation, ocr, rollback, contours, frame, stats, verified
 
 # Настройка логирования (DEBUG по умолчанию, переключается через LOG_LEVEL в .env)
 setup_logging(level=settings.LOG_LEVEL)
@@ -171,6 +171,7 @@ app.include_router(validation.router, prefix="/api/validation", tags=["Validatio
 app.include_router(ocr.router, prefix="/api/ocr", tags=["OCR"])
 app.include_router(contours.router, prefix="/api/contours", tags=["Contours"])
 app.include_router(rollback.router, prefix="/api/diagrams", tags=["Rollback"])
+app.include_router(verified.router, prefix="/api/diagrams", tags=["Verified"])
 app.include_router(stats.router, prefix="/api/stats", tags=["Stats"])
 
 

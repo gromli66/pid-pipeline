@@ -27,6 +27,7 @@ from app.db import get_async_db
 from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.models.stage import StageType
 from app.services import graph_store
+from app.services import sheet_pairs
 from app.services.dispatch import async_safe_dispatch
 from app.services.layout_dispatch import dispatch_layout
 from app.services.storage import StorageService
@@ -158,6 +159,7 @@ async def start_mask_validation(
     diagram.error_stage = None
     await db.commit()
 
+    await sheet_pairs.acount_edit(uid, "masks", "open")  # Ф1-Д.6.6
     return {
         "status": "validating_masks",
         "message": "Mask validation started",
@@ -260,6 +262,8 @@ async def upload_validated_mask(
 
     await db.commit()
 
+    await sheet_pairs.acount_edit(  # Ф1-Д.6.6
+        uid, "masks" if mask_type == "pipe_mask_validated" else "junction")
     return {
         "status": "uploaded",
         "mask_type": mask_type,
@@ -570,6 +574,7 @@ async def update_nodes(
 
         await db.commit()
 
+    await sheet_pairs.acount_edit(uid, "masks")  # Ф1-Д.6.6: узлы при проверке масок
     return {
         "status": "updated",
         "uid": str(uid),
@@ -671,6 +676,9 @@ async def complete_mask_validation(
         db.add(artifact)
         await db.flush()
 
+    # Ф1-Д.1: снимок «после» — одна точка для всех дверей «Подтвердить».
+    await sheet_pairs.arecord_after(uid, "masks", "validation.complete_mask_validation", diagram)
+
     # Обновляем статус — только если ещё не ушли вперёд
     already_past = diagram.status in (
         DiagramStatus.SKELETONIZING_FINAL,
@@ -757,6 +765,7 @@ async def start_junction_validation(
         diagram.error_stage = None
         await db.commit()
 
+    await sheet_pairs.acount_edit(uid, "junction", "open")  # Ф1-Д.6.6
     return {
         "status": "validating_junctions",
         "message": "Junction validation started",
@@ -849,6 +858,10 @@ async def complete_junction_validation(
         )
         db.add(artifact)
         await db.flush()
+
+    # Ф1-Д.1: снимок «после» — одна точка для всех дверей «Подтвердить».
+    await sheet_pairs.arecord_after(uid, "junction", "validation.complete_junction_validation",
+                                    diagram)
 
     # Обновляем статус — только если ещё не ушли вперёд
     already_past = diagram.status in (
@@ -1014,6 +1027,11 @@ async def complete_simple_graph_validation(
                    "(кнопка «Сохранить»), затем подтвердите.",
         )
 
+    # Ф1-Д.1: снимок «после» — граф оператора ДО страховочного слияния OCR ниже
+    # (иначе текст автомата попал бы в «правки оператора»).
+    await sheet_pairs.arecord_after(uid, "graph", "validation.complete_simple_graph_validation",
+                                    diagram)
+
     # === Safety-net слияния OCR -> граф ===
     # Основное слияние — в конце OCR-таска. Здесь на случай, если OCR уже готов
     # (альтернативный параллельный путь): переносим блоки в graph_validated.
@@ -1159,6 +1177,7 @@ async def start_graph_validation(
         diagram.error_stage = None
         await db.commit()
 
+    await sheet_pairs.acount_edit(uid, "graph", "open")  # Ф1-Д.6.6
     return {
         "status": diagram.status.value,
         "message": "Graph validation started",
@@ -1310,6 +1329,7 @@ async def save_validated_graph(
 
     await db.commit()
 
+    await sheet_pairs.acount_edit(uid, "graph")  # Ф1-Д.6.6
     return {
         "status": "saved",
         "file_size": file_size,
@@ -1416,6 +1436,7 @@ async def save_canvas_graph(
 
     await db.commit()
 
+    await sheet_pairs.acount_edit(uid, "fxml")  # Ф1-Д.6.6: «Ручная правка» холста
     return {
         "status": "saved",
         "file_size": file_size,
@@ -1484,6 +1505,9 @@ async def complete_graph_validation(
             detail="Граф не сохранён — сначала сохраните правки "
                    "(кнопка «Сохранить»), затем подтвердите.",
         )
+
+    # Ф1-Д.1: снимок «после» — одна точка для всех дверей «Подтвердить».
+    await sheet_pairs.arecord_after(uid, "graph", "validation.complete_graph_validation", diagram)
 
     # Возврат в «Проверку схемы» уже ПОСЛЕ контуров — единственный путь, на
     # котором геометрия меняется после запуска раскладки. Истина сменилась,

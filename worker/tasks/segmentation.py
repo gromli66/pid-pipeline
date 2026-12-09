@@ -616,6 +616,11 @@ def task_segment_pipes(
             for art_type, art_path in artifacts_to_save:
                 upsert_artifact(db, diagram_uid, art_type, str(art_path), storage_path, "image/png")
 
+        # Ф1-Д.1: снимок «до» — выход автомата как есть + версия кода и sha весов.
+        from app.services import sheet_pairs
+        sheet_pairs.snapshot_before(diagram_uid, "masks", base_path=storage_path,
+                                    weights={"pipe_segmentation": weights_a}, db=db)
+
         # ===== 7. Обновление статуса =====
         diagram.segmentation_pixels = int(np.sum(pipe_mask > 0))
         diagram.status = DiagramStatus.SKELETONIZING

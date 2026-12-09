@@ -22,6 +22,7 @@ from app.models import Diagram, DiagramStatus, Artifact, ArtifactType
 from app.models.stage import ProcessingStage, StageStatus, StageType
 from app.config import settings
 from app.core import obs
+from app.services import sheet_pairs
 from app.core.logging import get_logger
 from app.core.errors import CVATLabelMismatchError, StageStateError
 
@@ -321,6 +322,7 @@ async def open_cvat_validation(
     # Обновляем статус
     diagram.status = DiagramStatus.VALIDATING_BBOX
     await db.commit()
+    await sheet_pairs.acount_edit(uid, "detection", "open")  # Ф1-Д.6.6
     
     # Формируем URL для браузера
     browser_url = _get_cvat_browser_url()
@@ -464,6 +466,17 @@ async def fetch_cvat_annotations(
             detail=f"Failed to fetch annotations: {exc}"
         )
 
+    # Ф1-Д.1: снимок «после» — одна точка для всех дверей «Подтвердить». Здесь,
+    # ДО постановки сегментации (она ставит задачу направлений): `direction.py`
+    # переписывает coco_validated, и правки автомата попали бы в «после» (6.4).
+    # Классы «до» (индексы модели YOLO) — в пространство «после» (индекс класса
+    # проекта): та же таблица, по которой разметка уходила в CVAT.
+    await sheet_pairs.arecord_after(
+        uid, "detection", "cvat.fetch_cvat_annotations", diagram,
+        class_mapping={int(k): int(v) - 1 for k, v in
+                       (getattr(getattr(project_config, "yolo", None), "class_mapping", None)
+                        or {}).items()})
+
     # Б8: конвейер после подтверждения разметки двигает СЕРВЕР, а не десктоп.
     # До правки следующее звено ставил только клиент (`_on_cvat_confirmed` →
     # `_start_segmentation`): закрытая вкладка или упавший клиент — и схема
@@ -583,6 +596,10 @@ async def reopen_bbox_validation(
         # без строки стадии или уже дописывает), свои записи не закоммитит.
         from app.services.sheet_generation import bump_generation
         bump_generation(diagram)
+        # Флаги «проверен полностью» всех слоёв — снять, как откат к detected
+        # (RT16-С16); пары проверенного поколения в `pairs/` живут.
+        from app.services.sheet_pairs import clear_verified_after
+        clear_verified_after(diagram, DiagramStatus.DETECTED)
         await db.commit()
 
         # 4. Диск — только после коммита: строку откатит транзакция, файл не вернуть.

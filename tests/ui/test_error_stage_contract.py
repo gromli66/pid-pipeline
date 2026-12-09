@@ -407,9 +407,11 @@ def test_api_writers_are_exactly_one():
     подтверждения разметки вынесены ответ и серверный автозапуск сегментации,
     и обработчик ошибки поднялся на семь строк. Писатель остался ОДИН — это
     и есть утверждение теста; сдвиг адреса он поймал, как и должен.
+    459 → 461 — Ф1-Д.1/6.6 (road/fd-verified): импорт `sheet_pairs` и отметка
+    входа в правку в `open-validation` выше; писатель по-прежнему один.
     """
     assert set(API_CONST) == API_WRITERS
-    assert API_CONST["fetching_annotations"] == ["app/api/cvat.py:459"]
+    assert API_CONST["fetching_annotations"] == ["app/api/cvat.py:461"]
 
 
 def test_worker_writers_are_exactly_ten():
