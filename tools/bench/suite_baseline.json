@@ -1,19 +1,19 @@
 {
-  "recorded": "2026-12-08",
+  "recorded": "2026-12-09",
   "command": "python -m pytest -q --tb=no -rEf -p no:cacheprovider -o faulthandler_timeout=120",
   "platform": "win32 · CPython 3.11.9",
   "env": "requirements/api.txt + ui.txt + dev.txt + shapely==2.1.2",
   "totals": {
     "failed": 21,
-    "passed": 6572,
+    "passed": 6745,
     "skipped": 40,
-    "xfailed": 7,
+    "xfailed": 6,
     "errors": 9
   },
-  "collected": 6644,
+  "collected": 6816,
   "corpus_local": 22,
-  "collected_git_visible": 6622,
-  "min_collected": 6617,
+  "collected_git_visible": 6794,
+  "min_collected": 6789,
   "per_file": {
     "tests/observability/test_contours_errors.py": [
       5,
@@ -105,7 +105,7 @@
     ],
     "tests/observability/test_start_stage_commit.py": [
       2,
-      "6c2d2a3a9426"
+      "fd35f5fdee7f"
     ],
     "tests/observability/test_substep_status_line.py": [
       7,
@@ -197,7 +197,7 @@
     ],
     "tests/test_cvat_confirm_dispatch_gate.py": [
       45,
-      "3f3f1d39c03d"
+      "d61fac515544"
     ],
     "tests/test_cvat_export_mapping.py": [
       7,
@@ -288,8 +288,8 @@
       "be8bf5dabce7"
     ],
     "tests/test_fanout_refusal_contract.py": [
-      9,
-      "058d0bda2616"
+      10,
+      "374d4ea7207e"
     ],
     "tests/test_fast_suite.py": [
       8,
@@ -311,6 +311,10 @@
       17,
       "189d0e3ccf53"
     ],
+    "tests/test_generation_dispatch.py": [
+      8,
+      "3fc9052671b1"
+    ],
     "tests/test_generation_serialization.py": [
       10,
       "861db3b58f40"
@@ -321,7 +325,11 @@
     ],
     "tests/test_graph_build_status_gate.py": [
       98,
-      "3e2cd9e93a90"
+      "402b8d5ddea4"
+    ],
+    "tests/test_graph_data_tombstone_bindings.py": [
+      3,
+      "5be523a2450c"
     ],
     "tests/test_graph_rebuild_gate.py": [
       434,
@@ -399,13 +407,17 @@
       18,
       "55c7fd99fc34"
     ],
+    "tests/test_p23_rest_tails.py": [
+      10,
+      "0b5b31e327ca"
+    ],
     "tests/test_pair_bench.py": [
       29,
       "e746bafb66ce"
     ],
     "tests/test_pair_export.py": [
-      48,
-      "834a5aeaf3cb"
+      50,
+      "e77f38fa971d"
     ],
     "tests/test_parallel_edges.py": [
       10,
@@ -455,6 +467,14 @@
       8,
       "a966038bd2d6"
     ],
+    "tests/test_redteam_step3_r1.py": [
+      11,
+      "8c26273a5f50"
+    ],
+    "tests/test_redteam_step3_r2.py": [
+      7,
+      "867ce80ea4bb"
+    ],
     "tests/test_refactoring.py": [
       45,
       "e7f6258eefd9"
@@ -485,11 +505,11 @@
     ],
     "tests/test_rollback_running_stages.py": [
       5,
-      "157079978298"
+      "1492e3b5788e"
     ],
     "tests/test_rollback_stage_files.py": [
       24,
-      "ab4fef127586"
+      "6f6c2da63acf"
     ],
     "tests/test_seat_contract.py": [
       43,
@@ -501,11 +521,15 @@
     ],
     "tests/test_segmentation_status_gate.py": [
       53,
-      "cb4ac7f91d56"
+      "fc57806d2731"
     ],
     "tests/test_sheet_generation.py": [
       17,
       "be33a40199f9"
+    ],
+    "tests/test_sheet_pairs.py": [
+      62,
+      "229a1e16d624"
     ],
     "tests/test_simple_seat_lift.py": [
       6,
@@ -535,9 +559,17 @@
       5,
       "0570177ddbcb"
     ],
+    "tests/test_stage_busy_api.py": [
+      17,
+      "28e6b95057e0"
+    ],
+    "tests/test_stage_claim.py": [
+      5,
+      "1a13fd87916c"
+    ],
     "tests/test_stage_dispatch_failure_gate.py": [
       345,
-      "29df5a4078fa"
+      "521fab07d5e3"
     ],
     "tests/test_stage_reader_is_not_silent.py": [
       7,
@@ -551,13 +583,17 @@
       56,
       "3efc78214691"
     ],
+    "tests/test_task_files.py": [
+      5,
+      "ce8cb75fd71b"
+    ],
     "tests/test_text_binding_operator_edits.py": [
       15,
       "e278d9316016"
     ],
     "tests/test_text_binding_v3.py": [
       34,
-      "3512bf85f646"
+      "e4a60e23e81e"
     ],
     "tests/test_text_import.py": [
       14,
@@ -571,9 +607,13 @@
       2,
       "dcf38143f6dd"
     ],
+    "tests/test_upload_station.py": [
+      13,
+      "cd1046443792"
+    ],
     "tests/test_validation_dispatch_failure_gate.py": [
       300,
-      "52614993002d"
+      "b41575847330"
     ],
     "tests/test_valve_turn.py": [
       11,
@@ -589,7 +629,7 @@
     ],
     "tests/test_verify_fd2_revision_holes.py": [
       2,
-      "f7b1ba7f3b9b"
+      "fdd3e8fc87d9"
     ],
     "tests/test_verify_fd2_scenarios.py": [
       3,
@@ -597,7 +637,7 @@
     ],
     "tests/test_verify_gen_redteam.py": [
       9,
-      "266f1929a968"
+      "6004dafc63e0"
     ],
     "tests/test_verify_gen_redteam_e2e.py": [
       2,
@@ -605,7 +645,7 @@
     ],
     "tests/test_verify_gen_rollback_redispatch.py": [
       3,
-      "fc53dbfec9a9"
+      "be80b1fd9ec2"
     ],
     "tests/test_worker/test_broker_visibility.py": [
       7,
@@ -629,11 +669,11 @@
     ],
     "tests/test_worker/test_ocr_merge_target_and_write.py": [
       6,
-      "99d4a18ef781"
+      "7fe027c1232a"
     ],
     "tests/test_worker/test_ocr_ready_after_merge.py": [
       4,
-      "eaf071d7868c"
+      "e0d6799e432f"
     ],
     "tests/test_worker_tasks_p46_free_bgr.py": [
       4,
@@ -694,6 +734,10 @@
     "tests/ui/test_binding_tab_operator_edits.py": [
       2,
       "82caea0ac91b"
+    ],
+    "tests/ui/test_binding_tab_raw_sha.py": [
+      1,
+      "4de47922e75b"
     ],
     "tests/ui/test_bundled_fonts.py": [
       14,
@@ -789,7 +833,7 @@
     ],
     "tests/ui/test_error_stage_contract.py": [
       72,
-      "8b33502d002e"
+      "32908f290197"
     ],
     "tests/ui/test_frame_crop_preview.py": [
       14,
@@ -864,8 +908,8 @@
       "bcc1edc2e3dc"
     ],
     "tests/ui/test_ocr_rerun_blocked_button.py": [
-      8,
-      "fbb6e7a13ebb"
+      9,
+      "0521c6252982"
     ],
     "tests/ui/test_ocr_restart_asks.py": [
       87,
@@ -971,6 +1015,10 @@
       12,
       "555ddc50446d"
     ],
+    "tests/ui/test_stage_busy_notice.py": [
+      5,
+      "5ad0a4c59c29"
+    ],
     "tests/ui/test_stage_maps_invariant.py": [
       7,
       "056725b4cede"
@@ -1015,6 +1063,10 @@
       21,
       "d8979495ebd9"
     ],
+    "tests/ui/test_upload_dialog_station.py": [
+      15,
+      "1eeb130900a5"
+    ],
     "tests/ui/test_upload_only_committed.py": [
       9,
       "6259c3ccba54"
@@ -1026,6 +1078,10 @@
     "tests/ui/test_valve_skin_png.py": [
       5,
       "654471b47641"
+    ],
+    "tests/ui/test_verified_check.py": [
+      6,
+      "3a8bfed05583"
     ],
     "tests/ui/test_verify_fd2_contour_after_ocr.py": [
       1,
