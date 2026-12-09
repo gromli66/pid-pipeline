@@ -293,8 +293,8 @@ def test_sheet_without_layers_gets_null(tmp_path):
     assert sorted(_tree(out / UID_A)) == ["graph/auto.json", "meta.json",
                                           "original.png"]
     # Без БД — всё, что из БД, null; версии кода нет — тоже null.
-    for field in ("project", "station", "album", "sheet_type", "notation_type",
-                  "number", "status"):
+    for field in ("project", "station", "station_profile_version", "album",
+                  "sheet_type", "designation_type", "number", "status"):
         assert meta[field] is None, field
     assert meta["versions"] == {"code": None, "detection_model": None,
                                 "weights": None}
@@ -498,17 +498,51 @@ def test_meta_reads_db_and_leaves_absent_columns_null(storage, tmp_path):
                                                        "Термогидравлика")
     assert (meta["number"], meta["original_filename"]) == (7, "лист 7.pdf")
     assert meta["album"] == "Альбом 3"               # колонка есть — значение
-    for field in ("station", "sheet_type", "notation_type"):
+    for field in ("station", "sheet_type", "designation_type"):
         assert meta[field] is None, field            # колонки нет — null
     assert meta["versions"]["code"] == "c0ffee"
     assert meta["versions"]["detection_model"] == "ensemble_v1"
     weights = meta["versions"]["weights"]
     assert weights["segmentation.weights"]["path"].endswith(".pth")
     assert weights["segmentation.weights"]["sha256"] is None   # файла нет тут
-    assert meta["verified"] == {"detection": True, "segmentation": True,
-                                "junction": True, "graph": True,
-                                "ocr": False, "contours": None}
+    # БД до 0014: колонок verified_* нет — флаги неизвестны, а не выведены
+    # из статуса `validated_graph`.
+    assert meta["verified"] == {"detection": None, "graph": None, "binding": None}
     assert meta["in_db"] is True
+
+
+def _sqlite_db_0014(path: Path, rows) -> str:
+    """Схема `diagrams` с колонками миграции 0014 (`app/models/diagram.py`)."""
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE projects (code TEXT PRIMARY KEY, name TEXT)")
+    con.execute("CREATE TABLE diagrams (uid TEXT PRIMARY KEY, project_code TEXT,"
+                " status TEXT, is_deleted BOOLEAN, station TEXT,"
+                " station_profile_version INTEGER, verified_detection BOOLEAN,"
+                " verified_graph BOOLEAN, verified_binding BOOLEAN,"
+                " sheet_type TEXT, designation_type TEXT)")
+    con.executemany("INSERT INTO diagrams VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+    con.commit()
+    con.close()
+    return f"sqlite:///{path}"
+
+
+def test_0014_columns_reach_meta(storage, tmp_path):
+    """Ф1-Д.5: `designation_type` (а не `notation_type`) и флаги из `verified_*`."""
+    url = _sqlite_db_0014(tmp_path / "db.sqlite", [
+        (UID_A, "thermohydraulics", "validated_bbox", 0, "station_a", None,
+         1, 0, None, "scan", "kks")])
+    out = tmp_path / "out"
+
+    pair_bench.export_dataset(storage, out, pair_bench.load_db_meta(url), code=None)
+
+    meta = _meta(out, UID_A)
+    assert (meta["station"], meta["sheet_type"], meta["designation_type"]) == (
+        "station_a", "scan", "kks")
+    assert meta["station_profile_version"] is None
+    assert "notation_type" not in meta
+    # Флаги — ровно колонки: graph=false при статусе, «дошедшем» до детекции,
+    # binding NULL → null; из статуса ничего не выводится.
+    assert meta["verified"] == {"detection": True, "graph": False, "binding": None}
 
 
 def test_deleted_in_db_is_not_exported(storage, tmp_path):
@@ -521,17 +555,19 @@ def test_deleted_in_db_is_not_exported(storage, tmp_path):
     assert index["dropped"] == {UID_A: {"reason": "deleted_in_db"}}
 
 
-@pytest.mark.parametrize("status, expected", [
-    ("detected", {"detection": False, "segmentation": False}),
-    ("validated_bbox", {"detection": True, "segmentation": False}),
-    ("completed", {"detection": True, "ocr": True, "contours": None}),
-    ("contours_validated", {"junction": True, "graph": None, "contours": True}),
-    ("error", {"detection": None, "graph": None}),
-])
-def test_verified_flags_follow_the_main_status_branch(status, expected):
-    flags = pair_bench.verified_flags({"status": status})
-    for stage, value in expected.items():
-        assert flags[stage] is value, (status, stage)
+@pytest.mark.parametrize("row, expected", [
+    (None, {"detection": None, "graph": None, "binding": None}),
+    ({"status": "completed"}, {"detection": None, "graph": None, "binding": None}),
+    ({"status": "detected", "verified_detection": True, "verified_graph": False,
+      "verified_binding": None}, {"detection": True, "graph": False, "binding": None}),
+    ({"verified_detection": 1, "verified_graph": 0, "verified_binding": 1},
+     {"detection": True, "graph": False, "binding": True}),
+], ids=["no-row", "status-only", "columns", "sqlite-ints"])
+def test_verified_flags_come_from_columns_not_status(row, expected):
+    flags = pair_bench.verified_flags(row)
+    assert flags == expected
+    for value in flags.values():
+        assert value is None or isinstance(value, bool)
 
 
 def test_unreachable_db_refuses_instead_of_exporting_nulls(storage, tmp_path):
@@ -659,7 +695,11 @@ def test_yolo_with_inf_class_is_broken_not_a_crash(storage, tmp_path):
 
 
 def test_broken_raw_does_not_drop_a_good_original(storage, tmp_path):
-    """R3-Б: битый image_raw.png не снимает исправный image.png."""
+    """R3-Б: битый image_raw.png не снимает исправный image.png.
+
+    Отпечаток при этом null, а не по очищенному image.png (Ф1-Д.5: отпечаток
+    всегда по пикселям загрузки — одно пространство для всех листов).
+    """
     (storage / UID_A / "original" / "image_raw.png").write_bytes(b"not a png")
     out = tmp_path / "out"
 
@@ -669,10 +709,37 @@ def test_broken_raw_does_not_drop_a_good_original(storage, tmp_path):
     assert meta["layers"]["original"] == "original.png"
     assert (out / UID_A / "original.png").read_bytes() == \
         (storage / UID_A / "original" / "image.png").read_bytes()
-    assert meta["image"]["fingerprint_of"] == "original/image.png"
-    assert meta["image"]["sha256_pixels"] is not None
+    assert meta["image"]["fingerprint_of"] is None
+    assert meta["image"]["sha256_pixels"] is None
     assert "original" not in meta["broken"]
     assert "original.raw" in meta["broken"]
+
+
+def test_fingerprint_is_always_of_the_upload_pixels(storage, tmp_path):
+    """Отпечаток не скачет между image_raw и image: при битом raw очищенный
+    image.png не подставляется и ложного двойника не даёт."""
+    sheet_a = storage / UID_A / "original"
+    cleaned = _sheet_pixels(1)
+    cleaned[:5, :] = 0                                  # рамку стёрли
+    _image(sheet_a / "image.png", cleaned)
+    (sheet_a / "image_raw.png").write_bytes(b"not a png")
+    # B — другой лист, чья ЗАГРУЗКА совпала с очищенным A пиксель в пиксель.
+    _image(storage / UID_B / "original" / "image.png", cleaned)
+    _json(storage / UID_B / "graph" / "graph.json", {"nodes": [], "links": []})
+    out = tmp_path / "out"
+
+    index = pair_bench.export_dataset(storage, out, code="c0ffee")
+
+    assert UID_B in index["sheets"] and UID_A in index["sheets"]
+    assert UID_B not in index["dropped"] and UID_A not in index["dropped"]
+    assert _meta(out, UID_A)["image"]["sha256_pixels"] is None
+    meta_b = _meta(out, UID_B)
+    assert meta_b["image"]["fingerprint_of"] == "original/image.png"
+    assert meta_b["image"]["sha256_pixels"] is not None
+
+
+def test_export_version_marks_the_meta_format():
+    assert pair_bench.EXPORT_VERSION == 2
 
 
 def test_truncated_original_is_broken_even_with_a_good_raw(storage, tmp_path):

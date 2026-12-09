@@ -18,6 +18,23 @@ class DiagramUploadResponse(BaseModel):
     project_code: str
     status: DiagramStatus
     filename: str
+    # Метаданные листа (0014, В10): None — «неизвестна / не указан».
+    station: Optional[str] = None
+    sheet_type: Optional[str] = None
+    designation_type: Optional[str] = None
+
+
+class UploadOption(BaseModel):
+    """Пункт выпадающего списка: код (в БД) и подпись (для оператора)."""
+    code: str
+    name: str
+
+
+class UploadOptionsResponse(BaseModel):
+    """Что можно выбрать при загрузке листа (В10, В9)."""
+    stations: List[str]
+    sheet_types: List[UploadOption]
+    designation_types: List[UploadOption]
 
 
 class DiagramStatusResponse(BaseModel):
@@ -57,6 +74,9 @@ class DiagramResponse(BaseModel):
     bridge_count: Optional[int] = None
     node_count: Optional[int] = None
     edge_count: Optional[int] = None
+
+    # Колонки 0014 сюда намеренно не входят: ответ `GET /{uid}` и списка для
+    # старого клиента не меняется (`tests/test_sheet_generation.py`).
     
     created_at: datetime
     updated_at: datetime

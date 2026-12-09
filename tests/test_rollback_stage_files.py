@@ -277,6 +277,7 @@ NOT_STAGE_OUTPUTS = {
     "train.txt": "файл внутри архива выгрузки в CVAT, не файл листа",
     "verified.json": "отметка пар «проверен полностью» в pairs/ — откат её не трогает "
                      "(_DIRS_KEPT_ON_ROLLBACK, Ф1-Д.3)",
+    "stations.txt": "список станций в папке данных сервера (родитель STORAGE_PATH), не файл листа",
 }
 # Суффиксы отладочных картинок: пишутся только при `config.debug` и во временную
 # папку ОС (`modules/skeleton_extension/processing.py`, `modules/graph/core/builder.py`).

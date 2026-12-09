@@ -77,12 +77,25 @@ ui/services/ui_settings.py ← настройки UI (QSettings, хранятс�
 | `CVAT_TOKEN` | str \| None | `None` | Токен авторизации CVAT (опционально) |
 | `STORAGE_PATH` | str | `./storage/diagrams` | Корневой путь хранилища артефактов (схемы, маски, JSON) |
 | `PROJECTS_CONFIG_DIR` | str | `./configs/projects` | Директория с YAML-конфигами проектов |
+| `STATIONS_FILE` | str | пусто → `<родитель STORAGE_PATH>/stations.txt` | Плоский список станций для выбора при загрузке листа (В10); см. ниже |
 | `API_HOST` | str | `0.0.0.0` | Хост FastAPI сервера |
 | `API_PORT` | int | `8000` | Порт FastAPI сервера |
 | `DEBUG` | bool | `False` | Режим отладки |
 | `LOG_LEVEL` | str | `DEBUG` | Уровень логирования (DEBUG, INFO, WARNING, ERROR) |
 
 Глобальный singleton доступен через `from app.config import settings`.
+
+### Список станций (`STATIONS_FILE`, Ф1-Д.4 / В10)
+
+Плоский текстовый файл: одна станция на строку, `#` — комментарий, пустые строки и повторы пропускаются,
+имя длиннее 100 символов (ширина колонки `diagrams.station`) пропускается с предупреждением в логе.
+Реальный файл — `stations.txt` в папке данных сервера, рядом с `diagrams/` (родитель `STORAGE_PATH`: в контейнерах
+`/storage/stations.txt`, на хосте `./storage/stations.txt`; там же в фазе 2 лягут профили станций — В10). Он **вне git**
+(в `.gitignore`: репозиторий публичный, названия станций в него не кладём); в git — шаблон
+`configs/stations.example.txt`, скопировать его в `storage/stations.txt`. Папка `storage/` смонтирована томом, поэтому
+файл с хоста виден без пересборки образа. Явный `STATIONS_FILE` перекрывает этот путь. Файл читается на каждый запрос —
+правка списка не требует перезапуска. Нет файла или он не читается — список пуст (ошибка в логе), загрузка
+идёт со «станция неизвестна». Чтение и проверка — `app/services/sheet_meta.py`.
 
 ### Переменные из `.env.example` (вспомогательные)
 

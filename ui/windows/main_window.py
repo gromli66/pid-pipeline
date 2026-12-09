@@ -124,6 +124,13 @@ class MainWindow(QMainWindow):
         self._projects_fetch = OffGuiFetch(
             lambda: api.list_projects(), name="project-list", parent=self)
         self._projects_fetch.finished.connect(self._on_projects_loaded)
+        # Станции и типы листа для диалога загрузки (В10): диалог открывается
+        # сразу, списки доезжают в него (`_on_upload_options_loaded`).
+        self._upload_options: dict = {}
+        self._upload_dialog = None
+        self._upload_options_fetch = OffGuiFetch(
+            lambda: api.get_upload_options(), name="upload-options", parent=self)
+        self._upload_options_fetch.finished.connect(self._on_upload_options_loaded)
 
         # UI
         self._setup_ui()
@@ -401,18 +408,29 @@ class MainWindow(QMainWindow):
         if not self._projects:
             self._projects = [dict(p) for p in _FALLBACK_PROJECTS]
 
-        dialog = UploadDialog(self._projects, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        # Станции/типы листа — вне GUI-потока: диалог открывается сразу с
+        # прошлыми списками, свежие доезжают в него. Сбой или старый сервер →
+        # пустые списки, загрузка без станции (не отказ).
+        dialog = UploadDialog(self._projects, self, options=self._upload_options)
+        self._upload_dialog = dialog
+        self._upload_options_fetch.start()
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self._upload_dialog = None
+        if not accepted:
             return
 
         file_path, project_code, pdf_page = dialog.get_values()
+        sheet_meta = dialog.get_sheet_meta()
         if not file_path or not str(file_path):
             QMessageBox.warning(self, "Ошибка", "Файл не выбран")
             return
 
         try:
             self._show_progress("Загрузка файла...")
-            info = self.api_client.upload_diagram(file_path, project_code, page=pdf_page)
+            info = self.api_client.upload_diagram(
+                file_path, project_code, page=pdf_page, **sheet_meta)
             self._hide_progress()
             self.statusbar.showMessage(f"Загружено: {info.filename}", 3000)
             self.diagram_list.load_diagrams()
@@ -422,6 +440,22 @@ class MainWindow(QMainWindow):
                 self, "Ошибка",
                 f"Не удалось загрузить:\n{exc.message}",
             )
+
+    @Slot(object, object)
+    def _on_upload_options_loaded(self, options, error):
+        if error is not None:
+            # `get_upload_options` сам глотает APIError и не-JSON; здесь —
+            # дефект клиента: след с трассой, дальше — как при сбое.
+            logger.error("upload-options: отказ вне APIError, списки прежние",
+                         exc_info=(type(error), error, error.__traceback__))
+            options = None
+        if options is None:
+            # Сбой ≠ «сервер честно вернул пусто»: кэш и сделанный в открытом
+            # диалоге выбор не трогаем (red-team, круг 2).
+            return
+        self._upload_options = options
+        if self._upload_dialog is not None:
+            self._upload_dialog.set_options(options)
 
     # === Refresh ===
 

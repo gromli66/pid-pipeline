@@ -113,7 +113,8 @@ curl http://localhost:8000/api/projects/thermohydraulics/detection-models
 
 | Метод | Путь | Описание |
 |-------|------|----------|
-| POST | `/upload` | Загрузить диаграмму (multipart: file + project_code) |
+| POST | `/upload` | Загрузить диаграмму (multipart: file + project_code; необязательно `page`, `station`, `sheet_type`, `designation_type`) |
+| GET | `/upload-options` | Что выбрать при загрузке: `stations` (файл `STATIONS_FILE`), `sheet_types`, `designation_types` (`[{code, name}]`) |
 | GET | `/` | Список диаграмм (query: skip, limit, project_code, status) |
 | GET | `/{uid}` | Диаграмма по UID |
 | GET | `/{uid}/status` | Статус для polling (легковесный) |
@@ -132,6 +133,20 @@ curl -X POST http://localhost:8000/api/diagrams/upload \
 ```
 
 Ограничения: файл ≤ 200MB, допустимые типы: `image/png`, `image/jpeg`, `image/tiff`. Имя файла уникально в рамках проекта (409 при дубликате).
+
+**Метаданные листа (Ф1-Д.4, В9, В10)** — пишутся в колонки миграции 0014 (`station`, `sheet_type`, `designation_type`), все необязательны:
+
+| Поле формы | Допустимо | Нет поля / пусто |
+|---|---|---|
+| `station` | имя из списка станций сервера (`GET /upload-options` → `stations`) | NULL — «станция неизвестна» (старый клиент, «Универсальная») |
+| `sheet_type` | `scan` \| `raster` \| `vector` | NULL |
+| `designation_type` | `kks` \| `station_tags` \| `isa` | NULL |
+
+Значение не из списка — `400` до любых записей (лист не создаётся). Версия профиля станции (`station_profile_version`) в фазе 1 всегда NULL. Ответ загрузки возвращает эти три поля; `GET /{uid}` и список — нет (ответ для старого клиента не меняется).
+
+```bash
+curl -X POST http://localhost:8000/api/diagrams/upload   -F "file=@diagram_001.png" -F "project_code=thermohydraulics"   -F "station=station_a" -F "sheet_type=scan" -F "designation_type=kks"
+```
 
 ### Status polling
 

@@ -393,14 +393,26 @@ class APIClient:
         file_path: Path,
         project_code: str = "thermohydraulics",
         page: int = 1,
+        station: Optional[str] = None,
+        sheet_type: Optional[str] = None,
+        designation_type: Optional[str] = None,
     ) -> DiagramInfo:
-        """Загрузить диаграмму (PDF рендерится на сервере; page — страница PDF, 1-based)."""
+        """Загрузить диаграмму (PDF рендерится на сервере; page — страница PDF, 1-based).
+
+        `station`/`sheet_type`/`designation_type` (колонки 0014) — None не
+        шлётся вовсе: сервер пишет NULL («станция неизвестна»), а старый
+        сервер лишних полей формы не видит.
+        """
         file_path = Path(file_path)
         mime = self._MIME_BY_EXT.get(file_path.suffix.lower(), "application/octet-stream")
 
         with open(file_path, "rb") as f:
             files = {"file": (file_path.name, f, mime)}
             data = {"project_code": project_code, "page": str(page)}
+            for key, value in (("station", station), ("sheet_type", sheet_type),
+                               ("designation_type", designation_type)):
+                if value:
+                    data[key] = value
 
             result = self._request(
                 "POST",
@@ -417,6 +429,28 @@ class APIClient:
             status=DiagramStatus(result["status"]),
             filename=result["filename"],
         )
+
+    def get_upload_options(self) -> Optional[Dict[str, Any]]:
+        """Станции и типы листа/обозначений для диалога загрузки (В10).
+
+        Сбой (старый сервер без `/upload-options`, связь, не-JSON, не словарь)
+        — None, «неизвестно»: вызывающий оставляет прежние списки и выбор
+        оператора. Честно пустой список сервера — словарь с пустыми списками.
+        """
+        keys = ("stations", "sheet_types", "designation_types")
+        try:
+            # Обычная политика повторов: отказ от повторов — только у /health
+            # (`tests/test_post_retry_policy.py`); GET идемпотентен.
+            result = self._request("GET", "/api/diagrams/upload-options")
+        except (APIError, ValueError) as exc:
+            # ValueError — не-JSON ответ (чужой прокси, старый сервер).
+            logger.warning("upload-options недоступны (%s) — списки прежние", exc)
+            return None
+        if not isinstance(result, dict):
+            logger.warning("upload-options: ответ не словарь (%r) — списки прежние",
+                           type(result).__name__)
+            return None
+        return {key: list(result.get(key) or []) for key in keys}
 
     def list_diagrams(
         self,
